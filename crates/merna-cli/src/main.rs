@@ -456,6 +456,9 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let base = std::env::temp_dir().join(format!("merna-bench-{stamp}"));
+    let logical = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(0);
 
     let mut results: Vec<Json> = Vec::new();
     let mut failed = false;
@@ -502,10 +505,17 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             "scene": results.first().and_then(|r| r.get("scene")).cloned().unwrap_or(Json::Null),
             "map_width": results.first().and_then(|r| r.get("map_width")).cloned().unwrap_or(Json::Null),
             "map_height": results.first().and_then(|r| r.get("map_height")).cloned().unwrap_or(Json::Null),
+            "logical_cpus": logical,
+            "threads": results.first().and_then(|r| r.get("threads")).cloned().unwrap_or(Json::Null),
             "runs": results,
         });
         println!("{}", serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?);
     } else {
+        println!(
+            "logical CPUs: {}  threads: {}",
+            logical,
+            threads.map(|t| t.to_string()).unwrap_or_else(|| "auto".into())
+        );
         println!(
             "{:<6} {:>10} {:>12} {:>10} {:>10}",
             "level", "ms", "chunks/s", "MB", "chunks"

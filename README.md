@@ -8,7 +8,7 @@ maps the scene builder already produces and it writes a playable Minecraft Java 
 > **Status: implemented, verified, benchmarked.** `merna-core` (library), `merna-cli` (`export`,
 > `verify`, `bench`, `info`, `serve`) and the HTTP API work and are checked against WorldPainter
 > reference worlds for all seven scenes. See [Verification](#verification) and
-> [Performance](#performance-measured) below.
+> [Performance](#performance-measured-on-a-reference-machine) below.
 
 See [`docs/worldpainter-analysis.md`](docs/worldpainter-analysis.md) for the code-level WorldPainter
 analysis, what merna does instead, the mesa/noise port notes and the fold calculations.
@@ -22,10 +22,12 @@ turn four per-block maps into chunks. WorldPainter's whole-world-in-memory objec
 per-block object churn, undo/synchronization bookkeeping and a lighting pass that singleplayer Minecraft
 redoes on load anyway.
 
-Measured on this machine (Ryzen 7 6800H, 8 cores / 16 threads, 23 GB RAM, Windows): WorldPainter's
-script host takes **2.48 s** to start a no-op script and **6.36–7.70 s** wall to apply + export one
+On a reference 8-core / 16-thread x86-64 desktop (16+ GB RAM, Windows, SSD): WorldPainter's script
+host takes **2.48 s** to start a no-op script and **6.36–7.70 s** wall to apply + export one
 256 × 256 scene (256 chunks, single-threaded, ~17 ms CPU/chunk). merna exports the same scene in
-**~8–10 ms** of export work (**17–18 ms** wall including process start).
+**~8–10 ms** of export work (**17–18 ms** wall including process start). Absolute times and folds
+depend on the machine (CPU, core count, disk); see
+[How the numbers vary by machine](#how-the-numbers-vary-by-machine).
 
 ## Build and test
 
@@ -34,8 +36,9 @@ cargo build --release
 cargo test --release
 ```
 
-Toolchain: Rust 1.101 (edition 2021). Dependencies: `libdeflater` (libdeflate zlib for chunks and
-gzip for `level.dat`), `rayon`, `png`, `serde`/`serde_json`. No `unsafe` code in merna.
+Toolchain: stable Rust, edition 2021 (developed with 1.101). Dependencies: `libdeflater` (libdeflate
+zlib for chunks and gzip for `level.dat`), `rayon`, `png`, `serde`/`serde_json`. No `unsafe` code in
+merna.
 
 The binary is `target/release/merna.exe`.
 
@@ -203,11 +206,12 @@ have a valid mesa strata material are counted as `mesa_strata_skipped` instead o
 height, water and biomes are still compared. The one `decorated` column in columbia_gorge is a
 WorldPainter surface chest sitting on the top water block.
 
-## Performance (measured)
+## Performance (measured on a reference machine)
 
-Machine: Ryzen 7 6800H (8 cores / 16 threads), 23 GB RAM, Windows, release build. "Core" = the
-export report's own elapsed time; "wall" = Python `perf_counter` around the process, including
-process start.
+Reference machine: 8-core / 16-thread x86-64 desktop (16 logical CPUs), 16+ GB RAM, Windows, SSD,
+release build. "Core" = the export report's own elapsed time; "wall" = wall clock around the process
+including process start. These are measurements on one machine, not a hardware guarantee — see
+[How the numbers vary by machine](#how-the-numbers-vary-by-machine).
 
 **Seven 256 × 256 scenes** (256 chunks / 1 region each), 16 threads, best of 3:
 
@@ -233,10 +237,11 @@ output), measured with RSS sampling:
 
 Memory is bounded by one 512-row band of the four maps plus per-thread scratch and one region's
 compressed chunks — it does not grow with map height, and only linearly (4 bytes × 512 rows × width)
-with width.
+with width. The band buffers are 8 MB at 4096 wide (~112 MB at 56,000 wide); on the reference machine
+peak RSS for the 4096² scene was 26–29 MB.
 
-**Against WorldPainter** (measured baseline: 2.48 s no-op startup; 6.36 s lake_wallula and 7.70 s
-columbia_gorge for 256 chunks, single-threaded, ~17 ms CPU/chunk):
+**Against WorldPainter** (baseline measured on the same reference machine: 2.48 s no-op startup;
+6.36 s lake_wallula and 7.70 s columbia_gorge for 256 chunks, single-threaded, ~17 ms CPU/chunk):
 
 | dimension | WorldPainter | merna | fold |
 |---|---|---|---|
@@ -251,7 +256,34 @@ columbia_gorge for 256 chunks, single-threaded, ~17 ms CPU/chunk):
 does deliver is ~800× less CPU time per chunk, ~350–450× less wall clock on the small scenes (where
 WorldPainter's startup and single-threaded region dominate), ~50× less wall clock on large maps
 (extrapolated, if WorldPainter had the RAM and 16 cores), and a memory footprint that turns the full
-38k × 56k map from "cannot load" into a ~3-minute, ~150 MB batch job on this machine.
+38k × 56k map from "cannot load" into a ~3-minute, ~150 MB batch job on the reference machine. On
+other hardware the absolute numbers move; the folds below are order-of-magnitude and hardware-dependent.
+
+### How the numbers vary by machine
+
+- **Cores.** `--threads` defaults to all logical CPUs (`std::thread::available_parallelism`). Scaling is
+  near-linear until memory bandwidth, libdeflate or disk saturates: on the reference machine the 4096²
+  level-6 export went from 6.70 s on 1 thread to 1.40 s on 16 (4.8×, not 16×), the rest being PNG
+  decode/band reading, region assembly and I/O. More physical cores help; SMT helps less.
+- **Single-thread speed.** A chunk costs ~85 µs of CPU at level 6 on the reference machine (block fill,
+  direct NBT, libdeflate). Faster or slower cores scale that roughly linearly, so CPU-time-per-chunk
+  folds against WorldPainter are the most portable metric: both sides run on the same CPU.
+- **Disk.** Output is ~3.9 KB/chunk (257 MB for 65,536 chunks; ~32 GB for the full map). The 1.40 s
+  4096² run implies ~185 MB/s sustained writes; slower disks, network shares or on-access virus
+  scanners will cap large exports. Region files are written sequentially, so an SSD/NVMe is recommended.
+- **RAM.** Bounded by the 512-row band buffers (4 bytes × 512 rows × width), per-thread scratch and one
+  region's compressed chunks; it does not grow with map height. 4096 wide → ~8 MB of bands (~26–29 MB
+  RSS observed); 56,000 wide → ~112 MB of bands (~150 MB RSS); 256 wide → a few MB.
+- **Compression level.** Level 1 is fastest and slightly larger, 6 is the default balance, 9–12 are
+  smaller but slower (table above); on large maps level 1 was ~20% faster than level 6.
+- **WorldPainter comparison.** Its 256² time is dominated by fixed JVM/Swing/Nashorn startup plus a
+  single-threaded region, so a faster CPU or newer JVM shrinks both its startup and the small-scene
+  wall fold. More cores increase the large-map fold (its lighting pass is serial per region, merna
+  parallelizes per chunk). The "cannot load" limit for 38k × 56k is memory (~250 MB per export thread
+  plus world/tile objects) and applies to any normal PC.
+- **Measure your own machine:** `merna bench --maps DIR --threads N --levels 1,3,6,9 --json` reports
+  `logical_cpus`, `threads`, and per-level timings, throughput and output bytes; time `merna export`
+  for wall clock and compare against `wpscript` on the same box.
 
 ## Repository
 
