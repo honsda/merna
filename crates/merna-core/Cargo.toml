@@ -1,0 +1,7 @@
+[package]
+name = "merna-core"
+version = "0.1.0"
+edition = "2021"
+description = "Streaming map -> Minecraft Anvil exporter core (skeleton)"
+
+[dependencies]

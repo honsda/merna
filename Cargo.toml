@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/merna-core", "crates/merna-cli"]
+resolver = "2"

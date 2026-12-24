@@ -1,0 +1,19 @@
+/target/
+**/*.rs.bk
+Cargo.lock.bak
+
+# data / outputs (never committed)
+/maps/
+/world/
+/out/
+*.mca
+*.world
+*.png
+!docs/**/*.png
+
+# editor / OS
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db

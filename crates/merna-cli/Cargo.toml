@@ -1,0 +1,12 @@
+[package]
+name = "merna-cli"
+version = "0.1.0"
+edition = "2021"
+description = "Headless map -> Minecraft Anvil exporter (skeleton)"
+
+[[bin]]
+name = "merna"
+path = "src/main.rs"
+
+[dependencies]
+merna-core = { path = "../merna-core" }
