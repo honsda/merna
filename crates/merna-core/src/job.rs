@@ -1,0 +1,570 @@
+//! Streaming export job: PNG rows -> bands of 512 rows -> chunks (rayon) -> region files.
+//!
+//! Memory is bounded by one band of the four maps (`512 * width` bytes each) plus one region's
+//! compressed chunks, regardless of the map height.
+
+use crate::chunk::{build_chunk_nbt, ChunkColumns, ChunkScratch};
+use crate::level::{patch_level_dat, LevelPatch, DEFAULT_LEVEL_TEMPLATE};
+use crate::meta::SceneMeta;
+use crate::png::RowReader;
+use crate::region::write_region;
+use crate::terrain::{majority_biome_id, BiomeTable};
+use crate::MernaError;
+use libdeflater::{CompressionError, CompressionLvl, Compressor};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+fn default_compression() -> i32 {
+    6
+}
+
+/// Everything needed to run an export. Fields map 1:1 to CLI flags / JSON API fields.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportOptions {
+    /// Directory containing `height.png`, `water.png`, `materials.png`, `biomes.png` and `meta.js`.
+    pub maps: PathBuf,
+    /// Output world directory (gets `level.dat` and `region/r.x.z.mca`).
+    pub out: PathBuf,
+    /// Worker threads (default: all logical cores).
+    #[serde(default)]
+    pub threads: Option<usize>,
+    /// libdeflate level 1..=12 (default 6).
+    #[serde(default = "default_compression")]
+    pub compression: i32,
+    /// Re-export regions even if their `.mca` file already exists.
+    #[serde(default)]
+    pub force: bool,
+    /// Explicit region coordinates `(x, z)` to export (empty = all).
+    #[serde(default)]
+    pub regions: Vec<(i32, i32)>,
+    /// Inclusive region range `((x1, z1), (x2, z2))`.
+    #[serde(default)]
+    pub region_range: Option<((i32, i32), (i32, i32))>,
+    /// World seed written to `level.dat` (default: derived from the scene id).
+    #[serde(default)]
+    pub seed: Option<i64>,
+    /// Level name written to `level.dat` (default: scene id).
+    #[serde(default)]
+    pub level_name: Option<String>,
+    /// Custom `level.dat` template (default: the bundled verified 1.18 template).
+    #[serde(default)]
+    pub level_template: Option<PathBuf>,
+    /// Do not write `level.dat`.
+    #[serde(default)]
+    pub no_level: bool,
+}
+
+impl ExportOptions {
+    pub fn new(maps: impl Into<PathBuf>, out: impl Into<PathBuf>) -> ExportOptions {
+        ExportOptions {
+            maps: maps.into(),
+            out: out.into(),
+            threads: None,
+            compression: default_compression(),
+            force: false,
+            regions: Vec::new(),
+            region_range: None,
+            seed: None,
+            level_name: None,
+            level_template: None,
+            no_level: false,
+        }
+    }
+}
+
+/// Snapshot passed to the progress callback.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Progress {
+    pub phase: &'static str,
+    pub regions_total: usize,
+    pub regions_done: usize,
+    pub regions_skipped: usize,
+    pub chunks_done: usize,
+    pub bytes_written: u64,
+    pub elapsed_ms: f64,
+}
+
+/// Result of an export run.
+#[derive(Debug, Clone, Serialize)]
+pub struct ExportReport {
+    pub scene: String,
+    pub map_width: u32,
+    pub map_height: u32,
+    pub regions_total: usize,
+    pub regions_written: usize,
+    pub regions_skipped: usize,
+    pub chunks: usize,
+    pub bytes_written: u64,
+    pub elapsed_ms: f64,
+    pub chunks_per_sec: f64,
+    pub spawn: (i32, i32, i32),
+    pub seed: i64,
+    pub threads: usize,
+    pub compression: i32,
+    pub out: String,
+    pub level_dat: bool,
+}
+
+/// Cooperative cancellation token (shared with the GUI/API).
+#[derive(Clone, Default)]
+pub struct CancelToken(Arc<AtomicBool>);
+
+impl CancelToken {
+    pub fn new() -> CancelToken {
+        CancelToken(Arc::new(AtomicBool::new(false)))
+    }
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+pub fn region_path(out: &Path, rx: i32, rz: i32) -> PathBuf {
+    out.join("region").join(format!("r.{rx}.{rz}.mca"))
+}
+
+struct Band {
+    row0: u32,
+    rows: u32,
+    width: u32,
+    height: u32,
+    h: Vec<u8>,
+    w: Vec<u8>,
+    m: Vec<u8>,
+    b: Vec<u8>,
+}
+
+impl Band {
+    fn new(width: u32, height: u32) -> Band {
+        Band {
+            row0: 0,
+            rows: 0,
+            width,
+            height,
+            h: Vec::new(),
+            w: Vec::new(),
+            m: Vec::new(),
+            b: Vec::new(),
+        }
+    }
+}
+
+struct Worker {
+    cols: ChunkColumns,
+    cscratch: ChunkScratch,
+    nbt: Vec<u8>,
+    comp: Vec<u8>,
+    compressor: Compressor,
+}
+
+impl Worker {
+    fn new(level: i32) -> Worker {
+        let lvl = CompressionLvl::new(level).expect("compression level validated");
+        Worker {
+            cols: ChunkColumns::default(),
+            cscratch: ChunkScratch::new(),
+            nbt: Vec::with_capacity(48 * 1024),
+            comp: vec![0u8; 128 * 1024],
+            compressor: Compressor::new(lvl),
+        }
+    }
+
+    fn compress(&mut self) -> usize {
+        loop {
+            match self.compressor.zlib_compress(&self.nbt, &mut self.comp) {
+                Ok(n) => return n,
+                Err(CompressionError::InsufficientSpace) => {
+                    let c = self.comp.len() * 2;
+                    self.comp.resize(c, 0);
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn fill_columns(
+    cols: &mut ChunkColumns,
+    cx: i32,
+    cz: i32,
+    band: &Band,
+    hoff: i32,
+    biomes: &BiomeTable,
+) {
+    let width = band.width as usize;
+    let biome_n = biomes.len().max(1);
+    let max_x = width as i32 - 1;
+    let max_z = band.height as i32 - 1;
+    let x0 = cx * 16;
+    let z0 = cz * 16;
+    let mut btmp = [0u8; 256];
+
+    for z in 0..16usize {
+        let wz = (z0 + z as i32).clamp(0, max_z);
+        let row = (wz - band.row0 as i32) as usize;
+        let rowoff = row * width;
+        for x in 0..16usize {
+            let wx = (x0 + x as i32).clamp(0, max_x) as usize;
+            let i = rowoff + wx;
+            let ci = z * 16 + x;
+            cols.h[ci] = band.h[i] as i32 - hoff;
+            cols.w[ci] = band.w[i] as i32 - hoff;
+            cols.mat[ci] = band.m[i];
+            let bi = (band.b[i] as usize).min(biome_n - 1);
+            btmp[ci] = bi as u8;
+        }
+    }
+
+    // Majority biome per 4x4 cell, reproducing WorldPainter's getMostPrevalentBiome exactly
+    // (early win at 8 occurrences in row-major order, otherwise lowest numeric id on ties).
+    for z4 in 0..4usize {
+        for x4 in 0..4usize {
+            let mut cell = [0u16; 16];
+            for dz in 0..4usize {
+                let base = (z4 * 4 + dz) * 16 + x4 * 4;
+                for dx in 0..4usize {
+                    cell[dz * 4 + dx] = biomes.id_at(btmp[base + dx] as usize);
+                }
+            }
+            cols.biome_cell[z4 * 4 + x4] = majority_biome_id(&cell);
+        }
+    }
+}
+
+/// Build, compress and write one region. Returns `(chunks, bytes_written, raw_bytes)`.
+fn build_region(
+    rx: i32,
+    rz: i32,
+    band: &Band,
+    meta: &SceneMeta,
+    biomes: &BiomeTable,
+    threads: usize,
+    level: i32,
+    now_secs: u32,
+    out: &Path,
+) -> Result<(usize, u64, u64), MernaError> {
+    let mut list: Vec<(u16, i32, i32)> = Vec::with_capacity(1024);
+    for lcz in 0..32i32 {
+        let cz = rz * 32 + lcz;
+        if (cz * 16) as u32 >= band.height {
+            break;
+        }
+        for lcx in 0..32i32 {
+            let cx = rx * 32 + lcx;
+            if (cx * 16) as u32 >= band.width {
+                break;
+            }
+            let li = ((cx & 31) + ((cz & 31) << 5)) as u16;
+            list.push((li, cx, cz));
+        }
+    }
+    let n = list.len();
+    let tasks = threads.min(n).max(1);
+    let per_task = (n + tasks - 1) / tasks;
+    let hoff = meta.hoff;
+
+    let parts: Vec<Vec<(u16, Vec<u8>, u64)>> = list
+        .par_chunks(per_task)
+        .map(|slice| {
+            let mut w = Worker::new(level);
+            let mut out = Vec::with_capacity(slice.len());
+            for &(li, cx, cz) in slice {
+                fill_columns(&mut w.cols, cx, cz, band, hoff, biomes);
+                build_chunk_nbt(cx, cz, &w.cols, biomes, &mut w.cscratch, &mut w.nbt);
+                let raw_len = w.nbt.len() as u64;
+                let clen = w.compress();
+                out.push((li, w.comp[..clen].to_vec(), raw_len));
+            }
+            out
+        })
+        .collect();
+
+    let mut chunks: Vec<(u16, Vec<u8>)> = Vec::with_capacity(n);
+    let mut raw_total = 0u64;
+    for p in parts {
+        for (li, payload, raw) in p {
+            raw_total += raw;
+            chunks.push((li, payload));
+        }
+    }
+    let bytes = write_region(&region_path(out, rx, rz), &chunks, now_secs).map_err(MernaError::msg)?;
+    Ok((chunks.len(), bytes, raw_total))
+}
+
+/// Run an export.
+pub fn export(
+    opts: &ExportOptions,
+    progress: Option<&(dyn Fn(&Progress) + Send + Sync)>,
+    cancel: Option<&CancelToken>,
+) -> Result<ExportReport, MernaError> {
+    let t0 = Instant::now();
+    if !(1..=12).contains(&opts.compression) {
+        return Err(MernaError::msg(format!(
+            "compression level {} out of range (1..=12)",
+            opts.compression
+        )));
+    }
+    let meta = SceneMeta::load(&opts.maps)?;
+
+    let mut rh = RowReader::open(&opts.maps.join("height.png"))?;
+    let mut rw = RowReader::open(&opts.maps.join("water.png"))?;
+    let mut rm = RowReader::open(&opts.maps.join("materials.png"))?;
+    let mut rb = RowReader::open(&opts.maps.join("biomes.png"))?;
+    let width = rh.width();
+    let height = rh.height();
+    for (name, w, h) in [
+        ("water.png", rw.width(), rw.height()),
+        ("materials.png", rm.width(), rm.height()),
+        ("biomes.png", rb.width(), rb.height()),
+    ] {
+        if (w, h) != (width, height) {
+            return Err(MernaError::msg(format!(
+                "{name} is {w}x{h} but height.png is {width}x{height}"
+            )));
+        }
+    }
+
+    let biomes = BiomeTable::from_meta(&meta);
+    let threads = opts
+        .threads
+        .filter(|&t| t > 0)
+        .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4));
+    let nrx = ((width + 511) / 512) as i32;
+    let nrz = ((height + 511) / 512) as i32;
+
+    let mut planned = vec![false; (nrx * nrz) as usize];
+    let mut regions_total = 0usize;
+    let mut regions_skipped = 0usize;
+    for rz in 0..nrz {
+        for rx in 0..nrx {
+            if let Some(((x1, z1), (x2, z2))) = opts.region_range {
+                if rx < x1 || rx > x2 || rz < z1 || rz > z2 {
+                    continue;
+                }
+            }
+            if !opts.regions.is_empty() && !opts.regions.contains(&(rx, rz)) {
+                continue;
+            }
+            regions_total += 1;
+            let p = region_path(&opts.out, rx, rz);
+            if p.is_file() && !opts.force {
+                regions_skipped += 1;
+                continue;
+            }
+            planned[(rz * nrx + rx) as usize] = true;
+        }
+    }
+
+    let seed = opts
+        .seed
+        .unwrap_or_else(|| (fnv1a64(meta.id.as_bytes()) & 0x0000_FFFF_FFFF_FFFF) as i64);
+    let level_name = opts.level_name.clone().unwrap_or_else(|| meta.id.clone());
+
+    let mut report = ExportReport {
+        scene: meta.id.clone(),
+        map_width: width,
+        map_height: height,
+        regions_total,
+        regions_written: 0,
+        regions_skipped,
+        chunks: 0,
+        bytes_written: 0,
+        elapsed_ms: 0.0,
+        chunks_per_sec: 0.0,
+        spawn: (width as i32 / 2, 64, height as i32 / 2),
+        seed,
+        threads,
+        compression: opts.compression,
+        out: opts.out.display().to_string(),
+        level_dat: false,
+    };
+
+    fs::create_dir_all(opts.out.join("region"))
+        .map_err(|e| MernaError::msg(format!("cannot create {}: {e}", opts.out.display())))?;
+
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let now_secs = (now_ms / 1000) as u32;
+
+    let any_planned = planned.iter().any(|&p| p);
+    let mut spawn: Option<(i32, i32, i32)> = None;
+
+    if any_planned {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .map_err(|e| MernaError::msg(format!("thread pool: {e}")))?;
+
+        let mut band = Band::new(width, height);
+        let center_row = height / 2;
+        let mut regions_done = 0usize;
+
+        for bz in 0..nrz {
+            let row0 = bz as u32 * 512;
+            let rows = (height - row0).min(512);
+            let n = rows as usize * width as usize;
+            band.row0 = row0;
+            band.rows = rows;
+            band.h.resize(n, 0);
+            band.w.resize(n, 0);
+            band.m.resize(n, 0);
+            band.b.resize(n, 0);
+            for r in 0..rows as usize {
+                let off = r * width as usize;
+                let dst = &mut band.h[off..off + width as usize];
+                if !rh.read_row_into(dst).map_err(MernaError::msg)? {
+                    return Err(MernaError::msg("height.png ended early"));
+                }
+                let dst = &mut band.w[off..off + width as usize];
+                if !rw.read_row_into(dst).map_err(MernaError::msg)? {
+                    return Err(MernaError::msg("water.png ended early"));
+                }
+                let dst = &mut band.m[off..off + width as usize];
+                if !rm.read_row_into(dst).map_err(MernaError::msg)? {
+                    return Err(MernaError::msg("materials.png ended early"));
+                }
+                let dst = &mut band.b[off..off + width as usize];
+                if !rb.read_row_into(dst).map_err(MernaError::msg)? {
+                    return Err(MernaError::msg("biomes.png ended early"));
+                }
+            }
+
+            if spawn.is_none() && center_row >= row0 && center_row < row0 + rows {
+                spawn = Some(find_spawn(&band, (center_row - row0) as usize, meta.hoff));
+            }
+
+            for rx in 0..nrx {
+                if !planned[(bz * nrx + rx) as usize] {
+                    continue;
+                }
+                if let Some(c) = cancel {
+                    if c.is_cancelled() {
+                        return Err(MernaError::msg("cancelled"));
+                    }
+                }
+                let (chunks, bytes, raw) = pool.install(|| {
+                    build_region(
+                        rx,
+                        bz,
+                        &band,
+                        &meta,
+                        &biomes,
+                        threads,
+                        opts.compression,
+                        now_secs,
+                        &opts.out,
+                    )
+                })?;
+                let _ = raw;
+                report.regions_written += 1;
+                report.chunks += chunks;
+                report.bytes_written += bytes;
+                regions_done += 1;
+                if let Some(cb) = progress {
+                    cb(&Progress {
+                        phase: "export",
+                        regions_total,
+                        regions_done,
+                        regions_skipped,
+                        chunks_done: report.chunks,
+                        bytes_written: report.bytes_written,
+                        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    });
+                }
+            }
+        }
+        if let Some(s) = spawn {
+            report.spawn = s;
+        }
+    }
+
+    // level.dat
+    if !opts.no_level {
+        let level_path = opts.out.join("level.dat");
+        let write_level = any_planned || !level_path.is_file();
+        if write_level {
+            let custom;
+            let template: &[u8] = match &opts.level_template {
+                Some(p) => {
+                    custom = fs::read(p).map_err(|e| {
+                        MernaError::msg(format!("cannot read level template {}: {e}", p.display()))
+                    })?;
+                    &custom
+                }
+                None => DEFAULT_LEVEL_TEMPLATE,
+            };
+            let gz = patch_level_dat(
+                template,
+                &LevelPatch {
+                    level_name,
+                    seed,
+                    spawn: report.spawn,
+                    now_ms,
+                },
+            )
+            .map_err(MernaError::msg)?;
+            fs::write(&level_path, &gz)
+                .map_err(|e| MernaError::msg(format!("cannot write {}: {e}", level_path.display())))?;
+            report.level_dat = true;
+        }
+    }
+
+    report.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    report.chunks_per_sec = if report.elapsed_ms > 0.0 {
+        report.chunks as f64 / (report.elapsed_ms / 1000.0)
+    } else {
+        0.0
+    };
+    if let Some(cb) = progress {
+        cb(&Progress {
+            phase: "done",
+            regions_total,
+            regions_done: report.regions_written,
+            regions_skipped,
+            chunks_done: report.chunks,
+            bytes_written: report.bytes_written,
+            elapsed_ms: report.elapsed_ms,
+        });
+    }
+    Ok(report)
+}
+
+fn find_spawn(band: &Band, row_idx: usize, hoff: i32) -> (i32, i32, i32) {
+    let width = band.width as i32;
+    let row = row_idx * band.width as usize;
+    let cx = width / 2;
+    for d in 0..=width / 2 {
+        for &x in &[cx + d, cx - d] {
+            if x < 0 || x >= width {
+                continue;
+            }
+            let i = row + x as usize;
+            let h = band.h[i] as i32 - hoff;
+            let w = band.w[i] as i32 - hoff;
+            if w <= h {
+                return (x, h + 1, band.row0 as i32 + row_idx as i32);
+            }
+        }
+    }
+    let i = row + cx as usize;
+    (cx, band.h[i] as i32 - hoff + 1, band.row0 as i32 + row_idx as i32)
+}
+
+/// FNV-1a 64-bit (used for the default seed derived from the scene id).
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}

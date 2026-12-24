@@ -1,0 +1,742 @@
+//! Verification: read back an exported world and check it
+//!
+//! 1. against the input maps (every block column, every heightmap, every biome cell), and
+//! 2. optionally against a WorldPainter-exported reference world (terrain top, water top, biomes).
+
+use crate::chunk::{block_at, DATA_VERSION};
+use crate::level::gzip_decompress;
+use crate::meta::SceneMeta;
+use crate::nbt::{self, Value};
+use crate::png::RowReader;
+use crate::region::read_region_raw;
+use crate::terrain::*;
+use crate::MernaError;
+use libdeflater::{DecompressionError, Decompressor};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifyOptions {
+    pub maps: PathBuf,
+    pub world: PathBuf,
+    /// Optional WorldPainter reference world directory (containing `region/r.x.z.mca`).
+    #[serde(default)]
+    pub reference: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ReferenceReport {
+    pub ref_chunks: usize,
+    pub chunks_compared: usize,
+    pub columns_compared: u64,
+    pub top_height_mismatches: u64,
+    pub top_block_mismatches: u64,
+    /// Mesa columns skipped because WorldPainter's mesa strata seed is random per world import
+    /// (`new Random().nextLong()` in `ImportHeightMapOp`) and is not stored in the exported
+    /// world, so the reference's strata table and layer-depth noise cannot be reproduced. Both
+    /// blocks are valid mesa strata materials.
+    pub mesa_strata_skipped: u64,
+    pub water_top_mismatches: u64,
+    /// Columns where WorldPainter's surface objects (chests, plants, ...) sit on the top water
+    /// block, so the reference has no water there; these are not counted as mismatches.
+    pub water_top_decorated_skipped: u64,
+    pub biome_cells_compared: u64,
+    pub biome_cell_mismatches: u64,
+    pub missing_in_world: u64,
+    pub missing_in_reference: u64,
+    pub samples: Vec<String>,
+    pub ok: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct VerifyReport {
+    pub world_chunks: usize,
+    pub map_chunks: usize,
+    pub missing_chunks: usize,
+    pub extra_chunks: usize,
+    pub blocks_checked: u64,
+    pub block_mismatches: u64,
+    pub heightmap_mismatches: u64,
+    pub biome_cells_checked: u64,
+    pub biome_mismatches: u64,
+    pub meta_errors: Vec<String>,
+    pub reference: Option<ReferenceReport>,
+    pub ok: bool,
+    pub elapsed_ms: f64,
+}
+
+// ---------------------------------------------------------------------------
+// Reading chunks back
+// ---------------------------------------------------------------------------
+
+fn zlib_decompress(d: &mut Decompressor, data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut cap = 64 * 1024usize;
+    loop {
+        let mut out = vec![0u8; cap];
+        match d.zlib_decompress(data, &mut out) {
+            Ok(n) => {
+                out.truncate(n);
+                return Ok(out);
+            }
+            Err(DecompressionError::InsufficientSpace) if cap < 64 * 1024 * 1024 => cap *= 2,
+            Err(e) => return Err(format!("zlib: {e}")),
+        }
+    }
+}
+
+struct Palette {
+    data: Vec<i64>,
+    bits: u32,
+    single: bool,
+}
+
+impl Palette {
+    fn index(&self, idx: usize) -> usize {
+        if self.single || self.data.is_empty() {
+            return 0;
+        }
+        let per = (64 / self.bits) as usize;
+        let li = idx / per;
+        if li >= self.data.len() {
+            return 0;
+        }
+        let sh = (idx % per) * self.bits as usize;
+        let mask = if self.bits >= 64 { u64::MAX } else { (1u64 << self.bits) - 1 };
+        (((self.data[li] as u64) >> sh) & mask) as usize
+    }
+}
+
+fn bits_for(k: usize, min_bits: u32) -> u32 {
+    let b = if k <= 1 { 0 } else { 32 - ((k as u32) - 1).leading_zeros() };
+    b.max(min_bits)
+}
+
+struct SectionView {
+    blocks: Palette,
+    block_names: Vec<String>,
+    biomes: Palette,
+    biome_names: Vec<String>,
+}
+
+pub struct ChunkView {
+    sections: Vec<Option<SectionView>>,
+    heightmaps: BTreeMap<String, Vec<i64>>,
+    pub data_version: i32,
+    pub status: String,
+}
+
+impl ChunkView {
+    pub fn from_nbt(v: &Value) -> Result<ChunkView, String> {
+        let data_version = v.get("DataVersion").and_then(|x| x.as_i32()).unwrap_or(0);
+        let status = v.get("Status").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let mut sections: Vec<Option<SectionView>> = (0..SECTION_COUNT).map(|_| None).collect();
+        if let Some(list) = v.get("sections").and_then(|x| x.as_list()) {
+            for s in list {
+                let y = s.get("Y").and_then(|x| x.as_i32()).unwrap_or(i32::MIN);
+                let si = y - MIN_SECTION;
+                if si < 0 || si as usize >= SECTION_COUNT {
+                    continue;
+                }
+                // block_states
+                let mut block_names = Vec::new();
+                let mut blocks = Palette { data: Vec::new(), bits: 4, single: true };
+                if let Some(bs) = s.get("block_states") {
+                    if let Some(pal) = bs.get("palette").and_then(|x| x.as_list()) {
+                        for p in pal {
+                            let name = p
+                                .get("Name")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("minecraft:air")
+                                .to_string();
+                            block_names.push(name);
+                        }
+                    }
+                    if let Some(data) = bs.get("data").and_then(|x| x.as_long_array()) {
+                        blocks.data = data.clone();
+                    }
+                    let k = block_names.len().max(1);
+                    blocks.bits = bits_for(k, 4);
+                    blocks.single = block_names.len() <= 1 || blocks.data.is_empty();
+                }
+                // biomes
+                let mut biome_names = Vec::new();
+                let mut biomes = Palette { data: Vec::new(), bits: 1, single: true };
+                if let Some(b) = s.get("biomes") {
+                    if let Some(pal) = b.get("palette").and_then(|x| x.as_list()) {
+                        for p in pal {
+                            biome_names.push(p.as_str().unwrap_or("").to_string());
+                        }
+                    }
+                    if let Some(data) = b.get("data").and_then(|x| x.as_long_array()) {
+                        biomes.data = data.clone();
+                    }
+                    let k = biome_names.len().max(1);
+                    biomes.bits = bits_for(k, 1);
+                    biomes.single = biome_names.len() <= 1 || biomes.data.is_empty();
+                }
+                sections[si as usize] = Some(SectionView {
+                    blocks,
+                    block_names,
+                    biomes,
+                    biome_names,
+                });
+            }
+        }
+        let mut heightmaps = BTreeMap::new();
+        if let Some(hm) = v.get("Heightmaps").and_then(|x| x.as_compound()) {
+            for (k, val) in hm {
+                if let Some(arr) = val.as_long_array() {
+                    heightmaps.insert(k.clone(), arr.clone());
+                }
+            }
+        }
+        Ok(ChunkView {
+            sections,
+            heightmaps,
+            data_version,
+            status,
+        })
+    }
+
+    #[inline]
+    pub fn block(&self, x: i32, y: i32, z: i32) -> &str {
+        let si = (y.div_euclid(16) - MIN_SECTION) as usize;
+        match self.sections.get(si).and_then(|s| s.as_ref()) {
+            None => "minecraft:air",
+            Some(sec) => {
+                if sec.block_names.is_empty() {
+                    return "minecraft:air";
+                }
+                let idx = (((y & 15) << 8) | ((z & 15) << 4) | (x & 15)) as usize;
+                let pi = sec.blocks.index(idx).min(sec.block_names.len() - 1);
+                &sec.block_names[pi]
+            }
+        }
+    }
+
+    /// Biome name at a block position, or `None` if the chunk has no section (or no biome
+    /// palette) there. WorldPainter only writes the sections that contain terrain, so an
+    /// absent section in a reference world is not a biome mismatch.
+    #[inline]
+    pub fn biome_opt(&self, x: i32, y: i32, z: i32) -> Option<&str> {
+        let si = (y.div_euclid(16) - MIN_SECTION) as usize;
+        let sec = self.sections.get(si).and_then(|s| s.as_ref())?;
+        if sec.biome_names.is_empty() {
+            return None;
+        }
+        let idx = ((((y >> 2) & 3) << 4) | (((z >> 2) & 3) << 2) | ((x >> 2) & 3)) as usize;
+        let pi = sec.biomes.index(idx).min(sec.biome_names.len() - 1);
+        Some(&sec.biome_names[pi])
+    }
+
+    #[inline]
+    pub fn biome(&self, x: i32, y: i32, z: i32) -> &str {
+        self.biome_opt(x, y, z).unwrap_or("")
+    }
+
+    fn heightmap_value(&self, name: &str, idx: usize) -> Option<i32> {
+        let arr = self.heightmaps.get(name)?;
+        let per = 7usize;
+        let li = idx / per;
+        if li >= arr.len() {
+            return None;
+        }
+        let sh = (idx % per) * 9;
+        Some((((arr[li] as u64) >> sh) & 0x1FF) as i32)
+    }
+}
+
+fn load_world_chunks(world: &Path) -> Result<BTreeMap<(i32, i32), ChunkView>, String> {
+    let region_dir = world.join("region");
+    let rd = fs::read_dir(&region_dir)
+        .map_err(|e| format!("cannot read {}: {e}", region_dir.display()))?;
+    let mut out = BTreeMap::new();
+    let mut dec = Decompressor::new();
+    let mut files: Vec<(i32, i32, PathBuf)> = Vec::new();
+    for e in rd {
+        let e = e.map_err(|e| e.to_string())?;
+        let name = e.file_name().to_string_lossy().to_string();
+        if !name.ends_with(".mca") {
+            continue;
+        }
+        let stem = name.trim_end_matches(".mca");
+        let parts: Vec<&str> = stem.split('.').collect();
+        if parts.len() != 3 || parts[0] != "r" {
+            continue;
+        }
+        let rx: i32 = parts[1].parse().map_err(|_| format!("bad region name {name}"))?;
+        let rz: i32 = parts[2].parse().map_err(|_| format!("bad region name {name}"))?;
+        files.push((rx, rz, e.path()));
+    }
+    files.sort();
+    for (rx, rz, path) in files {
+        for raw in read_region_raw(&path)? {
+            if raw.compression != 2 {
+                return Err(format!(
+                    "{}: unsupported compression type {}",
+                    path.display(),
+                    raw.compression
+                ));
+            }
+            let bytes = zlib_decompress(&mut dec, &raw.payload)?;
+            let root = nbt::read_compound(&bytes)?;
+            let cv = ChunkView::from_nbt(&root)?;
+            let lx = (raw.local_index & 31) as i32;
+            let lz = (raw.local_index >> 5) as i32;
+            out.insert((rx * 32 + lx, rz * 32 + lz), cv);
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Verification
+// ---------------------------------------------------------------------------
+
+struct MapData {
+    width: usize,
+    height: usize,
+    h: Vec<u8>,
+    w: Vec<u8>,
+    m: Vec<u8>,
+    b: Vec<u8>,
+}
+
+fn load_maps(maps: &Path) -> Result<MapData, String> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut dims = (0usize, 0usize);
+    for name in ["height.png", "water.png", "materials.png", "biomes.png"] {
+        let mut rr = RowReader::open(&maps.join(name))?;
+        let (w, h) = (rr.width() as usize, rr.height() as usize);
+        if dims == (0, 0) {
+            dims = (w, h);
+        } else if dims != (w, h) {
+            return Err(format!("{name} is {w}x{h}, expected {}x{}", dims.0, dims.1));
+        }
+        let mut buf = vec![0u8; w * h];
+        for r in 0..h {
+            if !rr.read_row_into(&mut buf[r * w..(r + 1) * w])? {
+                return Err(format!("{name} ended early"));
+            }
+        }
+        out.push(buf);
+    }
+    let mut it = out.into_iter();
+    Ok(MapData {
+        width: dims.0,
+        height: dims.1,
+        h: it.next().unwrap(),
+        w: it.next().unwrap(),
+        m: it.next().unwrap(),
+        b: it.next().unwrap(),
+    })
+}
+
+/// WorldPainter terrain blocks (used to find the terrain top in the reference world; plants, snow
+/// layers, lava, chests etc. above/below the terrain are ignored).
+fn is_wp_terrain(name: &str) -> bool {
+    let n = name.strip_prefix("minecraft:").unwrap_or(name);
+    matches!(
+        n,
+        "bedrock"
+            | "deepslate"
+            | "stone"
+            | "dirt"
+            | "grass_block"
+            | "podzol"
+            | "sand"
+            | "gravel"
+            | "mud"
+            | "snow_block"
+            | "red_sand"
+            | "terracotta"
+            | "andesite"
+            | "granite"
+            | "diorite"
+            | "tuff"
+            | "calcite"
+            | "clay"
+            | "coarse_dirt"
+            | "rooted_dirt"
+            | "packed_mud"
+            | "sandstone"
+            | "red_sandstone"
+            | "cobblestone"
+    ) || n.ends_with("_terracotta")
+        || n.ends_with("_ore")
+}
+
+/// The eight blocks WorldPainter's `Terrain.MESA` strata table is built from.
+fn is_mesa_strata_block(name: &str) -> bool {
+    let n = name.strip_prefix("minecraft:").unwrap_or(name);
+    matches!(
+        n,
+        "red_sand"
+            | "terracotta"
+            | "white_terracotta"
+            | "light_gray_terracotta"
+            | "yellow_terracotta"
+            | "orange_terracotta"
+            | "red_terracotta"
+            | "brown_terracotta"
+    )
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn expected_block(
+    y: i32,
+    h: i32,
+    w: i32,
+    top: u16,
+    sub: u16,
+    depth: i32,
+    mat: u8,
+    mesa_off: f32,
+) -> u16 {
+    block_at(y, h, w, top, sub, depth, mat, mesa_off)
+}
+
+/// Verify `opts.world` against `opts.maps` and optionally against `opts.reference`.
+pub fn verify(opts: &VerifyOptions) -> Result<VerifyReport, MernaError> {
+    let t0 = std::time::Instant::now();
+    let meta = SceneMeta::load(&opts.maps)?;
+    let biomes = BiomeTable::from_meta(&meta);
+    let biome_n = biomes.len().max(1);
+    let maps = load_maps(&opts.maps)?;
+    let world = load_world_chunks(&opts.world)?;
+    let width = maps.width;
+    let height = maps.height;
+    let hoff = meta.hoff;
+    let nchunks_x = (width + 15) / 16;
+    let nchunks_z = (height + 15) / 16;
+
+    let mut rep = VerifyReport::default();
+    rep.world_chunks = world.len();
+
+    // Expected chunk set.
+    let mut expected_keys: Vec<(i32, i32)> = Vec::with_capacity(nchunks_x * nchunks_z);
+    for cz in 0..nchunks_z {
+        for cx in 0..nchunks_x {
+            expected_keys.push((cx as i32, cz as i32));
+        }
+    }
+    rep.map_chunks = expected_keys.len();
+    for k in &expected_keys {
+        if !world.contains_key(k) {
+            rep.missing_chunks += 1;
+        }
+    }
+    rep.extra_chunks = world
+        .keys()
+        .filter(|k| k.0 < 0 || k.1 < 0 || k.0 >= nchunks_x as i32 || k.1 >= nchunks_z as i32)
+        .count();
+
+    let mut samples: Vec<String> = Vec::new();
+    let mut push_sample = |s: String| {
+        if samples.len() < 12 {
+            samples.push(s);
+        }
+    };
+
+    // ---- 1. world vs maps ----
+    for &(cx, cz) in &expected_keys {
+        let cv = match world.get(&(cx, cz)) {
+            Some(c) => c,
+            None => continue,
+        };
+        if cv.data_version != DATA_VERSION {
+            rep.meta_errors.push(format!(
+                "chunk ({cx},{cz}): DataVersion {} != {DATA_VERSION}",
+                cv.data_version
+            ));
+        }
+        if cv.status != "full" {
+            rep.meta_errors.push(format!("chunk ({cx},{cz}): Status {:?} != full", cv.status));
+        }
+
+        // biome cells for the chunk
+        let mut cells = [0u16; 16];
+        for z4 in 0..4usize {
+            for x4 in 0..4usize {
+                let mut cell = [0u16; 16];
+                for dz in 0..4usize {
+                    let wz = (cz * 16 + (z4 * 4) as i32 + dz as i32) as usize;
+                    let wz = wz.min(height - 1);
+                    for dx in 0..4usize {
+                        let wx = (cx * 16 + (x4 * 4) as i32 + dx as i32) as usize;
+                        let wx = wx.min(width - 1);
+                        let bi = (maps.b[wz * width + wx] as usize).min(biome_n - 1);
+                        cell[dz * 4 + dx] = biomes.id_at(bi);
+                    }
+                }
+                cells[z4 * 4 + x4] = majority_biome_id(&cell);
+            }
+        }
+        // check biome cells in every section
+        for sy in MIN_SECTION..=MAX_SECTION {
+            for z4 in 0..4usize {
+                for x4 in 0..4usize {
+                    rep.biome_cells_checked += 1;
+                    let want = biomes.name_by_id(cells[z4 * 4 + x4]);
+                    let got = cv.biome(x4 as i32 * 4, sy * 16, z4 as i32 * 4);
+                    if got != want {
+                        rep.biome_mismatches += 1;
+                        push_sample(format!(
+                            "chunk ({cx},{cz}) section {sy} biome cell ({x4},{z4}): world {got:?}, expected {want:?}"
+                        ));
+                    }
+                }
+            }
+        }
+
+        // heightmaps
+        for (hm_name, use_water) in [
+            ("MOTION_BLOCKING", true),
+            ("OCEAN_FLOOR", false),
+            ("WORLD_SURFACE", true),
+        ] {
+            let mut hm_ok = true;
+            for i in 0..256usize {
+                let x = i & 15;
+                let z = i >> 4;
+                let wx = (cx * 16 + x as i32).min(width as i32 - 1) as usize;
+                let wz = (cz * 16 + z as i32).min(height as i32 - 1) as usize;
+                let idx = wz * width + wx;
+                let h = maps.h[idx] as i32 - hoff;
+                let w = maps.w[idx] as i32 - hoff;
+                let y = if use_water { h.max(w) } else { h };
+                let want = (y - MIN_Y + 1).clamp(0, 511);
+                match cv.heightmap_value(hm_name, i) {
+                    Some(got) if got == want => {}
+                    _ => {
+                        hm_ok = false;
+                        break;
+                    }
+                }
+            }
+            if !hm_ok {
+                rep.heightmap_mismatches += 1;
+                push_sample(format!("chunk ({cx},{cz}): heightmap {hm_name} mismatch"));
+            }
+        }
+
+        // every block column
+        for z in 0..16usize {
+            let wz = (cz * 16 + z as i32).min(height as i32 - 1);
+            for x in 0..16usize {
+                let wx = (cx * 16 + x as i32).min(width as i32 - 1);
+                let idx = wz as usize * width + wx as usize;
+                let h = maps.h[idx] as i32 - hoff;
+                let w = maps.w[idx] as i32 - hoff;
+                let mat = maps.m[idx];
+                let mesa_off = if mat == MAT_MESA { mesa_offset(wx, wz) } else { 0.0 };
+                let (top, sub) = profile(mat);
+                let depth = layer_depth(mat, wx, wz, h);
+                let mut bad = 0u64;
+                let mut first_bad: Option<(i32, &'static str, &str)> = None;
+                for y in MIN_Y..MAX_Y {
+                    let want = expected_block(y, h, w, top, sub, depth, mat, mesa_off);
+                    let got = cv.block(x as i32, y, z as i32);
+                    rep.blocks_checked += 1;
+                    if got != BLOCKS[want as usize].0 {
+                        bad += 1;
+                        if first_bad.is_none() {
+                            first_bad = Some((y, BLOCKS[want as usize].0, got));
+                        }
+                    }
+                }
+                if bad > 0 {
+                    rep.block_mismatches += bad;
+                    if let Some((y, want, got)) = first_bad {
+                        push_sample(format!(
+                            "chunk ({cx},{cz}) column ({wx},{wz}) y={y}: world {got:?}, expected {want:?} ({bad} blocks in column)"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- 2. world vs WorldPainter reference ----
+    let mut reference_report: Option<ReferenceReport> = None;
+    if let Some(ref_dir) = &opts.reference {
+        let reference = load_world_chunks(ref_dir).map_err(MernaError::msg)?;
+        let mut rr = ReferenceReport {
+            ref_chunks: reference.len(),
+            ..Default::default()
+        };
+        let mut rsamples: Vec<String> = Vec::new();
+        let mut rsample = |s: String| {
+            if rsamples.len() < 10 {
+                rsamples.push(s);
+            }
+        };
+        for (&(cx, cz), rv) in &reference {
+            let wv = match world.get(&(cx, cz)) {
+                Some(w) => w,
+                None => {
+                    rr.missing_in_world += 1;
+                    continue;
+                }
+            };
+            rr.chunks_compared += 1;
+            for z in 0..16usize {
+                let wz = (cz * 16 + z as i32).min(height as i32 - 1);
+                for x in 0..16usize {
+                    let wx = (cx * 16 + x as i32).min(width as i32 - 1);
+                    let idx = wz as usize * width + wx as usize;
+                    let h = maps.h[idx] as i32 - hoff;
+                    let w = maps.w[idx] as i32 - hoff;
+
+                    // reference terrain top + water top
+                    let mut ref_top: Option<(i32, &str)> = None;
+                    let mut ref_water: Option<i32> = None;
+                    let mut y = MAX_Y - 1;
+                    while y >= MIN_Y {
+                        let b = rv.block(x as i32, y, z as i32);
+                        if is_wp_terrain(b) {
+                            ref_top = Some((y, b));
+                            break;
+                        }
+                        if b == "minecraft:water" && ref_water.is_none() {
+                            ref_water = Some(y);
+                        }
+                        y -= 1;
+                    }
+                    rr.columns_compared += 1;
+                    let our_top_y = h;
+                    let our_top_block = wv.block(x as i32, our_top_y, z as i32);
+                    let our_water = if w > h { Some(w) } else { None };
+
+                    match ref_top {
+                        None => {
+                            rr.top_height_mismatches += 1;
+                            rsample(format!(
+                                "({wx},{wz}): reference has no terrain top; world top {our_top_block} at {our_top_y}"
+                            ));
+                        }
+                        Some((ry, rname)) => {
+                            if ry != our_top_y {
+                                rr.top_height_mismatches += 1;
+                                rsample(format!(
+                                    "({wx},{wz}): top height reference {ry} ({rname}), world {our_top_y} ({our_top_block})"
+                                ));
+                            }
+                            if rname != our_top_block {
+                                if is_mesa_strata_block(rname) && is_mesa_strata_block(our_top_block) {
+                                    rr.mesa_strata_skipped += 1;
+                                } else {
+                                    rr.top_block_mismatches += 1;
+                                    rsample(format!(
+                                        "({wx},{wz}): top block reference {rname}, world {our_top_block}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    let ref_water_top = match ref_water {
+                        Some(wy) if ref_top.map(|(ty, _)| wy > ty).unwrap_or(true) => Some(wy),
+                        _ => None,
+                    };
+                    if ref_water_top != our_water {
+                        // WorldPainter places surface objects (chests, plants, ...) that can occupy
+                        // the top water block of a column; that is not a terrain difference.
+                        let decorated = match (ref_top, our_water) {
+                            (Some((ty, _)), Some(ow)) if ref_water_top.is_none() && ow > ty => {
+                                let b = rv.block(x as i32, ow, z as i32);
+                                b != "minecraft:air" && b != "minecraft:water" && !is_wp_terrain(b)
+                            }
+                            _ => false,
+                        };
+                        if decorated {
+                            rr.water_top_decorated_skipped += 1;
+                        } else {
+                            rr.water_top_mismatches += 1;
+                            rsample(format!(
+                                "({wx},{wz}): water top reference {ref_water_top:?}, world {our_water:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+            // biomes: 4x4 cells in section 0 and section 10 (only where the reference has
+            // that section; WorldPainter omits sections above the terrain)
+            for &sy in &[0i32, 10i32] {
+                for z4 in 0..4i32 {
+                    for x4 in 0..4i32 {
+                        let Some(b) = rv.biome_opt(x4 * 4, sy * 16, z4 * 4) else {
+                            continue;
+                        };
+                        rr.biome_cells_compared += 1;
+                        let a = wv.biome(x4 * 4, sy * 16, z4 * 4);
+                        if a != b {
+                            rr.biome_cell_mismatches += 1;
+                            rsample(format!(
+                                "chunk ({cx},{cz}) section {sy} biome cell ({x4},{z4}): reference {b:?}, world {a:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        for k in world.keys() {
+            if !reference.contains_key(k) {
+                rr.missing_in_reference += 1;
+            }
+        }
+        rr.samples = rsamples;
+        rr.ok = rr.top_height_mismatches == 0
+            && rr.top_block_mismatches == 0
+            && rr.water_top_mismatches == 0
+            && rr.biome_cell_mismatches == 0
+            && rr.missing_in_world == 0
+            && rr.missing_in_reference == 0;
+        reference_report = Some(rr);
+    }
+
+    rep.ok = rep.missing_chunks == 0
+        && rep.extra_chunks == 0
+        && rep.block_mismatches == 0
+        && rep.heightmap_mismatches == 0
+        && rep.biome_mismatches == 0
+        && rep.meta_errors.is_empty()
+        && reference_report.as_ref().map(|r| r.ok).unwrap_or(true);
+    rep.reference = reference_report;
+    rep.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    // Attach samples into a side channel: VerifyReport has no samples field for the map check,
+    // so expose them through meta_errors if there are block mismatches and no meta error yet.
+    if !samples.is_empty() {
+        for s in samples {
+            rep.meta_errors.push(s);
+        }
+    }
+    Ok(rep)
+}
+
+/// Check `level.dat` consistency with the world (helper for `merna info`/tests).
+pub fn check_level_dat(path: &Path, expect_name: &str) -> Result<String, String> {
+    let gz = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let raw = gzip_decompress(&gz, 64 * 1024 * 1024)?;
+    let root = nbt::read_compound(&raw)?;
+    let data = root.get("Data").ok_or("missing Data")?;
+    let name = data.get("LevelName").and_then(|v| v.as_str()).unwrap_or("");
+    let spawn_x = data.get("SpawnX").and_then(|v| v.as_i64()).unwrap_or(0);
+    let spawn_y = data.get("SpawnY").and_then(|v| v.as_i64()).unwrap_or(0);
+    let spawn_z = data.get("SpawnZ").and_then(|v| v.as_i64()).unwrap_or(0);
+    let _ = fnv1a64(b"");
+    if name != expect_name {
+        return Err(format!("level.dat LevelName {name:?} != {expect_name:?}"));
+    }
+    Ok(format!("LevelName={name} spawn=({spawn_x},{spawn_y},{spawn_z})"))
+}

@@ -1,17 +1,93 @@
 //! merna-core — streaming map-to-Minecraft (Anvil) exporter core.
 //!
-//! Skeleton only: the pipeline is specified in `docs/worldpainter-analysis.md` and `README.md`.
-//! Planned modules:
+//! # Pipeline
 //!
-//! * `maps`   — banded readers for height / water / materials / biomes (+ `meta.js` / `meta.json`)
-//! * `chunk`  — column -> packed sections (block states, biomes, heightmaps)
-//! * `nbt`    — direct NBT writer (no tag object graph)
-//! * `region` — Anvil `.mca` writer (sector allocation, zlib-ng, resume/force)
-//! * `world`  — `level.dat` patching + directory layout
-//! * `job`    — rayon scheduling, progress and cancellation hooks (GUI-agnostic)
+//! ```text
+//! height.png ─┐
+//! water.png  ─┤  streaming 512-row bands        rayon chunks            libdeflate       Anvil
+//! materials  ─┼─► (RowReader, O(width) RAM) ─► packed sections ─► NBT bytes ─► zlib ─► r.x.z.mca
+//! biomes.png ─┘                                                                    level.dat (patched)
+//! ```
+//!
+//! * [`maps`] (via [`meta`], [`png`]) — scene metadata and streaming PNG row readers
+//! * [`terrain`] — block table, deterministic terrain profile, biome table
+//! * [`chunk`] — column data -> 1.18.2 chunk NBT (paletted sections, biomes, heightmaps)
+//! * [`nbt`] — direct NBT byte writer + generic value tree (for `level.dat` and verification)
+//! * [`region`] — Anvil `.mca` writer/reader
+//! * [`level`] — `level.dat` patching from the verified template
+//! * [`job`] — the streaming export job (rayon, progress, cancellation)
+//! * [`verify`] — verification against the maps and against WorldPainter reference worlds
+//!
+//! # Example
+//!
+//! ```no_run
+//! use merna_core::{export, ExportOptions};
+//!
+//! let mut opts = ExportOptions::new("maps/columbia_gorge", "out/columbia_gorge");
+//! opts.threads = Some(8);
+//! let report = export(&opts, None, None).expect("export failed");
+//! println!("{} chunks in {:.1} ms", report.chunks, report.elapsed_ms);
+//! ```
+
+pub mod chunk;
+pub mod job;
+pub mod level;
+pub mod meta;
+pub mod nbt;
+pub mod png;
+pub mod region;
+pub mod terrain;
+pub mod verify;
+
+use std::fmt;
+
+pub use job::{
+    export, region_path, CancelToken, ExportOptions, ExportReport, Progress,
+};
+pub use meta::SceneMeta;
+pub use verify::{verify, VerifyOptions, VerifyReport};
 
 /// One map pixel is one Minecraft block column (30 m x 30 m in the source data).
 pub const BLOCK_M: f64 = 30.0;
 
 /// Version string shown by the CLI.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Error type used by the public API.
+#[derive(Debug, Clone)]
+pub struct MernaError(pub String);
+
+impl MernaError {
+    pub fn msg(s: impl Into<String>) -> MernaError {
+        MernaError(s.into())
+    }
+}
+
+impl fmt::Display for MernaError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for MernaError {}
+
+impl From<String> for MernaError {
+    fn from(s: String) -> MernaError {
+        MernaError(s)
+    }
+}
+
+impl From<&str> for MernaError {
+    fn from(s: &str) -> MernaError {
+        MernaError(s.to_string())
+    }
+}
+
+impl From<std::io::Error> for MernaError {
+    fn from(e: std::io::Error) -> MernaError {
+        MernaError(e.to_string())
+    }
+}
+
+/// Convenience result alias.
+pub type Result<T> = std::result::Result<T, MernaError>;

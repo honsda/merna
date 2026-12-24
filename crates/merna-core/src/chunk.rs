@@ -1,0 +1,419 @@
+//! Chunk encoder: column data -> 1.18.2 (DataVersion 2860) chunk NBT, written directly as bytes.
+//!
+//! Layout written (matching the WorldPainter reference chunks):
+//! * 24 sections, Y = -4..19, each with `biomes` (4x4x4 cells, 2D biome replicated over Y) and
+//!   `block_states` (paletted, non-straddling longs, no `data` for single-entry palettes);
+//! * no light arrays, `isLightOn = 0` (singleplayer relights on load);
+//! * `Heightmaps` with MOTION_BLOCKING / OCEAN_FLOOR / WORLD_SURFACE (9 bits, 37 longs each);
+//! * `block_entities` empty, no `fluid_ticks`.
+
+use crate::nbt::*;
+use crate::terrain::*;
+
+pub const DATA_VERSION: i32 = 2860;
+
+/// Per-chunk column inputs. Heights/water are world Y values (`png - hoff`).
+#[derive(Clone)]
+pub struct ChunkColumns {
+    pub h: [i32; 256],
+    pub w: [i32; 256],
+    pub mat: [u8; 256],
+    /// 4x4 biome cells (index `z4 * 4 + x4`), numeric Minecraft biome ids.
+    pub biome_cell: [u16; 16],
+}
+
+impl Default for ChunkColumns {
+    fn default() -> Self {
+        ChunkColumns {
+            h: [0; 256],
+            w: [0; 256],
+            mat: [0; 256],
+            biome_cell: [1; 16],
+        }
+    }
+}
+
+/// Reusable per-thread scratch for chunk encoding.
+pub struct ChunkScratch {
+    blocks: Box<[u16; 4096]>,
+    longs: Vec<i64>,
+    top: [u16; 256],
+    sub: [u16; 256],
+    depth: [i8; 256],
+    mesa_off: [f32; 256],
+}
+
+impl ChunkScratch {
+    pub fn new() -> ChunkScratch {
+        ChunkScratch {
+            blocks: Box::new([0u16; 4096]),
+            longs: vec![0i64; 512],
+            top: [0u16; 256],
+            sub: [0u16; 256],
+            depth: [0i8; 256],
+            mesa_off: [0.0f32; 256],
+        }
+    }
+}
+
+impl Default for ChunkScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[inline]
+fn bits_for(k: usize, min_bits: u32) -> u32 {
+    let b = if k <= 1 {
+        0
+    } else {
+        32 - ((k as u32) - 1).leading_zeros()
+    };
+    b.max(min_bits)
+}
+
+#[inline]
+pub fn block_at(
+    y: i32,
+    h: i32,
+    w: i32,
+    top: u16,
+    sub: u16,
+    depth: i32,
+    mat: u8,
+    mesa_off: f32,
+) -> u16 {
+    if y > h {
+        if y <= w {
+            B_WATER
+        } else {
+            B_AIR
+        }
+    } else if y == h {
+        if mat == MAT_MESA {
+            mesa_block(h as f32, mesa_off)
+        } else {
+            top
+        }
+    } else if y >= h - depth + 1 {
+        if mat == MAT_MESA {
+            mesa_block(y as f32, mesa_off)
+        } else {
+            sub
+        }
+    } else if y < 0 {
+        if y == MIN_Y {
+            B_BEDROCK
+        } else {
+            B_DEEPSLATE
+        }
+    } else {
+        B_STONE
+    }
+}
+
+fn write_block_entry(out: &mut Vec<u8>, b: u16) {
+    let (name, props) = BLOCKS[b as usize];
+    // Compound payload only: list elements carry no tag byte or name.
+    out.push(TAG_STRING);
+    w_str(out, "Name");
+    w_str(out, name);
+    if !props.is_empty() {
+        out.push(TAG_COMPOUND);
+        w_str(out, "Properties");
+        for (k, v) in props {
+            out.push(TAG_STRING);
+            w_str(out, k);
+            w_str(out, v);
+        }
+        out.push(TAG_END);
+    }
+    out.push(TAG_END);
+}
+
+fn write_palette_list(out: &mut Vec<u8>, pal: &[u16]) {
+    w_tag(out, TAG_LIST, "palette");
+    out.push(TAG_COMPOUND);
+    w_i32(out, pal.len() as i32);
+    for &b in pal {
+        write_block_entry(out, b);
+    }
+}
+
+fn write_section_biomes(out: &mut Vec<u8>, cols: &ChunkColumns, biomes: &BiomeTable) {
+    let mut ids = cols.biome_cell;
+    ids.sort_unstable();
+    let mut k = 0usize;
+    for i in 0..16 {
+        if i == 0 || ids[i] != ids[i - 1] {
+            ids[k] = ids[i];
+            k += 1;
+        }
+    }
+    let ids = &ids[..k];
+    w_tag(out, TAG_COMPOUND, "biomes");
+    w_tag(out, TAG_LIST, "palette");
+    out.push(TAG_STRING);
+    w_i32(out, k as i32);
+    for &id in ids {
+        w_str(out, biomes.name_by_id(id));
+    }
+    if k > 1 {
+        let bits = bits_for(k, 1);
+        let per = (64 / bits) as usize;
+        let n = (64 + per - 1) / per;
+        let mut data = [0i64; 16];
+        let mut local = [0u64; 16];
+        for cell in 0..16 {
+            local[cell] = ids.binary_search(&cols.biome_cell[cell]).unwrap() as u64;
+        }
+        // 64 cells: index = (y4 << 4) | (z4 << 2) | x4; 2D biome so every y4 slice is identical.
+        let mut li = 0usize;
+        let mut sh = 0u32;
+        for i in 0..64 {
+            if sh + bits > 64 {
+                sh = 0;
+                li += 1;
+            }
+            let cell = i & 15;
+            data[li] |= (local[cell] << sh) as i64;
+            sh += bits;
+        }
+        w_tag(out, TAG_LONG_ARRAY, "data");
+        w_i32(out, n as i32);
+        for v in &data[..n] {
+            w_i64(out, *v);
+        }
+    }
+    out.push(TAG_END);
+}
+
+fn write_section_blocks(
+    out: &mut Vec<u8>,
+    sy: i32,
+    cols: &ChunkColumns,
+    sc: &mut ChunkScratch,
+    min_layer_bottom: i32,
+    max_top: i32,
+) {
+    let ymin = sy * 16;
+    let ymax = ymin + 15;
+    w_tag(out, TAG_COMPOUND, "block_states");
+
+    // --- fast path: section is entirely air ---
+    if ymin > max_top {
+        write_palette_list(out, &[B_AIR]);
+        out.push(TAG_END);
+        return;
+    }
+
+    // --- fast path: section lies entirely below every top layer ---
+    if ymax < min_layer_bottom {
+        if sy == MIN_SECTION {
+            // Y = -64 is bedrock, -63..-49 is deepslate: 2 palette entries, 256 longs.
+            write_palette_list(out, &[B_BEDROCK, B_DEEPSLATE]);
+            w_tag(out, TAG_LONG_ARRAY, "data");
+            w_i32(out, 256);
+            w_i64(out, 0); // ly = 0: all bedrock (palette index 0) for lz = 0..15
+            for _ in 1..16 {
+                w_i64(out, 0);
+            }
+            for _ in 16..256 {
+                w_i64(out, 0x1111_1111_1111_1111u64 as i64);
+            }
+            out.push(TAG_END);
+            return;
+        }
+        if ymax < 0 {
+            write_palette_list(out, &[B_DEEPSLATE]);
+            out.push(TAG_END);
+            return;
+        }
+        if ymin >= 0 {
+            write_palette_list(out, &[B_STONE]);
+            out.push(TAG_END);
+            return;
+        }
+    }
+
+    // --- general path: fill the 4096 block states ---
+    let mut mask: u64 = 0;
+    let blocks = &mut *sc.blocks;
+    for lz in 0..16usize {
+        for lx in 0..16usize {
+            let ci = lz * 16 + lx;
+            let h = cols.h[ci];
+            let w = cols.w[ci];
+            let top = sc.top[ci];
+            let sub = sc.sub[ci];
+            let depth = sc.depth[ci] as i32;
+            let mat = cols.mat[ci];
+            let mesa_off = sc.mesa_off[ci];
+            let base = (lz << 4) | lx;
+            for ly in 0..16usize {
+                let y = ymin + ly as i32;
+                let b = block_at(y, h, w, top, sub, depth, mat, mesa_off);
+                blocks[(ly << 8) | base] = b;
+                mask |= 1u64 << b;
+            }
+        }
+    }
+
+    let k = mask.count_ones() as usize;
+    if k == 1 {
+        write_palette_list(out, &[mask.trailing_zeros() as u16]);
+        out.push(TAG_END);
+        return;
+    }
+
+    let mut pal = [0u16; BLOCK_COUNT];
+    let mut kk = 0usize;
+    let mut m = mask;
+    while m != 0 {
+        let b = m.trailing_zeros() as u16;
+        pal[kk] = b;
+        kk += 1;
+        m &= m - 1;
+    }
+    let mut local = [0u8; BLOCK_COUNT];
+    for (i, &b) in pal[..kk].iter().enumerate() {
+        local[b as usize] = i as u8;
+    }
+
+    let bits = bits_for(kk, 4);
+    let per = (64 / bits) as usize;
+    let n = (4096 + per - 1) / per;
+    let data = &mut sc.longs[..n];
+    data.fill(0);
+    if bits == 4 {
+        for g in 0..256usize {
+            let base = g * 16;
+            let mut word = 0u64;
+            for j in 0..16usize {
+                word |= (local[blocks[base + j] as usize] as u64) << (j * 4);
+            }
+            data[g] = word as i64;
+        }
+    } else {
+        let mut li = 0usize;
+        let mut sh = 0u32;
+        for i in 0..4096usize {
+            if sh + bits > 64 {
+                sh = 0;
+                li += 1;
+            }
+            data[li] |= ((local[blocks[i] as usize] as u64) << sh) as i64;
+            sh += bits;
+        }
+    }
+
+    write_palette_list(out, &pal[..kk]);
+    w_tag(out, TAG_LONG_ARRAY, "data");
+    w_i32(out, n as i32);
+    for v in data.iter() {
+        w_i64(out, *v);
+    }
+    out.push(TAG_END);
+}
+
+fn write_heightmap(out: &mut Vec<u8>, name: &str, cols: &ChunkColumns, use_water: bool) {
+    let mut data = [0u64; 37];
+    for i in 0..256usize {
+        let y = if use_water {
+            cols.h[i].max(cols.w[i])
+        } else {
+            cols.h[i]
+        };
+        let v = (y - MIN_Y + 1).clamp(0, 511) as u64;
+        let li = i / 7;
+        let sh = (i % 7) * 9;
+        data[li] |= v << sh;
+    }
+    w_tag(out, TAG_LONG_ARRAY, name);
+    w_i32(out, 37);
+    for v in data {
+        w_i64(out, v as i64);
+    }
+}
+
+/// Encode one chunk (16x16 columns) into `out` as a root compound named "".
+pub fn build_chunk_nbt(
+    cx: i32,
+    cz: i32,
+    cols: &ChunkColumns,
+    biomes: &BiomeTable,
+    sc: &mut ChunkScratch,
+    out: &mut Vec<u8>,
+) {
+    out.clear();
+
+    // Per-column terrain profile (top block, sub-layer block, layer depth).
+    let mut max_top = i32::MIN;
+    let mut min_layer_bottom = i32::MAX;
+    for ci in 0..256usize {
+        let z = (ci >> 4) as i32;
+        let x = (ci & 15) as i32;
+        let wx = (cx << 4) + x;
+        let wz = (cz << 4) + z;
+        let h = cols.h[ci];
+        let w = cols.w[ci];
+        let mat = cols.mat[ci];
+        let (top, sub) = profile(mat);
+        let depth = layer_depth(mat, wx, wz, h);
+        sc.top[ci] = top;
+        sc.sub[ci] = sub;
+        sc.depth[ci] = depth as i8;
+        sc.mesa_off[ci] = if mat == MAT_MESA { mesa_offset(wx, wz) } else { 0.0 };
+        let t = h.max(w);
+        if t > max_top {
+            max_top = t;
+        }
+        let lb = h - depth + 1;
+        if lb < min_layer_bottom {
+            min_layer_bottom = lb;
+        }
+    }
+
+    w_tag(out, TAG_COMPOUND, "");
+    w_tag(out, TAG_INT, "DataVersion");
+    w_i32(out, DATA_VERSION);
+    w_tag(out, TAG_INT, "xPos");
+    w_i32(out, cx);
+    w_tag(out, TAG_INT, "zPos");
+    w_i32(out, cz);
+    w_tag(out, TAG_INT, "yPos");
+    w_i32(out, MIN_SECTION);
+    w_tag(out, TAG_STRING, "Status");
+    w_str(out, "full");
+    w_tag(out, TAG_LONG, "LastUpdate");
+    w_i64(out, 0);
+    w_tag(out, TAG_LONG, "InhabitedTime");
+    w_i64(out, 0);
+    w_tag(out, TAG_BYTE, "isLightOn");
+    out.push(0);
+
+    w_tag(out, TAG_LIST, "sections");
+    out.push(TAG_COMPOUND);
+    w_i32(out, SECTION_COUNT as i32);
+    for si in 0..SECTION_COUNT {
+        let sy = MIN_SECTION + si as i32;
+        // List element: compound payload only (no tag byte / name).
+        w_tag(out, TAG_BYTE, "Y");
+        out.push(sy as u8);
+        write_section_biomes(out, cols, biomes);
+        write_section_blocks(out, sy, cols, sc, min_layer_bottom, max_top);
+        out.push(TAG_END);
+    }
+
+    w_tag(out, TAG_LIST, "block_entities");
+    out.push(TAG_END);
+    w_i32(out, 0);
+
+    w_tag(out, TAG_COMPOUND, "Heightmaps");
+    write_heightmap(out, "MOTION_BLOCKING", cols, true);
+    write_heightmap(out, "OCEAN_FLOOR", cols, false);
+    write_heightmap(out, "WORLD_SURFACE", cols, true);
+    out.push(TAG_END);
+
+    out.push(TAG_END); // root end
+}

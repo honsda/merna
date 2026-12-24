@@ -157,7 +157,7 @@ Ordered by how much they cost us; all are structural, not micro-optimisations.
 | `synchronized` tile access + undo tracking + `ReadWriteLock` | no shared mutable state; each chunk built from its band slice independently |
 | 16-pass sky/block light + leaf distance per region | **no lighting pass**; `isLightOn = 0`, singleplayer relights |
 | `HashMap` NBT tag trees + `NBTOutputStream` | direct NBT byte writer into a reusable buffer |
-| JDK `DeflaterOutputStream`, default level, per-chunk new stream | zlib-ng (or libdeflate), reusable compressors per thread, tuned level |
+| JDK `DeflaterOutputStream`, default level, per-chunk new stream | libdeflate (`libdeflater`), reusable compressor per thread, tuned level (1–12) |
 | threads capped at 250 MB each, region granularity | rayon work-stealing per chunk; thread count = cores |
 | JVM + Swing + Nashorn startup (2.5 s) | native binary, startup in milliseconds |
 | `.world` Java serialization | direct Anvil: `level.dat` (patched 1.18 template, DataVersion 2860) + `r.x.z.mca` |
@@ -169,38 +169,46 @@ stays as the path for opening scenes in the WorldPainter app.
 
 ---
 
-## 5. Fold estimate
+## 5. Fold: measurements vs estimates
 
-Assumptions (all labelled estimates, not measurements of code that does not exist yet):
+The implementation was measured on the same machine (Ryzen 7 6800H, 8 cores / 16 threads, 23 GB RAM,
+Windows, release build). "Core" = the export report's own elapsed time; "wall" = wall clock around the
+process including start. 17 ms CPU/chunk for WorldPainter is the measured baseline from section 1;
+all WorldPainter figures below are extrapolated from it.
 
-- WorldPainter per-chunk CPU ≈ **17 ms** (measured: 4–5 s single-threaded for 256 chunks).
-- merna per-chunk CPU ≈ **0.3–0.8 ms** single-core: ~33 KB raw NBT per chunk measured, direct encode
-  ~0.05 ms, zlib-ng level ~6 at ~150 MB/s per core ≈ 0.2–0.3 ms, block/section fill ~0.05 ms, plus I/O.
-- Raw NBT ≈ 33 KB/chunk, compressed ≈ 3.3 KB/chunk (measured averages, columbia/grand canyon).
-- 38,000 × 56,000 = 2.128 G columns = 8.31 M chunks = 8,250 regions = 130 k tiles.
+Measured merna:
 
-| Workload | WorldPainter | merna (estimate) | Fold |
+| Workload | merna (measured) | Notes |
+|---|---|---|
+| 256 × 256 scene (256 chunks, 1 region), 16 threads | 8.1–9.3 ms core (L1/3/6), 8.8–11.5 ms (L9); **17–18 ms wall** incl. process start | 26–32 k chunks/s; 1.01 MB output; 1 thread L6: 22–29 ms |
+| 4096 × 4096 tiled scene (65,536 chunks, 64 regions), 16 threads, L6 | **1.40 s wall**, 46.7 k chunks/s, **29 MB peak RSS**, 257 MB output | L1: 1.10 s (59.6 k/s); L9: 2.23 s (29.4 k/s); 1 thread L6: 6.70 s (9.8 k/s) → 4.8× scaling |
+| 38,000 × 56,000 (8.31 M chunks, 8,250 regions) | **~3.0 min** on 16 threads, ~100–200 MB RAM (extrapolated from 46.7 k chunks/s and the 4096-wide band size) | ~32 GB output at 3.9 KB/chunk |
+
+Resulting folds:
+
+| Workload | WorldPainter | merna | Fold |
 |---|---|---|---|
-| 256 × 256 (256 chunks, 1 region) — measured baseline | 7.7 s wall (2.5 s startup + ~5 s work, 1 thread) | ~0.05–0.15 s | **~50–150× wall**; ~30–90× on work alone |
-| 1024 × 1024 (16 k chunks, 16 regions) | ~2.5 s + 16 k × 17 ms ≈ 4.7 CPU-min → ~20–25 s on 16 cores | ~1–2 s | **~10–20×** |
-| 4096 × 4096 (65 k chunks, 64 regions) | ~2.5 s + 65 k × 17 ms ≈ 19 CPU-min → ~75–90 s on 16 cores; ~0.2–0.3 GB tiles | ~4–6 s | **~15–20×** |
-| 38,000 × 56,000 (8.31 M chunks, 8,250 regions) | ~40 CPU-hours (≈ 2.5 h on 16 cores) **if** it loads; needs ~20–40 GB for tiles + 250 MB/thread → **infeasible on a normal machine** | ~0.7–1.8 CPU-hours → **~5–12 min on 16 cores**; ~27 GB output; < 1 GB RAM | feasible vs infeasible; **~10–20× wall** if WP had the RAM |
+| 256 × 256 (256 chunks) — measured baseline | 6.36–7.70 s wall incl. 2.48 s startup; 3.9–5.2 s export work, 1 thread | 17–18 ms wall; 8–10 ms core (16 threads), 22–29 ms (1 thread) | **~350–450× wall** incl. startup; **~430×** export work (16 threads), **~180×** (1 thread) |
+| CPU time per chunk | ~17 ms | ~21 µs (16 threads, L6), ~87 µs (1 thread) | **~800×** / **~195×** |
+| 4096 × 4096 (65 k chunks, 64 regions) | ~18.6 CPU-min → ~70 s wall on 16 cores (extrapolated); ~0.2–0.3 GB tiles | 1.40 s wall (16 threads, L6) | **~50× wall** (extrapolated) |
+| 38,000 × 56,000 (8.31 M chunks, 8,250 regions) | ~39 CPU-hours → ~2.5 h on 16 cores (extrapolated), **and cannot load**: ~20–40 GB+ tiles, 250 MB per export thread | ~3.0 min on 16 threads (extrapolated); ~100–200 MB RAM; ~32 GB output | feasible vs infeasible; **~50× wall** if WP could run |
 
 Summary of the ratios that matter:
 
 | Dimension | Fold |
 |---|---|
-| CPU per chunk (same work, no lighting, packed data, direct NBT) | **~20–50×** |
-| Wall clock on the same hardware, where WorldPainter can run at all | **~10–20×** |
-| Startup per invocation | **~250×** (2.48 s → ~10 ms) |
-| RAM for the full 38k × 56k map | **~30–100× less** (20–40 GB+ → < 1 GB, flat) |
-| Small scenes (256 × 256) | **~50–150×** (WorldPainter's fixed startup dominates) |
+| CPU time per chunk (same work, no lighting, packed data, direct NBT, libdeflate) | **~800×** (16 threads, L6) / **~195×** (1 thread) |
+| Wall clock on the same hardware, where WorldPainter can run at all | **~350–450×** on 256² scenes; **~50×** on large maps (extrapolated) |
+| Startup per invocation | **~150×** (2.48 s → ~15 ms) |
+| RAM for a 4096² map | **29 MB** measured vs ≥250 MB per WorldPainter export thread + world/tile objects |
+| Small scenes (256 × 256) | **~350–450×** (WorldPainter's fixed startup and single-threaded region dominate) |
 
-**Verdict:** the earlier 3× target is beaten by a wide margin — a realistic general claim is
-**~10–20× on the same machine and map**, rising to **30–100×** on small maps (startup) and on memory
-(the 38k × 56k map goes from "cannot load" to a ~10-minute batch job). 100× on raw export throughput
-for a big map is not a claim I would make; the honest headline is "an order of magnitude faster and
-~50× less memory, and the only way this map is exportable on a normal PC".
+**Verdict:** the literal 1000× wall-clock fold is not reached. The architecture delivers ~800× less
+CPU time per chunk, ~350–450× less wall clock on the 256² scenes, ~50× less wall clock on large maps
+(extrapolated, if WorldPainter had the RAM and 16 cores), and turns the full 38k × 56k map from
+"cannot load" into a ~3-minute, ~150 MB batch job on this machine. The honest headline is "an order of
+magnitude faster in wall clock on big maps, two orders on small scenes, and the only way this map is
+exportable on a normal PC".
 
 Most of the gain is **architectural, not Rust-specific** — Java could stream bands, pack states and
 skip lighting too. Rust adds: no JVM/Swing startup, compact flat memory without object headers or GC,
@@ -210,17 +218,77 @@ preview and job status).
 
 ---
 
-## 6. Risks / things to get right in merna
+## 6. Mesa strata, layer depth and WorldPainter's random import seed
 
-- **Anvil format details**: paletted block-state containers (4-bit direct for ≤16 states, ≥5-bit
-  indirect otherwise, non-straddling longs), section Y indexing, per-section biome palettes, the three
-  heightmaps (`WORLD_SURFACE`, `MOTION_BLOCKING`, `OCEAN_FLOOR`), `Status: "full"`, `DataVersion: 2860`.
-  The verified WorldPainter-exported worlds are the reference for chunk-by-chunk diffs.
-- **`level.dat`**: patch the verified 1.18 template (name, seed, spawn, world borders); never hand-build
-  it from memory.
-- **Output size**: ~27 GB for the full map; plan disk and treat I/O as a real cost (band writes,
-  sequential region writes).
+WorldPainter's mesa terrain is the one part of the export that is not a simple per-column rule:
+
+- `Terrain.MESA.getMaterial(platform, seed, x, y, z, height)` (`Terrain.java:1010–1059`) indexes a
+  64-entry `LAYERS` table built in `init(seed)` from `new java.util.Random(seed)` (32 iterations:
+  `index = nextInt(63)`, `material = MATERIALS[nextInt(8)]`, written at `index` and `index + 1`).
+  `MATERIALS = {RED_SAND, HARDENED_CLAY, WHITE_CLAY, LIGHT_GREY_CLAY, YELLOW_CLAY, ORANGE_CLAY,
+  RED_CLAY, BROWN_CLAY}`. The index is
+  `mod((int)(z + (n1*4 + n2 + n3 + n4/4 + 3.125) * 8), 64)` where `n1..n4` are 2D Perlin octaves
+  (`org.pepsoft.util.PerlinNoise`, seed `seed + 110335839`) sampled at `x,z` divided by
+  `GIGANTIC_BLOBS 524.309`, `HUGE_BLOBS 131.101`, `LARGE_BLOBS 65.537`, `SMALL_BLOBS 16.411`.
+  `WorldPainterChunkFactory.applyTopLayer` (`:251–333`) passes the float tile height as `z` for the
+  top block and the integer Y for the blocks below it.
+- Layer depth: `Dimension.getTopLayerDepth(x, z, height)` (`Dimension.java:1967`) =
+  `topLayerMinDepth + Math.round((topLayerDepthNoise.getPerlinNoise(x / 16.411, z / 16.411, h / 16.411)
+  + 0.5f) * topLayerVariation)` with defaults `3` and `4` (`Dimension.java:2836`) and
+  `topLayerDepthNoise = new PerlinNoise(seed + 180728193)`.
+
+merna ports `FastPerlin` / `PerlinNoise` / `JavaRandom` / `MathUtils.mod` bit-for-bit (`terrain.rs`) and
+verifies them against `MesaOracle.java`, a small program run against the installed WorldPainter jars
+that dumps the seed-0 `LAYERS` table and calls `Terrain.MESA.getMaterial` for test columns. The Rust
+output matches exactly (`crates/merna-core/tests/worldpainter.rs`). merna also uses WorldPainter's
+`getTopLayerDepth` for every material's top-layer depth, so the depth histogram matches WorldPainter's
+(mostly 4–6 blocks, mean 5).
+
+**Why the reference grand_canyon does not match block-for-block:** WorldPainter's script import path
+(`ImportHeightMapOp.java:168`) creates the tile factory with `new Random().nextLong()`, and
+`Dimension.seed = tileFactory.getSeed()` (`Dimension.java:92`). That seed drives the mesa `LAYERS`
+table, the band noise and the depth noise, and it is **not written to the exported world** (the
+`level.dat` seed is the separate `minecraftSeed` 27594263). Every `wpscript` run therefore gets a
+different, unobservable mesa pattern. Checked on the reference `grand_canyon`: of 33,140 mesa columns
+only 3,420 (10%, about the chance rate) fit any rotation of the seed-0 `LAYERS` table, and the depth
+histogram is 4: 6,208, 5: 20,502, 6: 6,169, 7: 99, 8+: 161 — the right distribution, a different
+sample. merna therefore uses seed 0 and its verifier counts reference mesa columns where both sides
+are valid mesa strata materials as `mesa_strata_skipped` (24,638 columns in grand_canyon); heights,
+water and biomes are still compared and match.
+
+---
+
+## 7. Risks / things to get right in merna
+
+- **Anvil format details** (done): paletted block-state containers (4-bit minimum, non-straddling
+  longs, no `data` for single-entry palettes), section Y indexing, per-section biome palettes, the
+  three heightmaps (`WORLD_SURFACE`, `MOTION_BLOCKING`, `OCEAN_FLOOR`), `Status: "full"`,
+  `DataVersion: 2860`. All seven reference worlds are verified chunk-by-chunk.
+- **`level.dat`** (done): the bundled template is the verified 1.18 `level.dat` from the WorldPainter
+  export (DataVersion 3837), patched for name, seed, spawn and `LastPlayed`.
+- **Output size**: ~32 GB for the full map at 3.9 KB/chunk; plan disk and treat I/O as a real cost
+  (band writes, sequential region writes).
 - **Stage 1 is separate**: producing the 38k × 56k maps (NHDPlus HR + 3DEP → four PNGs + `meta`) is the
   heavier rasterisation job and is not part of merna; merna consumes the maps as they are.
-- **Compression level**: Minecraft accepts any zlib level; level 1–3 trades ~30–50 % larger files for
-  roughly 2× faster deflate if needed.
+- **Compression level**: Minecraft accepts any zlib level; level 1–3 trades a few percent larger files
+  for faster deflate if needed (measured: 59.6 k chunks/s at level 1 vs 46.7 k at level 6 on 16
+  threads, output 1.01 MB for every level on the 256² scenes).
+
+---
+
+## 8. Implementation status and verification
+
+- `merna-core`: `meta`, `png` (streaming row reader), `terrain` (palette, biome majority, Perlin/mesa
+  port, top-layer depth), `nbt` (direct writer), `chunk` (section encoder + fast paths), `region`
+  (Anvil region writer), `level` (template patch), `job` (512-row band streaming, rayon chunk pool,
+  resume/region filters, cancellation, progress), `verify` (world-vs-maps and world-vs-reference).
+- `merna-cli`: `export`, `verify`, `bench`, `info`, `serve` (HTTP API: `/health`, `/export`, `/status`,
+  `/cancel`), `help`, `version`.
+- Tests: `cargo test --release` — 3 oracle tests for the mesa port/depth plus the lib doctest.
+- Verification: all seven scenes (`columbia_gorge`, `hells_canyon`, `grand_canyon`, `salmon_river`,
+  `pend_oreille`, `leavenworth`, `lake_wallula`) export with **0 block / heightmap / biome mismatches**
+  against the input maps and **0 top-height / top-block / water / biome mismatches** against the
+  WorldPainter reference worlds, except the random-seed mesa strata (section 6) and one WorldPainter
+  surface chest on a water column in `columbia_gorge`.
+- Not implemented on purpose: `.world` format, GUI, layers, trees/objects, caves, ores, lighting,
+  pre-1.18 platforms. `worldpainter/apply_scene.js` is untouched.
