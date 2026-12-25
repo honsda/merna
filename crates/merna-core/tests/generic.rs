@@ -1,0 +1,154 @@
+//! Generic export/verify tests on synthetic scenes: arbitrary (non-square, unaligned) map
+//! sizes, every material, water columns and multiple regions — nothing here depends on the
+//! seven NHDPlus HR scenes or on WorldPainter reference worlds.
+
+use merna_core::{export, verify, ExportOptions, VerifyOptions};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn scratch(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("merna-test-{tag}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn write_png(path: &Path, w: u32, h: u32, data: &[u8]) {
+    let file = fs::File::create(path).unwrap();
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+    enc.set_color(png::ColorType::Grayscale);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut writer = enc.write_header().unwrap();
+    writer.write_image_data(data).unwrap();
+}
+
+const HOFF: i32 = 64;
+
+/// Build a synthetic scene of any size: all ten materials, water on some columns, three biomes.
+fn make_scene(dir: &Path, id: &str, w: u32, h: u32) {
+    fs::create_dir_all(dir).unwrap();
+    let (wu, hu) = (w as usize, h as usize);
+    let mut height = vec![0u8; wu * hu];
+    let mut water = vec![0u8; wu * hu];
+    let mut mats = vec![0u8; wu * hu];
+    let mut biomes = vec![0u8; wu * hu];
+    for z in 0..hu {
+        for x in 0..wu {
+            let i = z * wu + x;
+            let world_y = 40 + ((x * 7 + z * 13) % 30) as i32;
+            height[i] = (world_y + HOFF) as u8;
+            if (x / 5 + z / 7) % 3 == 0 {
+                water[i] = (world_y + 2 + HOFF) as u8;
+            }
+            mats[i] = ((x + z) % 10) as u8;
+            biomes[i] = ((x * 3 + z) % 3) as u8;
+        }
+    }
+    write_png(&dir.join("height.png"), w, h, &height);
+    write_png(&dir.join("water.png"), w, h, &water);
+    write_png(&dir.join("materials.png"), w, h, &mats);
+    write_png(&dir.join("biomes.png"), w, h, &biomes);
+    let meta = serde_json::json!({
+        "id": id,
+        "title": "synthetic scene",
+        "size": [w, h],
+        "hoff": HOFF,
+        "terrain": ["grass", "podzol", "stone", "sand", "deep_snow", "gravel", "mud", "desert", "mesa", "red_sand"],
+        "biomes": [
+            {"key": "plains", "id": 1, "name": "plains"},
+            {"key": "desert", "id": 2, "name": "desert"},
+            {"key": "badlands", "id": 37, "name": "badlands"}
+        ]
+    });
+    fs::write(dir.join("meta.json"), serde_json::to_string_pretty(&meta).unwrap()).unwrap();
+}
+
+fn check_world(maps: &Path, out: &Path) -> merna_core::VerifyReport {
+    let vr = verify(&VerifyOptions {
+        maps: maps.to_path_buf(),
+        world: out.to_path_buf(),
+        reference: None,
+    })
+    .unwrap();
+    assert!(vr.ok, "verify failed: {vr:?}");
+    assert_eq!(vr.block_mismatches, 0);
+    assert_eq!(vr.heightmap_mismatches, 0);
+    assert_eq!(vr.biome_mismatches, 0);
+    assert_eq!(vr.missing_chunks, 0);
+    assert_eq!(vr.extra_chunks, 0);
+    vr
+}
+
+#[test]
+fn exports_unaligned_non_square_scene() {
+    let root = scratch("unaligned");
+    let maps = root.join("maps");
+    let out = root.join("out");
+    let (w, h) = (37u32, 21u32);
+    make_scene(&maps, "unaligned", w, h);
+
+    let mut o = ExportOptions::new(&maps, &out);
+    o.threads = Some(2);
+    let rep = export(&o, None, None).unwrap();
+    assert_eq!((rep.map_width, rep.map_height), (w, h));
+    // 3 x 2 chunks, one region
+    assert_eq!(rep.chunks, 6);
+    assert_eq!((rep.regions_total, rep.regions_written), (1, 1));
+    assert!(rep.level_dat);
+    assert!(out.join("region").join("r.0.0.mca").is_file());
+    assert!(out.join("level.dat").is_file());
+    // Spawn is a dry column inside the map
+    let (sx, sy, sz) = rep.spawn;
+    assert!(sx >= 0 && sx < w as i32 && sz >= 0 && sz < h as i32 && sy > 0);
+
+    let vr = check_world(&maps, &out);
+    assert_eq!((vr.world_chunks, vr.map_chunks), (6, 6));
+    assert_eq!(vr.blocks_checked, 6 * 256 * 384);
+    assert_eq!(vr.biome_cells_checked, 6 * 16 * 24);
+
+    // A second run without --force resumes: existing regions are skipped.
+    let rep2 = export(&o, None, None).unwrap();
+    assert_eq!((rep2.regions_written, rep2.regions_skipped, rep2.chunks), (0, 1, 0));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn exports_multi_region_scene_and_region_filter() {
+    let root = scratch("regions");
+    let maps = root.join("maps");
+    let (w, h) = (530u32, 520u32); // 2 x 2 regions, 34 x 33 chunks, partial last band
+    make_scene(&maps, "regions", w, h);
+
+    let out = root.join("out");
+    let mut o = ExportOptions::new(&maps, &out);
+    o.threads = Some(4);
+    o.compression = 1;
+    let rep = export(&o, None, None).unwrap();
+    assert_eq!(rep.chunks, 34 * 33);
+    assert_eq!((rep.regions_total, rep.regions_written), (4, 4));
+    for (rx, rz) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+        assert!(
+            out.join("region").join(format!("r.{rx}.{rz}.mca")).is_file(),
+            "missing region ({rx},{rz})"
+        );
+    }
+    let vr = check_world(&maps, &out);
+    assert_eq!(vr.world_chunks, 34 * 33);
+    assert_eq!(vr.blocks_checked, 34 * 33 * 256 * 384);
+
+    // Export only the bottom-right region into a fresh world.
+    let out2 = root.join("out2");
+    let mut o2 = ExportOptions::new(&maps, &out2);
+    o2.threads = Some(2);
+    o2.compression = 1;
+    o2.regions = vec![(1, 1)];
+    let rep2 = export(&o2, None, None).unwrap();
+    assert_eq!((rep2.regions_total, rep2.regions_written), (1, 1));
+    // Region (1,1) covers chunk x 32..33 and chunk z 32..32 => 2 chunks.
+    assert_eq!(rep2.chunks, 2);
+    assert!(out2.join("region").join("r.1.1.mca").is_file());
+    assert!(!out2.join("region").join("r.0.0.mca").exists());
+
+    let _ = fs::remove_dir_all(&root);
+}

@@ -9,6 +9,10 @@ classes under `worldpainter/layers/`.
 
 Path prefix used below: `WPCore/` = `WorldPainter/WPCore/src/main/java/org/pepsoft/`.
 
+> This document is about WorldPainter and the architecture comparison. The concrete case this repo
+> was built for — NHDPlus HR / 3DEP scenes, input values, WorldPainter reference comparison and
+> per-scene results — is in [`case-nhdplus-hr.md`](case-nhdplus-hr.md).
+
 ---
 
 ## 1. Measured baseline (reference machine, Windows, WorldPainter 2.26 script host)
@@ -190,6 +194,9 @@ Measured merna on the reference machine:
 | 4096 × 4096 tiled scene (65,536 chunks, 64 regions), 16 threads, L6 | **1.40 s wall**, 46.7 k chunks/s, **29 MB peak RSS**, 257 MB output | L1: 1.10 s (59.6 k/s); L9: 2.23 s (29.4 k/s); 1 thread L6: 6.70 s (9.8 k/s) → 4.8× scaling |
 | 38,000 × 56,000 (8.31 M chunks, 8,250 regions) | **~3.0 min** on 16 threads, ~100–200 MB RAM (extrapolated from 46.7 k chunks/s and the 4096-wide band size) | ~32 GB output at 3.9 KB/chunk |
 
+Per-scene case measurements (the seven 256² scenes, the tiled 4096² run, verification results) are in
+[`case-nhdplus-hr.md`](case-nhdplus-hr.md#benchmarks).
+
 Resulting folds:
 
 | Workload | WorldPainter | merna | Fold |
@@ -317,11 +324,13 @@ water and biomes are still compared and match.
   resume/region filters, cancellation, progress), `verify` (world-vs-maps and world-vs-reference).
 - `merna-cli`: `export`, `verify`, `bench`, `info`, `serve` (HTTP API: `/health`, `/export`, `/status`,
   `/cancel`), `help`, `version`.
-- Tests: `cargo test --release` — 3 oracle tests for the mesa port/depth plus the lib doctest.
-- Verification: all seven scenes (`columbia_gorge`, `hells_canyon`, `grand_canyon`, `salmon_river`,
-  `pend_oreille`, `leavenworth`, `lake_wallula`) export with **0 block / heightmap / biome mismatches**
-  against the input maps and **0 top-height / top-block / water / biome mismatches** against the
-  WorldPainter reference worlds, except the random-seed mesa strata (section 6) and one WorldPainter
-  surface chest on a water column in `columbia_gorge`.
+- Tests: `cargo test --release` — generic export/verify tests on synthetic arbitrary-size scenes
+  (`tests/generic.rs`: unaligned non-square, multi-region with a partial band, region filter, resume),
+  3 oracle tests for the mesa port/depth, plus the lib doctest.
+- Verification: the case scenes (listed in [`case-nhdplus-hr.md`](case-nhdplus-hr.md#verification))
+  export with **0 block / heightmap / biome mismatches** against the input maps and **0 top-height /
+  top-block / water / biome mismatches** against the WorldPainter reference worlds, except the
+  random-seed mesa strata (section 6) and one WorldPainter surface chest on a water column in
+  `columbia_gorge`.
 - Not implemented on purpose: `.world` format, GUI, layers, trees/objects, caves, ores, lighting,
   pre-1.18 platforms. `worldpainter/apply_scene.js` is untouched.

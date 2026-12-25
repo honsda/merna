@@ -23,7 +23,7 @@
 //! ```no_run
 //! use merna_core::{export, ExportOptions};
 //!
-//! let mut opts = ExportOptions::new("maps/columbia_gorge", "out/columbia_gorge");
+//! let mut opts = ExportOptions::new("maps/my_scene", "out/my_scene");
 //! opts.threads = Some(8);
 //! let report = export(&opts, None, None).expect("export failed");
 //! println!("{} chunks in {:.1} ms", report.chunks, report.elapsed_ms);
@@ -47,7 +47,8 @@ pub use job::{
 pub use meta::SceneMeta;
 pub use verify::{verify, VerifyOptions, VerifyReport};
 
-/// One map pixel is one Minecraft block column (30 m x 30 m in the source data).
+/// Source cell size in metres for the NHDPlus HR case (informational; the exporter works in blocks
+/// and does not use this constant).
 pub const BLOCK_M: f64 = 30.0;
 
 /// Version string shown by the CLI.

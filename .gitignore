@@ -1,19 +1,36 @@
+# Rust build output
 /target/
 **/*.rs.bk
 Cargo.lock.bak
+*.pdb
+*.exe
 
-# data / outputs (never committed)
+# Local data, maps and exported worlds (never committed)
 /maps/
 /world/
+/worlds/
 /out/
+/saves/
+/exports/
+/scratch/
+/tmp/
+/dist/
 *.mca
+*.mca_old
 *.world
 *.png
 !docs/**/*.png
 
-# editor / OS
+# Benchmark / run artifacts
+bench_*.json
+bench_*.txt
+*.log
+*.tmp
+
+# Editor / OS
 .idea/
 .vscode/
+.vs/
 *.iml
 .DS_Store
 Thumbs.db

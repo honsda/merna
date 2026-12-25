@@ -8,7 +8,7 @@ use crate::level::{patch_level_dat, LevelPatch, DEFAULT_LEVEL_TEMPLATE};
 use crate::meta::SceneMeta;
 use crate::png::RowReader;
 use crate::region::write_region;
-use crate::terrain::{majority_biome_id, BiomeTable};
+use crate::terrain::{layer_depth, majority_biome_id, mesa_offset, BiomeTable, MAT_MESA};
 use crate::MernaError;
 use libdeflater::{CompressionError, CompressionLvl, Compressor};
 use rayon::prelude::*;
@@ -214,9 +214,19 @@ fn fill_columns(
             let wx = (x0 + x as i32).clamp(0, max_x) as usize;
             let i = rowoff + wx;
             let ci = z * 16 + x;
-            cols.h[ci] = band.h[i] as i32 - hoff;
+            let h = band.h[i] as i32 - hoff;
+            let mat = band.m[i];
+            cols.h[ci] = h;
             cols.w[ci] = band.w[i] as i32 - hoff;
-            cols.mat[ci] = band.m[i];
+            cols.mat[ci] = mat;
+            // Per-column terrain profile, computed from the *clamped* world coordinates so
+            // padding columns in a partial edge chunk exactly replicate the edge pixel.
+            cols.depth[ci] = layer_depth(mat, wx as i32, wz, h) as i8;
+            cols.mesa_off[ci] = if mat == MAT_MESA {
+                mesa_offset(wx as i32, wz)
+            } else {
+                0.0
+            };
             let bi = (band.b[i] as usize).min(biome_n - 1);
             btmp[ci] = bi as u8;
         }

@@ -18,6 +18,10 @@ pub struct ChunkColumns {
     pub h: [i32; 256],
     pub w: [i32; 256],
     pub mat: [u8; 256],
+    /// Top-layer depth in blocks (0 = bare rock), from `terrain::layer_depth`.
+    pub depth: [i8; 256],
+    /// Mesa strata noise offset (0 for non-mesa columns).
+    pub mesa_off: [f32; 256],
     /// 4x4 biome cells (index `z4 * 4 + x4`), numeric Minecraft biome ids.
     pub biome_cell: [u16; 16],
 }
@@ -28,6 +32,8 @@ impl Default for ChunkColumns {
             h: [0; 256],
             w: [0; 256],
             mat: [0; 256],
+            depth: [0; 256],
+            mesa_off: [0.0; 256],
             biome_cell: [1; 16],
         }
     }
@@ -351,19 +357,17 @@ pub fn build_chunk_nbt(
     let mut max_top = i32::MIN;
     let mut min_layer_bottom = i32::MAX;
     for ci in 0..256usize {
-        let z = (ci >> 4) as i32;
-        let x = (ci & 15) as i32;
-        let wx = (cx << 4) + x;
-        let wz = (cz << 4) + z;
         let h = cols.h[ci];
         let w = cols.w[ci];
         let mat = cols.mat[ci];
         let (top, sub) = profile(mat);
-        let depth = layer_depth(mat, wx, wz, h);
+        // Depth and mesa offsets are precomputed per *clamped* map column in `fill_columns`
+        // (the padding columns of a partial edge chunk replicate the edge pixel).
+        let depth = cols.depth[ci] as i32;
         sc.top[ci] = top;
         sc.sub[ci] = sub;
         sc.depth[ci] = depth as i8;
-        sc.mesa_off[ci] = if mat == MAT_MESA { mesa_offset(wx, wz) } else { 0.0 };
+        sc.mesa_off[ci] = cols.mesa_off[ci];
         let t = h.max(w);
         if t > max_top {
             max_top = t;
