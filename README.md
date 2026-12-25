@@ -25,6 +25,10 @@ Docs:
 
 - [`docs/case-nhdplus-hr.md`](docs/case-nhdplus-hr.md) — the NHDPlus HR / 3DEP case: scenes, input
   values, WorldPainter reference comparison, per-scene results and benchmarks.
+- [`docs/band-34-37.md`](docs/band-34-37.md) — the regional 34–37 °N test map: 11,596 × 3,420 blocks,
+  161 regions, NHDPlus HR rivers, rule-based biomes, build/export/verify timings at that size.
+- [`docs/scene-building.md`](docs/scene-building.md) — how a scene is built today, its measured cost
+  profile, and what a generic dataset → scene builder inside merna still needs.
 - [`docs/worldpainter-analysis.md`](docs/worldpainter-analysis.md) — what WorldPainter does, why it is
   slow, what merna does instead, the mesa/noise port notes and fold calculations.
 
@@ -235,6 +239,9 @@ Any scene directory with these five files:
 | `biomes.png` | 8-bit grey; index into `meta.biomes` (Minecraft numeric biome id), 1 px per block |
 | `meta.js` / `meta.json` | JSON object (in `meta.js` it may be wrapped in JS); used fields: `id`, `hoff`, `biomes[{key,id,name}]`; optional `title`, `size`, `terrain[]` |
 
+- Size comes from the PNGs themselves; `meta` may also state it as `"size": 256` (square),
+  `"size": [width, height]`, or explicit `"width"`/`"height"` keys.
+
 - All four PNGs must have the same width and height (any size ≥ 1; 8-bit greyscale is the fast path,
   RGB/RGBA and 16-bit are accepted and reduced to the first channel).
 - `hoff` is an offset that keeps the 8-bit map values positive (`worldY = png - hoff`). If a
@@ -303,6 +310,11 @@ tunnels, ores, biome schemes, pre-1.18 platforms, plugins/scripts, lighting.
    strata material can be counted as `mesa_strata_skipped` (WorldPainter's import seed is random and
    not stored in the exported world — see the case doc).
 
+Regions are decompressed and parsed in parallel and the per-chunk checks run on all cores (results
+merged in chunk order), so verification time scales with cores instead of map size: the 155,150-chunk
+band map takes 19.6 s instead of 110 s. `MERNA_VERIFY_TIMING=1` prints the per-phase split (maps,
+world, chunk checks) to stderr.
+
 Generic tests (`cargo test --release`):
 
 - `crates/merna-core/tests/generic.rs` — synthetic scenes of arbitrary size: a 37 × 21 unaligned
@@ -336,6 +348,14 @@ Per-scene case measurements are in [`docs/case-nhdplus-hr.md`](docs/case-nhdplus
 | 4096 × 4096 | 16 | 6 | — | 1.40 s | 46.7 k chunks/s | 257 MB | 29 MB |
 | 4096 × 4096 | 16 | 9 | — | 2.23 s | 29.4 k chunks/s | 257 MB | 28 MB |
 | 4096 × 4096 | 1 | 6 | — | 6.70 s | 9.8 k chunks/s | 257 MB | 26 MB |
+| 11,596 × 3,420 (155,150 chunks, 161 regions) | 16 | 6 | 3.28 s | 3.3 s | 47.3 k chunks/s | 637 MB | 47 MB |
+| 11,596 × 3,420 | 16 | 1 | 2.35 s | — | 65.9 k chunks/s | 637 MB | — |
+| 11,596 × 3,420 | 4 | 6 | 5.31 s | — | 29.2 k chunks/s | 637 MB | 44 MB |
+| 11,596 × 3,420 | 1 | 6 | 20.29 s | — | 7.6 k chunks/s | 637 MB | 42 MB |
+
+The 637 MB figure is the region-file size: Anvil stores each chunk in whole 4 KiB sectors, and here
+every chunk is under 4 KiB, so 76–78 % of the file is padding (mean compressed payload 1,000 B at
+level 6, 922 B at level 12) — compression level barely moves the file size at this scale.
 
 Memory is bounded by one 512-row band of the four maps plus per-thread scratch and one region's
 compressed chunks — it does not grow with map height, and only linearly (4 bytes × 512 rows × width)

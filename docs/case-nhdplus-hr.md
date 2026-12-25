@@ -23,6 +23,11 @@ Seven sample scenes, each 256 × 256 blocks = 256 chunks = 1 region:
 
 Each maps directory contains `height.png`, `water.png`, `materials.png`, `biomes.png`, `meta.js`.
 
+One regional scene, `band_34_37` (lat 34–37 °N, 11,596 × 3,420 blocks = 155,150 chunks = 161 regions,
+1 block = 120 m), built from the same sources at a size where the exporter's behaviour (regions,
+banding, verification, memory) is exercised for real. Its inputs, rivers, biome rules, timings and
+results are in [`band-34-37.md`](band-34-37.md).
+
 ## Input values for this case
 
 | file | value |

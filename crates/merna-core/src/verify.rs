@@ -12,6 +12,7 @@ use crate::region::read_region_raw;
 use crate::terrain::*;
 use crate::MernaError;
 use libdeflater::{DecompressionError, Decompressor};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -252,8 +253,6 @@ fn load_world_chunks(world: &Path) -> Result<BTreeMap<(i32, i32), ChunkView>, St
     let region_dir = world.join("region");
     let rd = fs::read_dir(&region_dir)
         .map_err(|e| format!("cannot read {}: {e}", region_dir.display()))?;
-    let mut out = BTreeMap::new();
-    let mut dec = Decompressor::new();
     let mut files: Vec<(i32, i32, PathBuf)> = Vec::new();
     for e in rd {
         let e = e.map_err(|e| e.to_string())?;
@@ -271,22 +270,33 @@ fn load_world_chunks(world: &Path) -> Result<BTreeMap<(i32, i32), ChunkView>, St
         files.push((rx, rz, e.path()));
     }
     files.sort();
-    for (rx, rz, path) in files {
-        for raw in read_region_raw(&path)? {
-            if raw.compression != 2 {
-                return Err(format!(
-                    "{}: unsupported compression type {}",
-                    path.display(),
-                    raw.compression
-                ));
+    // Regions are independent: decompress and parse them in parallel, then merge in region order.
+    let per_region: Result<Vec<Vec<((i32, i32), ChunkView)>>, String> = files
+        .par_iter()
+        .map(|(rx, rz, path)| -> Result<Vec<((i32, i32), ChunkView)>, String> {
+            let mut dec = Decompressor::new();
+            let mut chunks = Vec::new();
+            for raw in read_region_raw(path)? {
+                if raw.compression != 2 {
+                    return Err(format!(
+                        "{}: unsupported compression type {}",
+                        path.display(),
+                        raw.compression
+                    ));
+                }
+                let bytes = zlib_decompress(&mut dec, &raw.payload)?;
+                let root = nbt::read_compound(&bytes)?;
+                let cv = ChunkView::from_nbt(&root)?;
+                let lx = (raw.local_index & 31) as i32;
+                let lz = (raw.local_index >> 5) as i32;
+                chunks.push(((rx * 32 + lx, rz * 32 + lz), cv));
             }
-            let bytes = zlib_decompress(&mut dec, &raw.payload)?;
-            let root = nbt::read_compound(&bytes)?;
-            let cv = ChunkView::from_nbt(&root)?;
-            let lx = (raw.local_index & 31) as i32;
-            let lz = (raw.local_index >> 5) as i32;
-            out.insert((rx * 32 + lx, rz * 32 + lz), cv);
-        }
+            Ok(chunks)
+        })
+        .collect();
+    let mut out = BTreeMap::new();
+    for chunks in per_region? {
+        out.extend(chunks);
     }
     Ok(out)
 }
@@ -406,14 +416,184 @@ fn expected_block(
     block_at(y, h, w, top, sub, depth, mat, mesa_off)
 }
 
+fn push_capped(samples: &mut Vec<String>, s: String) {
+    if samples.len() < 12 {
+        samples.push(s);
+    }
+}
+
+#[derive(Default)]
+struct ChunkCheck {
+    meta_errors: Vec<String>,
+    biome_cells_checked: u64,
+    biome_mismatches: u64,
+    heightmap_mismatches: u64,
+    blocks_checked: u64,
+    block_mismatches: u64,
+    samples: Vec<String>,
+}
+
+/// Check one chunk against the maps: metadata, biome cells, heightmaps and every block column.
+#[allow(clippy::too_many_arguments)]
+fn check_chunk(
+    cx: i32,
+    cz: i32,
+    cv: &ChunkView,
+    maps: &MapData,
+    biomes: &BiomeTable,
+    biome_n: usize,
+    width: usize,
+    height: usize,
+    hoff: i32,
+) -> ChunkCheck {
+    let mut meta_errors: Vec<String> = Vec::new();
+    let mut samples: Vec<String> = Vec::new();
+    let mut biome_cells_checked = 0u64;
+    let mut biome_mismatches = 0u64;
+    let mut heightmap_mismatches = 0u64;
+    let mut blocks_checked = 0u64;
+    let mut block_mismatches = 0u64;
+
+    if cv.data_version != DATA_VERSION {
+        meta_errors.push(format!(
+            "chunk ({cx},{cz}): DataVersion {} != {DATA_VERSION}",
+            cv.data_version
+        ));
+    }
+    if cv.status != "full" {
+        meta_errors.push(format!("chunk ({cx},{cz}): Status {:?} != full", cv.status));
+    }
+
+    // biome cells for the chunk
+    let mut cells = [0u16; 16];
+    for z4 in 0..4usize {
+        for x4 in 0..4usize {
+            let mut cell = [0u16; 16];
+            for dz in 0..4usize {
+                let wz = (cz * 16 + (z4 * 4) as i32 + dz as i32) as usize;
+                let wz = wz.min(height - 1);
+                for dx in 0..4usize {
+                    let wx = (cx * 16 + (x4 * 4) as i32 + dx as i32) as usize;
+                    let wx = wx.min(width - 1);
+                    let bi = (maps.b[wz * width + wx] as usize).min(biome_n - 1);
+                    cell[dz * 4 + dx] = biomes.id_at(bi);
+                }
+            }
+            cells[z4 * 4 + x4] = majority_biome_id(&cell);
+        }
+    }
+    // check biome cells in every section
+    for sy in MIN_SECTION..=MAX_SECTION {
+        for z4 in 0..4usize {
+            for x4 in 0..4usize {
+                biome_cells_checked += 1;
+                let want = biomes.name_by_id(cells[z4 * 4 + x4]);
+                let got = cv.biome(x4 as i32 * 4, sy * 16, z4 as i32 * 4);
+                if got != want {
+                    biome_mismatches += 1;
+                    push_capped(
+                        &mut samples,
+                        format!("chunk ({cx},{cz}) section {sy} biome cell ({x4},{z4}): world {got:?}, expected {want:?}"),
+                    );
+                }
+            }
+        }
+    }
+
+    // heightmaps
+    for (hm_name, use_water) in [
+        ("MOTION_BLOCKING", true),
+        ("OCEAN_FLOOR", false),
+        ("WORLD_SURFACE", true),
+    ] {
+        let mut hm_ok = true;
+        for i in 0..256usize {
+            let x = i & 15;
+            let z = i >> 4;
+            let wx = (cx * 16 + x as i32).min(width as i32 - 1) as usize;
+            let wz = (cz * 16 + z as i32).min(height as i32 - 1) as usize;
+            let idx = wz * width + wx;
+            let h = maps.h[idx] as i32 - hoff;
+            let w = maps.w[idx] as i32 - hoff;
+            let y = if use_water { h.max(w) } else { h };
+            let want = (y - MIN_Y + 1).clamp(0, 511);
+            match cv.heightmap_value(hm_name, i) {
+                Some(got) if got == want => {}
+                _ => {
+                    hm_ok = false;
+                    break;
+                }
+            }
+        }
+        if !hm_ok {
+            heightmap_mismatches += 1;
+            push_capped(&mut samples, format!("chunk ({cx},{cz}): heightmap {hm_name} mismatch"));
+        }
+    }
+
+    // every block column
+    for z in 0..16usize {
+        let wz = (cz * 16 + z as i32).min(height as i32 - 1);
+        for x in 0..16usize {
+            let wx = (cx * 16 + x as i32).min(width as i32 - 1);
+            let idx = wz as usize * width + wx as usize;
+            let h = maps.h[idx] as i32 - hoff;
+            let w = maps.w[idx] as i32 - hoff;
+            let mat = maps.m[idx];
+            let mesa_off = if mat == MAT_MESA { mesa_offset(wx, wz) } else { 0.0 };
+            let (top, sub) = profile(mat);
+            let depth = layer_depth(mat, wx, wz, h);
+            let mut bad = 0u64;
+            let mut first_bad: Option<(i32, &'static str, &str)> = None;
+            for y in MIN_Y..MAX_Y {
+                let want = expected_block(y, h, w, top, sub, depth, mat, mesa_off);
+                let got = cv.block(x as i32, y, z as i32);
+                blocks_checked += 1;
+                if got != BLOCKS[want as usize].0 {
+                    bad += 1;
+                    if first_bad.is_none() {
+                        first_bad = Some((y, BLOCKS[want as usize].0, got));
+                    }
+                }
+            }
+            if bad > 0 {
+                block_mismatches += bad;
+                if let Some((y, want, got)) = first_bad {
+                    push_capped(
+                        &mut samples,
+                        format!("chunk ({cx},{cz}) column ({wx},{wz}) y={y}: world {got:?}, expected {want:?} ({bad} blocks in column)"),
+                    );
+                }
+            }
+        }
+    }
+
+    ChunkCheck {
+        meta_errors,
+        biome_cells_checked,
+        biome_mismatches,
+        heightmap_mismatches,
+        blocks_checked,
+        block_mismatches,
+        samples,
+    }
+}
+
 /// Verify `opts.world` against `opts.maps` and optionally against `opts.reference`.
 pub fn verify(opts: &VerifyOptions) -> Result<VerifyReport, MernaError> {
     let t0 = std::time::Instant::now();
     let meta = SceneMeta::load(&opts.maps)?;
     let biomes = BiomeTable::from_meta(&meta);
     let biome_n = biomes.len().max(1);
+    let t_load = std::time::Instant::now();
     let maps = load_maps(&opts.maps)?;
+    let t_maps = t_load.elapsed();
     let world = load_world_chunks(&opts.world)?;
+    let t_world = t_load.elapsed() - t_maps;
+    let timing = std::env::var_os("MERNA_VERIFY_TIMING").is_some();
+    if timing {
+        eprintln!("verify timing: load maps {:.2}s, load world {:.2}s", t_maps.as_secs_f64(), t_world.as_secs_f64());
+    }
     let width = maps.width;
     let height = maps.height;
     let hoff = meta.hoff;
@@ -442,129 +622,32 @@ pub fn verify(opts: &VerifyOptions) -> Result<VerifyReport, MernaError> {
         .count();
 
     let mut samples: Vec<String> = Vec::new();
-    let mut push_sample = |s: String| {
-        if samples.len() < 12 {
-            samples.push(s);
-        }
-    };
 
-    // ---- 1. world vs maps ----
-    for &(cx, cz) in &expected_keys {
-        let cv = match world.get(&(cx, cz)) {
-            Some(c) => c,
-            None => continue,
-        };
-        if cv.data_version != DATA_VERSION {
-            rep.meta_errors.push(format!(
-                "chunk ({cx},{cz}): DataVersion {} != {DATA_VERSION}",
-                cv.data_version
-            ));
+    // ---- 1. world vs maps (one chunk check per worker thread; results merged in chunk order) ----
+    let checks: Vec<ChunkCheck> = expected_keys
+        .par_iter()
+        .filter_map(|&(cx, cz)| {
+            world
+                .get(&(cx, cz))
+                .map(|cv| check_chunk(cx, cz, cv, &maps, &biomes, biome_n, width, height, hoff))
+        })
+        .collect();
+    for c in checks {
+        rep.meta_errors.extend(c.meta_errors);
+        rep.biome_cells_checked += c.biome_cells_checked;
+        rep.biome_mismatches += c.biome_mismatches;
+        rep.heightmap_mismatches += c.heightmap_mismatches;
+        rep.blocks_checked += c.blocks_checked;
+        rep.block_mismatches += c.block_mismatches;
+        for s in c.samples {
+            if samples.len() < 12 {
+                samples.push(s);
+            }
         }
-        if cv.status != "full" {
-            rep.meta_errors.push(format!("chunk ({cx},{cz}): Status {:?} != full", cv.status));
-        }
+    }
 
-        // biome cells for the chunk
-        let mut cells = [0u16; 16];
-        for z4 in 0..4usize {
-            for x4 in 0..4usize {
-                let mut cell = [0u16; 16];
-                for dz in 0..4usize {
-                    let wz = (cz * 16 + (z4 * 4) as i32 + dz as i32) as usize;
-                    let wz = wz.min(height - 1);
-                    for dx in 0..4usize {
-                        let wx = (cx * 16 + (x4 * 4) as i32 + dx as i32) as usize;
-                        let wx = wx.min(width - 1);
-                        let bi = (maps.b[wz * width + wx] as usize).min(biome_n - 1);
-                        cell[dz * 4 + dx] = biomes.id_at(bi);
-                    }
-                }
-                cells[z4 * 4 + x4] = majority_biome_id(&cell);
-            }
-        }
-        // check biome cells in every section
-        for sy in MIN_SECTION..=MAX_SECTION {
-            for z4 in 0..4usize {
-                for x4 in 0..4usize {
-                    rep.biome_cells_checked += 1;
-                    let want = biomes.name_by_id(cells[z4 * 4 + x4]);
-                    let got = cv.biome(x4 as i32 * 4, sy * 16, z4 as i32 * 4);
-                    if got != want {
-                        rep.biome_mismatches += 1;
-                        push_sample(format!(
-                            "chunk ({cx},{cz}) section {sy} biome cell ({x4},{z4}): world {got:?}, expected {want:?}"
-                        ));
-                    }
-                }
-            }
-        }
-
-        // heightmaps
-        for (hm_name, use_water) in [
-            ("MOTION_BLOCKING", true),
-            ("OCEAN_FLOOR", false),
-            ("WORLD_SURFACE", true),
-        ] {
-            let mut hm_ok = true;
-            for i in 0..256usize {
-                let x = i & 15;
-                let z = i >> 4;
-                let wx = (cx * 16 + x as i32).min(width as i32 - 1) as usize;
-                let wz = (cz * 16 + z as i32).min(height as i32 - 1) as usize;
-                let idx = wz * width + wx;
-                let h = maps.h[idx] as i32 - hoff;
-                let w = maps.w[idx] as i32 - hoff;
-                let y = if use_water { h.max(w) } else { h };
-                let want = (y - MIN_Y + 1).clamp(0, 511);
-                match cv.heightmap_value(hm_name, i) {
-                    Some(got) if got == want => {}
-                    _ => {
-                        hm_ok = false;
-                        break;
-                    }
-                }
-            }
-            if !hm_ok {
-                rep.heightmap_mismatches += 1;
-                push_sample(format!("chunk ({cx},{cz}): heightmap {hm_name} mismatch"));
-            }
-        }
-
-        // every block column
-        for z in 0..16usize {
-            let wz = (cz * 16 + z as i32).min(height as i32 - 1);
-            for x in 0..16usize {
-                let wx = (cx * 16 + x as i32).min(width as i32 - 1);
-                let idx = wz as usize * width + wx as usize;
-                let h = maps.h[idx] as i32 - hoff;
-                let w = maps.w[idx] as i32 - hoff;
-                let mat = maps.m[idx];
-                let mesa_off = if mat == MAT_MESA { mesa_offset(wx, wz) } else { 0.0 };
-                let (top, sub) = profile(mat);
-                let depth = layer_depth(mat, wx, wz, h);
-                let mut bad = 0u64;
-                let mut first_bad: Option<(i32, &'static str, &str)> = None;
-                for y in MIN_Y..MAX_Y {
-                    let want = expected_block(y, h, w, top, sub, depth, mat, mesa_off);
-                    let got = cv.block(x as i32, y, z as i32);
-                    rep.blocks_checked += 1;
-                    if got != BLOCKS[want as usize].0 {
-                        bad += 1;
-                        if first_bad.is_none() {
-                            first_bad = Some((y, BLOCKS[want as usize].0, got));
-                        }
-                    }
-                }
-                if bad > 0 {
-                    rep.block_mismatches += bad;
-                    if let Some((y, want, got)) = first_bad {
-                        push_sample(format!(
-                            "chunk ({cx},{cz}) column ({wx},{wz}) y={y}: world {got:?}, expected {want:?} ({bad} blocks in column)"
-                        ));
-                    }
-                }
-            }
-        }
+    if timing {
+        eprintln!("verify timing: chunk checks {:.2}s ({} threads)", t_load.elapsed().as_secs_f64() - (t_maps + t_world).as_secs_f64(), rayon::current_num_threads());
     }
 
     // ---- 2. world vs WorldPainter reference ----

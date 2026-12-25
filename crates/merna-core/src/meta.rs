@@ -61,7 +61,9 @@ impl SceneMeta {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        // `size` is a single number in the current scenes; accept [w, h] as well.
+        // `size` is a single number in the current scenes; accept [w, h] as well, and fall back to
+        // explicit `width` / `height` keys for non-square scenes written by newer builders.
+        let wh = |key: &str| value.get(key).and_then(|v| v.as_u64()).map(|v| v as u32);
         let (width, height) = match value.get("size") {
             Some(serde_json::Value::Number(n)) => {
                 let s = n.as_u64().unwrap_or(256) as u32;
@@ -71,7 +73,10 @@ impl SceneMeta {
                 a[0].as_u64().unwrap_or(256) as u32,
                 a[1].as_u64().unwrap_or(256) as u32,
             ),
-            _ => (256, 256),
+            _ => match (wh("width"), wh("height")) {
+                (Some(w), Some(h)) => (w, h),
+                _ => (256, 256),
+            },
         };
         let hoff = value.get("hoff").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
         let hmin = value.get("hmin").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
