@@ -156,6 +156,18 @@ fn texture_candidates(base: &str) -> Vec<(String, String)> {
             "muddy_mangrove_roots_side",
             "muddy_mangrove_roots_top",
         ),
+        ("azalea", "azalea_side", "azalea_top"),
+        (
+            "flowering_azalea",
+            "flowering_azalea_side",
+            "flowering_azalea_top",
+        ),
+        ("tall_grass", "tall_grass_top", "tall_grass_top"),
+        ("large_fern", "large_fern_top", "large_fern_top"),
+        ("iron_chain", "chain", "chain"),
+        ("wall_torch", "torch", "torch"),
+        ("soul_wall_torch", "soul_torch", "soul_torch"),
+        ("redstone_wall_torch", "redstone_torch", "redstone_torch"),
     ];
     for &(block, side, top) in SPECIAL {
         if base == block {

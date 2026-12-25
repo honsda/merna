@@ -27,8 +27,94 @@ const MAX_FACES: usize = 900_000;
 pub struct Face {
     pub cell: [i32; 3],
     pub block: u16,
-    /// 0 = up, 1 = down, 2 = +x, 3 = -x, 4 = +z, 5 = -z.
+    /// Box index within the palette block's [`Geom::boxes`].
+    pub sub: u16,
+    /// 0 = up, 1 = down, 2 = +x, 3 = -x, 4 = +z, 5 = -z; 6/7 = the two crossed quads.
     pub dir: u8,
+}
+
+/// A unit-cube box: minimum and maximum corners in `0..1` cell space.
+pub type Box3 = ([f32; 3], [f32; 3]);
+
+/// How a palette block is drawn. Non-cube blocks are approximations of the vanilla block model so
+/// lanterns, plants, slabs and stairs do not appear as solid cubes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BlockShape {
+    /// A full opaque cube (the default).
+    Cube,
+    /// A full cube with alpha cutout (leaves, azalea): drawn double-sided and not culled against
+    /// other cutout blocks, so the canopy shows depth through the transparent pixels.
+    Cutout,
+    /// Two crossed quads (grass, ferns, flowers, saplings, chains, torches).
+    Cross,
+    /// A small centred box (lanterns, candles).
+    Lantern,
+    /// A thin floor layer (carpets, lily pads).
+    Carpet,
+    /// A half-height slab (bottom, top or double).
+    Slab,
+    /// A stair: the lower half plus an upper half on one side.
+    Stairs,
+    /// A thin full-height post (walls, fences).
+    Post,
+    /// A thin box (closed trapdoors).
+    Trapdoor,
+}
+
+/// Per-palette drawing geometry: the shape and its boxes in unit-cube coordinates.
+#[derive(Clone)]
+pub struct Geom {
+    pub shape: BlockShape,
+    pub boxes: Vec<Box3>,
+}
+
+impl Geom {
+    /// Classify a block state name and its properties into drawable geometry.
+    fn for_block(name: &str, props: &[(String, String)]) -> Geom {
+        let n = strip_ns(name);
+        let shape = shape_of(&n, props);
+        let boxes = match shape {
+            // The azalea bushes are shorter than a full block: their leaves start above the roots.
+            BlockShape::Cutout if n == "azalea" || n == "flowering_azalea" => {
+                vec![([0.0, 5.0 / 16.0, 0.0], [1.0, 1.0, 1.0])]
+            }
+            BlockShape::Cube | BlockShape::Cutout => vec![([0.0, 0.0, 0.0], [1.0, 1.0, 1.0])],
+            BlockShape::Lantern => vec![(
+                [5.0 / 16.0, 0.0, 5.0 / 16.0],
+                [11.0 / 16.0, 9.0 / 16.0, 11.0 / 16.0],
+            )],
+            BlockShape::Carpet => vec![([0.0, 0.0, 0.0], [1.0, 1.0 / 16.0, 1.0])],
+            BlockShape::Slab => match prop(props, "type") {
+                "top" => vec![([0.0, 0.5, 0.0], [1.0, 1.0, 1.0])],
+                "double" => vec![([0.0, 0.0, 0.0], [1.0, 1.0, 1.0])],
+                _ => vec![([0.0, 0.0, 0.0], [1.0, 0.5, 1.0])],
+            },
+            BlockShape::Stairs => stairs_boxes(props),
+            BlockShape::Post => vec![(
+                [4.0 / 16.0, 0.0, 4.0 / 16.0],
+                [12.0 / 16.0, 1.0, 12.0 / 16.0],
+            )],
+            BlockShape::Trapdoor => {
+                if prop(props, "half") == "top" {
+                    vec![([0.0, 13.0 / 16.0, 0.0], [1.0, 1.0, 1.0])]
+                } else {
+                    vec![([0.0, 0.0, 0.0], [1.0, 3.0 / 16.0, 1.0])]
+                }
+            }
+            BlockShape::Cross => Vec::new(),
+        };
+        Geom { shape, boxes }
+    }
+
+    /// Leaves and crossed quads are drawn from both sides.
+    fn double_sided(&self) -> bool {
+        matches!(self.shape, BlockShape::Cutout | BlockShape::Cross)
+    }
+
+    /// Full cubes are the only blocks that hide their neighbours' faces.
+    fn opaque(&self) -> bool {
+        self.shape == BlockShape::Cube
+    }
 }
 
 /// A model prepared for drawing: decimated face list plus the info the overlay shows.
@@ -42,6 +128,8 @@ pub struct RenderModel {
     pub half: f32,
     /// Block name per palette entry (used to look up pack textures).
     pub palette: Vec<String>,
+    /// Drawing geometry per palette entry (parallel to `palette`).
+    pub geom: Vec<Geom>,
     pub faces: Vec<Face>,
     pub truncated: bool,
 }
@@ -60,6 +148,25 @@ impl RenderModel {
             }
         }
         let stride = stride.max(1);
+
+        let geom: Vec<Geom> = bp
+            .palette
+            .iter()
+            .map(|d| Geom::for_block(&d.name, &d.props))
+            .collect();
+        // 0 = air/partial, 1 = opaque cube, 2 = cutout foliage.
+        let class: Vec<u8> = geom
+            .iter()
+            .map(|g| {
+                if g.opaque() {
+                    1
+                } else if g.shape == BlockShape::Cutout {
+                    2
+                } else {
+                    0
+                }
+            })
+            .collect();
 
         // Coarse occupancy: the first block that lands in a cell colours it.
         let mut occ: HashMap<(i32, i32, i32), u16> = HashMap::new();
@@ -83,11 +190,49 @@ impl RenderModel {
         let mut faces = Vec::with_capacity(occ.len().min(MAX_FACES));
         let mut truncated = false;
         'outer: for (&(x, y, z), &blk) in &occ {
-            for (dir, d) in DIRS.iter().enumerate() {
-                if !occ.contains_key(&(x + d[0], y + d[1], z + d[2])) {
+            let g = &geom[blk as usize];
+            let c = class[blk as usize];
+            if g.shape == BlockShape::Cross {
+                // Two crossed quads per plant, drawn from both sides.
+                for dir in 6..8u8 {
                     faces.push(Face {
                         cell: [x, y, z],
                         block: blk,
+                        sub: 0,
+                        dir,
+                    });
+                    if faces.len() >= MAX_FACES {
+                        truncated = true;
+                        break 'outer;
+                    }
+                }
+                continue;
+            }
+            for (sub, (lo, hi)) in g.boxes.iter().enumerate() {
+                for (dir, d) in DIRS.iter().enumerate() {
+                    // Only faces sitting on a cell boundary can be hidden by a neighbour.
+                    let boundary = match dir {
+                        0 => hi[1] >= 0.999,
+                        1 => lo[1] <= 0.001,
+                        2 => hi[0] >= 0.999,
+                        3 => lo[0] <= 0.001,
+                        4 => hi[2] >= 0.999,
+                        _ => lo[2] <= 0.001,
+                    };
+                    if boundary {
+                        if let Some(&nblk) = occ.get(&(x + d[0], y + d[1], z + d[2])) {
+                            let nc = class[nblk as usize];
+                            // Cull behind opaque cubes, and between two cutout blocks (avoids
+                            // doubled interior faces while letting leaves show depth).
+                            if nc == 1 || (c == 2 && nc == 2) {
+                                continue;
+                            }
+                        }
+                    }
+                    faces.push(Face {
+                        cell: [x, y, z],
+                        block: blk,
+                        sub: sub as u16,
                         dir: dir as u8,
                     });
                     if faces.len() >= MAX_FACES {
@@ -108,9 +253,131 @@ impl RenderModel {
             center,
             half,
             palette: bp.palette.iter().map(|d| d.name.clone()).collect(),
+            geom,
             faces,
             truncated,
         }
+    }
+}
+
+/// Strip `minecraft:` and any block-state suffix.
+fn strip_ns(name: &str) -> String {
+    name.split('[')
+        .next()
+        .unwrap_or(name)
+        .trim()
+        .trim_start_matches("minecraft:")
+        .to_ascii_lowercase()
+}
+
+/// A block-state property value (`""` when absent).
+fn prop<'a>(props: &'a [(String, String)], key: &str) -> &'a str {
+    props
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("")
+}
+
+/// Classify a base block name (no namespace) into a drawable shape.
+fn shape_of(n: &str, props: &[(String, String)]) -> BlockShape {
+    if n.ends_with("_leaves")
+        || n.ends_with("_wart_block")
+        || n == "azalea"
+        || n == "flowering_azalea"
+    {
+        return BlockShape::Cutout;
+    }
+    if n.ends_with("_lantern") || n == "lantern" {
+        return BlockShape::Lantern;
+    }
+    if n.ends_with("_chain") || n == "chain" {
+        return BlockShape::Cross;
+    }
+    if n.ends_with("_carpet") || n == "lily_pad" {
+        return BlockShape::Carpet;
+    }
+    if n.ends_with("_slab") {
+        return BlockShape::Slab;
+    }
+    if n.ends_with("_stairs") {
+        return BlockShape::Stairs;
+    }
+    if n.ends_with("_wall") || (n.ends_with("_fence") && !n.ends_with("_fence_gate")) {
+        return BlockShape::Post;
+    }
+    if n.ends_with("_trapdoor") {
+        return BlockShape::Trapdoor;
+    }
+    if is_cross(n) {
+        return BlockShape::Cross;
+    }
+    let _ = props;
+    BlockShape::Cube
+}
+
+/// Plants and other blocks drawn as two crossed quads.
+fn is_cross(n: &str) -> bool {
+    matches!(
+        n,
+        "short_grass"
+            | "tall_grass"
+            | "fern"
+            | "large_fern"
+            | "dead_bush"
+            | "seagrass"
+            | "tall_seagrass"
+            | "kelp"
+            | "kelp_plant"
+            | "sugar_cane"
+            | "sweet_berry_bush"
+            | "bamboo"
+            | "wheat"
+            | "carrots"
+            | "potatoes"
+            | "beetroots"
+            | "torch"
+            | "wall_torch"
+            | "soul_torch"
+            | "soul_wall_torch"
+            | "redstone_torch"
+            | "redstone_wall_torch"
+            | "dandelion"
+            | "poppy"
+            | "blue_orchid"
+            | "allium"
+            | "azure_bluet"
+            | "oxeye_daisy"
+            | "cornflower"
+            | "lily_of_the_valley"
+            | "wither_rose"
+            | "torchflower"
+    ) || n.ends_with("_sapling")
+        || n.ends_with("_tulip")
+        || n.ends_with("_flower")
+        || n.ends_with("_bush")
+        || n.ends_with("_petals")
+}
+
+/// The two boxes of a stair: a full lower half and an upper half on one side (`half=top` flips it).
+fn stairs_boxes(props: &[(String, String)]) -> Vec<Box3> {
+    // (x0, x1, z0, z1) of the tall half, opposite the facing direction.
+    let (x0, x1, z0, z1) = match prop(props, "facing") {
+        "south" => (0.0, 1.0, 0.0, 0.5),
+        "east" => (0.0, 0.5, 0.0, 1.0),
+        "west" => (0.5, 1.0, 0.0, 1.0),
+        _ => (0.0, 1.0, 0.5, 1.0), // north (default)
+    };
+    if prop(props, "half") == "top" {
+        vec![
+            ([0.0, 0.5, 0.0], [1.0, 1.0, 1.0]),
+            ([x0, 0.0, z0], [x1, 0.5, z1]),
+        ]
+    } else {
+        vec![
+            ([0.0, 0.0, 0.0], [1.0, 0.5, 1.0]),
+            ([x0, 0.5, z0], [x1, 1.0, z1]),
+        ]
     }
 }
 
@@ -453,76 +720,36 @@ impl ModelViewer {
         let mut textured: Vec<Quad> = Vec::new();
         let mut flat: Vec<Quad> = Vec::new();
         for f in &m.faces {
-            let x0 = origin[0] + f.cell[0] as f32 * step;
-            let y0 = origin[1] + f.cell[1] as f32 * step;
-            let z0 = origin[2] + f.cell[2] as f32 * step;
-            let (x1, y1, z1) = (x0 + step, y0 + step, z0 + step);
-            let (corners, normal, up) = match f.dir {
-                0 => (
-                    [
-                        V3::new(x0, y1, z0),
-                        V3::new(x1, y1, z0),
-                        V3::new(x1, y1, z1),
-                        V3::new(x0, y1, z1),
-                    ],
-                    V3::new(0.0, 1.0, 0.0),
-                    true,
-                ),
-                1 => (
-                    [
-                        V3::new(x0, y0, z0),
-                        V3::new(x1, y0, z0),
-                        V3::new(x1, y0, z1),
-                        V3::new(x0, y0, z1),
-                    ],
-                    V3::new(0.0, -1.0, 0.0),
-                    false,
-                ),
-                2 => (
-                    [
-                        V3::new(x1, y1, z0),
-                        V3::new(x1, y1, z1),
-                        V3::new(x1, y0, z1),
-                        V3::new(x1, y0, z0),
-                    ],
-                    V3::new(1.0, 0.0, 0.0),
-                    false,
-                ),
-                3 => (
-                    [
-                        V3::new(x0, y1, z1),
-                        V3::new(x0, y1, z0),
-                        V3::new(x0, y0, z0),
-                        V3::new(x0, y0, z1),
-                    ],
-                    V3::new(-1.0, 0.0, 0.0),
-                    false,
-                ),
-                4 => (
-                    [
-                        V3::new(x0, y1, z1),
-                        V3::new(x1, y1, z1),
-                        V3::new(x1, y0, z1),
-                        V3::new(x0, y0, z1),
-                    ],
-                    V3::new(0.0, 0.0, 1.0),
-                    false,
-                ),
-                _ => (
-                    [
-                        V3::new(x1, y1, z0),
-                        V3::new(x0, y1, z0),
-                        V3::new(x0, y0, z0),
-                        V3::new(x1, y0, z0),
-                    ],
-                    V3::new(0.0, 0.0, -1.0),
-                    false,
-                ),
+            let geom = m.geom.get(f.block as usize);
+            let (lo, hi) = geom
+                .and_then(|g| g.boxes.get(f.sub as usize))
+                .copied()
+                .unwrap_or(([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]));
+            let cell = [
+                origin[0] + f.cell[0] as f32 * step,
+                origin[1] + f.cell[1] as f32 * step,
+                origin[2] + f.cell[2] as f32 * step,
+                origin[0] + (f.cell[0] + 1) as f32 * step,
+                origin[1] + (f.cell[1] + 1) as f32 * step,
+                origin[2] + (f.cell[2] + 1) as f32 * step,
+            ];
+            let (corners, normal, double) = if f.dir >= 6 {
+                crossed_quad(f.dir, cell)
+            } else {
+                let (corners, normal) = face_quad(f.dir, lo, hi, cell);
+                (corners, normal, geom.is_some_and(|g| g.double_sided()))
             };
             // Backface culling: drop faces whose outward normal points away from the camera.
-            let center = V3::new((x0 + x1) * 0.5, (y0 + y1) * 0.5, (z0 + z1) * 0.5);
-            if normal.dot(basis.eye.sub(center)) <= 0.0 {
-                continue;
+            // Leaves and crossed plants are double-sided, so they are kept from either side.
+            if !double {
+                let c = V3::new(
+                    (corners[0].x + corners[1].x + corners[2].x + corners[3].x) * 0.25,
+                    (corners[0].y + corners[1].y + corners[2].y + corners[3].y) * 0.25,
+                    (corners[0].z + corners[1].z + corners[2].z + corners[3].z) * 0.25,
+                );
+                if normal.dot(basis.eye.sub(c)) <= 0.0 {
+                    continue;
+                }
             }
 
             let ft = self
@@ -535,6 +762,7 @@ impl ModelViewer {
                     avg: [150, 150, 150],
                 });
             let s = view3d::shade_scale(normal);
+            let up = f.dir == 0;
             if self.show_textures {
                 if let (Some(slot), Some(_), Some(pack)) = (ft.slot(up), atlas, self.pack.as_ref())
                 {
@@ -571,6 +799,103 @@ impl ModelViewer {
         }
 
         overlay(&painter, rect, m, drawn);
+    }
+}
+
+/// The four corners and outward normal of one box face inside `cell` (`[x0,y0,z0,x1,y1,z1]`).
+fn face_quad(dir: u8, lo: [f32; 3], hi: [f32; 3], cell: [f32; 6]) -> ([V3; 4], V3) {
+    let sx = cell[3] - cell[0];
+    let sy = cell[4] - cell[1];
+    let sz = cell[5] - cell[2];
+    let x0 = cell[0] + lo[0] * sx;
+    let x1 = cell[0] + hi[0] * sx;
+    let y0 = cell[1] + lo[1] * sy;
+    let y1 = cell[1] + hi[1] * sy;
+    let z0 = cell[2] + lo[2] * sz;
+    let z1 = cell[2] + hi[2] * sz;
+    match dir {
+        0 => (
+            [
+                V3::new(x0, y1, z0),
+                V3::new(x1, y1, z0),
+                V3::new(x1, y1, z1),
+                V3::new(x0, y1, z1),
+            ],
+            V3::new(0.0, 1.0, 0.0),
+        ),
+        1 => (
+            [
+                V3::new(x0, y0, z0),
+                V3::new(x1, y0, z0),
+                V3::new(x1, y0, z1),
+                V3::new(x0, y0, z1),
+            ],
+            V3::new(0.0, -1.0, 0.0),
+        ),
+        2 => (
+            [
+                V3::new(x1, y1, z0),
+                V3::new(x1, y1, z1),
+                V3::new(x1, y0, z1),
+                V3::new(x1, y0, z0),
+            ],
+            V3::new(1.0, 0.0, 0.0),
+        ),
+        3 => (
+            [
+                V3::new(x0, y1, z1),
+                V3::new(x0, y1, z0),
+                V3::new(x0, y0, z0),
+                V3::new(x0, y0, z1),
+            ],
+            V3::new(-1.0, 0.0, 0.0),
+        ),
+        4 => (
+            [
+                V3::new(x0, y1, z1),
+                V3::new(x1, y1, z1),
+                V3::new(x1, y0, z1),
+                V3::new(x0, y0, z1),
+            ],
+            V3::new(0.0, 0.0, 1.0),
+        ),
+        _ => (
+            [
+                V3::new(x1, y1, z0),
+                V3::new(x0, y1, z0),
+                V3::new(x0, y0, z0),
+                V3::new(x1, y0, z0),
+            ],
+            V3::new(0.0, 0.0, -1.0),
+        ),
+    }
+}
+
+/// The two diagonal quads of a crossed plant, drawn double-sided.
+fn crossed_quad(dir: u8, cell: [f32; 6]) -> ([V3; 4], V3, bool) {
+    let (x0, y0, z0, x1, y1, z1) = (cell[0], cell[1], cell[2], cell[3], cell[4], cell[5]);
+    if dir == 6 {
+        (
+            [
+                V3::new(x0, y1, z0),
+                V3::new(x1, y1, z1),
+                V3::new(x1, y0, z1),
+                V3::new(x0, y0, z0),
+            ],
+            V3::new(-1.0, 0.0, 1.0).normalized(),
+            true,
+        )
+    } else {
+        (
+            [
+                V3::new(x1, y1, z0),
+                V3::new(x0, y1, z1),
+                V3::new(x0, y0, z1),
+                V3::new(x1, y0, z0),
+            ],
+            V3::new(1.0, 0.0, 1.0).normalized(),
+            true,
+        )
     }
 }
 
@@ -659,5 +984,70 @@ mod tests {
     fn palette_names_are_kept() {
         let m = RenderModel::build(bp(2));
         assert_eq!(m.palette, vec!["minecraft:stone".to_string()]);
+    }
+    fn one(name: &str, props: &[(&str, &str)]) -> RenderModel {
+        RenderModel::build(Blueprint {
+            name: "block".into(),
+            size: [1, 1, 1],
+            palette: vec![BlockDef {
+                name: format!("minecraft:{name}"),
+                props: props
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            }],
+            blocks: vec![schem::SchemBlock {
+                x: 0,
+                y: 0,
+                z: 0,
+                block: 0,
+            }],
+        })
+    }
+
+    #[test]
+    fn lantern_is_a_small_box() {
+        let m = one("lantern", &[]);
+        assert_eq!(m.geom[0].shape, BlockShape::Lantern);
+        // One small central box, all six sides visible.
+        assert_eq!(m.faces.len(), 6);
+        let (lo, hi) = m.geom[0].boxes[0];
+        assert!((lo[0] - 5.0 / 16.0).abs() < 1e-4);
+        assert!((hi[1] - 9.0 / 16.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn short_grass_is_crossed() {
+        let m = one("short_grass", &[]);
+        assert_eq!(m.geom[0].shape, BlockShape::Cross);
+        // Two diagonal quads per plant.
+        assert_eq!(m.faces.len(), 2);
+        assert!(m.faces.iter().all(|f| f.dir >= 6));
+    }
+
+    #[test]
+    fn azalea_is_cutout() {
+        let m = one("azalea", &[]);
+        assert_eq!(m.geom[0].shape, BlockShape::Cutout);
+        assert_eq!(m.faces.len(), 6);
+    }
+
+    #[test]
+    fn bottom_slab_is_half_height() {
+        let m = one("dark_oak_slab", &[("type", "bottom")]);
+        assert_eq!(m.geom[0].shape, BlockShape::Slab);
+        let (_, hi) = m.geom[0].boxes[0];
+        assert!((hi[1] - 0.5).abs() < 1e-4);
+        assert_eq!(m.faces.len(), 6);
+    }
+
+    #[test]
+    fn stairs_have_two_boxes() {
+        let m = one(
+            "cobblestone_stairs",
+            &[("facing", "east"), ("half", "bottom")],
+        );
+        assert_eq!(m.geom[0].shape, BlockShape::Stairs);
+        assert_eq!(m.geom[0].boxes.len(), 2);
     }
 }
