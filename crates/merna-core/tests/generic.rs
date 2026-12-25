@@ -420,7 +420,40 @@ fn custom_models_export_and_verify() {
             cairn_found = true;
         }
     }
-    assert!(post_found && cairn_found, "expected chunks were not exported");
+    assert!(
+        post_found && cairn_found,
+        "expected chunks were not exported"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// The whole supported-version table, end to end: every target must tag `level.dat` with its own
+/// `DataVersion`/`Version.Name`, keep chunk DataVersion at the 1.18 layout, and still verify.
+#[test]
+fn every_listed_version_tags_the_world_and_verifies() {
+    let root = scratch("all-versions");
+    let maps = root.join("maps");
+    make_scene(&maps, "all-versions", 20, 20);
+
+    assert!(!merna_core::version::MC_VERSIONS.is_empty());
+    for v in merna_core::version::MC_VERSIONS {
+        let out = root.join(v.name);
+        let mut o = ExportOptions::new(&maps, &out);
+        o.mc_version = Some(v.name.to_string());
+        o.force = true;
+        let rep = export(&o, None, None).unwrap();
+        assert_eq!(rep.mc_version, v.name);
+        assert_eq!(level_tag(&out), (v.data_version, v.name.to_string()));
+
+        let vr = verify(&VerifyOptions {
+            maps: maps.clone(),
+            world: out,
+            reference: None,
+        })
+        .unwrap();
+        assert!(vr.ok, "{}: {vr:?}", v.name);
+    }
 
     let _ = fs::remove_dir_all(&root);
 }

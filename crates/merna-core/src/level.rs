@@ -4,7 +4,9 @@
 use crate::nbt::{self, Value};
 use libdeflater::{CompressionLvl, Compressor, Decompressor};
 
-/// The verified `level.dat` template (gzip-compressed NBT, DataVersion 3837 / MapHeight 320).
+/// The verified `level.dat` template: a WorldPainter export of a 1.20.5 world (gzip-compressed NBT,
+/// DataVersion 3837, `MapHeight` 320). Only `DataVersion`/`Version`/name/seed/spawn are rewritten;
+/// the rest of the structure is kept.
 pub const DEFAULT_LEVEL_TEMPLATE: &[u8] = include_bytes!("../assets/level.dat");
 
 pub fn gzip_decompress(data: &[u8], limit: usize) -> Result<Vec<u8>, String> {

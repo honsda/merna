@@ -5,7 +5,9 @@
 **Size:** 744 Java files, ~142 k lines; modules `WPCore`, `WPGUI`, `WPDynmapPreviewer`; 33 layer
 classes under `worldpainter/layers/`.
 **Method:** shallow clone read directly (no code copied); one export run timed on a reference machine
-(hardware-dependent; the normalized ~17 ms CPU/chunk is the portable figure).
+(hardware-dependent; the normalized ~17 ms CPU/chunk is the portable figure). WorldPainter's time
+includes its full object model and the lighting pass, which merna does not write — the folds in
+section 5 compare terrain-only output and say so.
 
 Path prefix used below: `WPCore/` = `WorldPainter/WPCore/src/main/java/org/pepsoft/`.
 
@@ -167,7 +169,7 @@ Ordered by how much they cost us; all are structural, not micro-optimisations.
 | JDK `DeflaterOutputStream`, default level, per-chunk new stream | libdeflate (`libdeflater`), reusable compressor per thread, tuned level (1–12) |
 | threads capped at 250 MB each, region granularity | rayon work-stealing per chunk; thread count = cores |
 | JVM + Swing + Nashorn startup (2.5 s) | native binary, startup in milliseconds |
-| `.world` Java serialization | direct Anvil: `level.dat` (patched 1.18 template, DataVersion 2860) + `r.x.z.mca` |
+| `.world` Java serialization | direct Anvil: chunks in the 1.18 layout (chunk `DataVersion` 2860) + a `level.dat` patched from the bundled 1.20.5 template to the target tag |
 | output not verifiable cell-by-cell | `--verify` and a chunk-by-chunk diff against the WorldPainter reference worlds |
 
 Deliberately **not** reimplemented: `.world` format, GUI painting, layers, custom objects and
@@ -181,8 +183,9 @@ scenes in the WorldPainter app stays WorldPainter's own job.
 Both implementations were measured on the same reference machine (8-core / 16-thread x86-64 desktop,
 16 logical CPUs, 16+ GB RAM, Windows, SSD, release build). "Core" = the export report's own elapsed
 time; "wall" = wall clock around the process including start. 17 ms CPU/chunk for WorldPainter is the
-measured baseline from section 1; all WorldPainter figures below are extrapolated from it. These are
-representative numbers for one machine, not a guarantee — section 5.1 explains what moves on other
+measured baseline from section 1; the 4096² and 8.31 M-chunk WorldPainter figures are extrapolated
+from it, while the small-scene figures were measured directly. These are representative numbers for
+one machine, not a guarantee — section 5.1 explains what moves on other
 hardware.
 
 Measured merna on the reference machine:
@@ -209,16 +212,17 @@ Summary of the ratios that matter:
 
 | Dimension | Fold |
 |---|---|
-| CPU time per chunk (same work, no lighting, packed data, direct NBT, libdeflate) | **~800×** (16 threads, L6) / **~195×** (1 thread) |
-| Wall clock on the same hardware, where WorldPainter can run at all | **~350–450×** on 256² scenes; **~50×** on large maps (extrapolated) |
+| CPU time per chunk (terrain-only output: no lighting, packed data, direct NBT, libdeflate) | **~800×** (16 threads, L6) / **~195×** (1 thread) |
+| Wall clock on the same hardware, where WorldPainter can run at all | **~350–450×** on 256² scenes (mostly its startup); **~50×** on large maps (WorldPainter side extrapolated) |
 | Startup per invocation | **~150×** (2.48 s → ~15 ms) |
 | RAM for a 4096² map | **29 MB** measured vs ≥250 MB per WorldPainter export thread + world/tile objects |
 | Small scenes (256 × 256) | **~350–450×** (WorldPainter's fixed startup and single-threaded region dominate) |
 
-**Verdict:** the literal 1000× wall-clock fold is not reached. The architecture delivers ~800× less
-CPU time per chunk, ~350–450× less wall clock on the 256² scenes, ~50× less wall clock on large maps
-(extrapolated, if WorldPainter had the RAM and 16 cores), and turns the full 38k × 56k map from
-"cannot load" into a ~3-minute, ~150 MB batch job on the reference machine. The honest headline is "an
+**Verdict:** the literal 1000× wall-clock fold is not reached. Against terrain-only output (no
+lighting, no layers), the architecture delivers ~800× less CPU time per chunk, ~350–450× less wall
+clock on the 256² scenes (mostly its startup), ~50× less wall clock on large maps (extrapolated, if
+WorldPainter had the RAM and 16 cores), and turns the full 38k × 56k map from "cannot load" into a
+~3-minute, ~150 MB batch job on the reference machine. The honest headline is "an
 order of magnitude faster in wall clock on big maps, two orders on small scenes, and the only way this
 map is exportable on a normal PC".
 

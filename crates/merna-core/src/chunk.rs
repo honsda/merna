@@ -1,4 +1,5 @@
-//! Chunk encoder: column data -> 1.18.2 (DataVersion 2860) chunk NBT, written directly as bytes.
+//! Chunk encoder: column data -> 1.18 chunk NBT (chunk `DataVersion` 2860), written directly as
+//! bytes. The chunk layout has not changed since 1.18; `level.dat` carries the target release.
 //!
 //! Layout written (matching the WorldPainter reference chunks):
 //! * 24 sections, Y = -4..19, each with `biomes` (4x4x4 cells, 2D biome replicated over Y) and

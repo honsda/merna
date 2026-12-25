@@ -39,7 +39,7 @@ Docs:
 
 ## Start it
 
-Requirements: a stable Rust toolchain (edition 2021; developed with 1.101). From the repository root:
+Requirements: a stable Rust toolchain (edition 2021; developed with rustc 1.101.0). From the repository root:
 
 ```powershell
 cargo build --release
@@ -56,6 +56,11 @@ Install both onto your `PATH` (so `merna` and `merna-gui` work from any folder) 
 cargo install --path crates\merna-cli --force
 cargo install --path crates\merna-gui --force
 ```
+
+The examples use Windows and PowerShell. The commands are the same on Linux and macOS: binaries
+are `target/release/merna` (no `.exe`), paths use forward slashes, and the saves folder is
+`~/.minecraft/saves` instead of `%APPDATA%\.minecraft\saves`. Completion scripts exist per
+shell (`merna completions bash`, `zsh`, `fish`, `powershell`, `elvish`).
 
 From here there are five ways to run it.
 
@@ -74,6 +79,14 @@ merna verify --maps maps\synthetic --world worlds\synthetic
 `trees.png`) and `meta.js` (or `meta.json`). `--out` is created if needed and receives `level.dat`
 and `region\r.x.z.mca`. To play the result, copy the output directory into your Minecraft saves
 folder (e.g. `%APPDATA%\.minecraft\saves\<name>`) and open it in Minecraft Java Edition 1.18.2+.
+
+The same flow in bash/zsh on Linux or macOS:
+
+```sh
+merna build examples/synthetic/scene.toml --out maps/synthetic
+merna export --maps maps/synthetic --out worlds/synthetic --verify
+merna verify --maps maps/synthetic --world worlds/synthetic
+```
 
 **2. A script**
 
@@ -191,22 +204,53 @@ prints the canonical TOML and `emit` writes the WorldPainter translation (see
 
 ### Minecraft versions
 
-The chunk format and world height have not changed since 1.18, so one encoder covers every release
-from 1.18.2 onwards; only `level.dat`'s `DataVersion`/`Version` tag changes. merna tags the world for
-**1.18.2 by default**, which means it opens in 1.18.2, 1.19, 1.20, 1.21 and later — the game runs
-its data fixer on first load and upgrades the chunks in place. Pick a newer target when you want the
-world to be tagged for a specific release:
+Two version numbers are involved and merna sets them separately:
+
+| where | value | why |
+|---|---|---|
+| every chunk (`DataVersion` in the chunk NBT) | **2860 (1.18)** | the chunk layout (palette sections, −64..320 height) has not changed since 1.18, so one encoder covers every release |
+| `level.dat` (`DataVersion` and `Version.Name`/`Id`) | the **target**, default **1.18.2 (2975)** | decides which game accepts the world; an older tag is upgraded by the game's data fixer on first load |
+
+A world tagged at or below the running game opens and is upgraded in place on first load; that is the
+normal path for every world written at the default. A world tagged *newer* than the running game is
+refused, so raise the target only when you need a specific tag:
 
 ```sh
 merna export --maps maps/my_scene --out out/my_scene --mc-version 1.21.5
 merna build scene.toml --world out/my_scene --mcv 1.20.6
 ```
 
-Known releases: 1.18.2, 1.19.4, 1.20.1, 1.20.4, 1.20.6, 1.21.1, 1.21.4, 1.21.5, 1.21.8 (and
-`latest`). A family alias (`1.20`) picks the newest listed patch, and a raw number is taken as a
-`DataVersion` (e.g. `3700`). Anything older than 1.18.2 is rejected because merna writes the 1.18
-world height (−64..320). With `--level-template FILE` and no `--mc-version`, the template's own tag
-is preserved. The export report (and `--json`) includes the resulting `mc_version`.
+Known releases and the `level.dat` tag each produces:
+
+| `--mc-version` | `level.dat` DataVersion |
+|---|---|
+| 1.18.2 (default) | 2975 |
+| 1.19.4 | 3337 |
+| 1.20.1 | 3465 |
+| 1.20.4 | 3700 |
+| 1.20.6 | 3839 |
+| 1.21.1 | 3955 |
+| 1.21.4 | 4189 |
+| 1.21.5 | 4325 |
+| 1.21.8 / `latest` | 4440 |
+
+A family alias (`1.20`) picks the newest listed patch and a raw number is taken as a `DataVersion`
+(e.g. `3700`); anything older than 1.18.2 is rejected because merna writes the 1.18 world height
+(−64..320). The export report and `--json` include the resulting `mc_version`.
+
+**The bundled `level.dat` template** is a WorldPainter export of a **1.20.5** world
+(`crates/merna-core/assets/level.dat`, DataVersion 3837, `MapHeight` 320, `Version.Name`
+`"WorldPainter"`). merna keeps its structure — `WorldGenSettings` with the three dimensions, border,
+game rules — and rewrites `DataVersion`, `Version`, `LevelName`, seed, spawn and `LastPlayed` to the
+target. A default export is therefore a 1.20.5-era `level.dat` relabelled as 1.18.2: fields the older
+game does not know are ignored, but this template/tag mismatch is the least-exercised part of the
+pipeline. `--level-template FILE` with no `--mc-version` keeps the template's own tag.
+
+**What is actually tested:** every row above is exported and verified block-for-block by
+`every_listed_version_tags_the_world_and_verifies` in `crates/merna-core/tests/generic.rs`, which also
+asserts the `level.dat` tag; chunks are checked at DataVersion 2860 in every case. Opening each export
+in the matching Minecraft release is **not** exercised here — there is no Minecraft install in the
+test environment. A report per release is the most useful contribution to this table.
 
 ### Trees
 
@@ -442,17 +486,18 @@ Any scene directory with these five files:
 
 ## What gets written
 
-Per chunk (16 × 16 columns, 24 sections Y = −4..19), 1.18.2 layout (`DataVersion 2860`):
+Per chunk (16 × 16 columns, 24 sections Y = −4..19), 1.18 layout (chunk `DataVersion` 2860):
 
 - `block_states` with a palette and non-straddling packed longs (minimum 4 bits; no `data` array for
   single-entry palettes); `biomes` palette per section (4×4×4 cells, sorted numeric ids, `data` only
   when the palette has more than one entry);
 - `Heightmaps` with proper 9-bit `MOTION_BLOCKING`, `OCEAN_FLOOR` and `WORLD_SURFACE` (37 longs each);
 - `Status: "full"`, `block_entities: []`, no `fluid_ticks`, `isLightOn: 0` (singleplayer relights on
-  load; WorldPainter writes light arrays and pays for a 16-pass lighting computation);
-- `level.dat` from a bundled, verified 1.18 template (`crates/merna-core/assets/level.dat`, DataVersion
-  3837) patched with `LevelName` (the scene title, else the id), seed, spawn (a dry column on the
-  centre row, or `meta.spawn` / `--spawn X,Z`) and `LastPlayed`.
+  load; WorldPainter writes light arrays and pays for the lighting computation);
+- `level.dat` from a bundled template — a WorldPainter export of a 1.20.5 world
+  (`crates/merna-core/assets/level.dat`, DataVersion 3837) — patched with the target
+  `DataVersion`/`Version`, `LevelName` (the scene title, else the id), seed, spawn (a dry column on
+  the centre row, or `meta.spawn` / `--spawn X,Z`) and `LastPlayed`.
 
 Terrain profile (a clean deterministic version of WorldPainter's, not a copy of its object model):
 
@@ -501,6 +546,25 @@ Tests (`cargo test --release`):
 
 ## Performance
 
+### Memory
+
+This is the part that holds up under scrutiny. The exporter streams: it holds one 512-row band of the
+four raster maps, per-thread scratch and one region's compressed chunks. Nothing grows with map
+*height*, and width costs 4 bytes × 512 rows × width (8 MB of bands at 4096 wide, ~112 MB at 56,000
+wide).
+
+| scene | peak RSS (measured) |
+|---|---|
+| 256 × 256 | a few MB |
+| 4096 × 4096 (65,536 chunks) | 26–29 MB |
+| 11,596 × 3,420 (155,150 chunks, 161 regions) | 42–47 MB |
+
+That is what makes a 38,000 × 56,000 map (8.31 M chunks) a batch job instead of a load: ~150 MB of
+bands and scratch, against the tens of GB of world and tile objects a comparable WorldPainter scene
+needs. The speed numbers below are one machine's measurements; the memory bound is the design.
+
+### Speed
+
 Reference machine: 8-core / 16-thread x86-64 desktop (16 logical CPUs), 16+ GB RAM, Windows, SSD,
 release build. "Core" = the export report's own elapsed time; "wall" = wall clock around the process
 including process start. These are measurements on one machine for representative workload shapes,
@@ -522,33 +586,43 @@ not a hardware guarantee — see [How the numbers vary by machine](#how-the-numb
 | 11,596 × 3,420 | 4 | 6 | 5.31 s | — | 29.2 k chunks/s | 637 MB | 44 MB |
 | 11,596 × 3,420 | 1 | 6 | 20.29 s | — | 7.6 k chunks/s | 637 MB | 42 MB |
 
-The 637 MB figure is the region-file size: Anvil stores each chunk in whole 4 KiB sectors, and here
-every chunk is under 4 KiB, so 76–78 % of the file is padding. The compressed payload is 147.6 MiB
-at level 1, 141.3 MiB at level 6 (mean 955 B per chunk, 23.3 % of the file) and 136.0 MiB at level
-12 — compression level barely moves the file size at this scale. Exact payload bytes are reported as
-`payload_bytes` by `export`, `bench` and the GUI.
+The 637 MB figure is the region-file size, and most of it is padding. Anvil allocates every chunk in
+whole 4 KiB sectors, and these chunks compress to roughly 1 KiB, so 76–78 % of each file is unused
+sector: that is the format, not something merna can pack away. The compressed payload is 147.6 MiB at
+level 1, 141.3 MiB at level 6 (mean 955 B per chunk, 23.3 % of the file) and 136.0 MiB at level 12, so
+compression level barely moves the file size at this scale. Quote `payload_bytes` (`export`, `bench`,
+`--json`, the GUI) when on-disk size matters.
 
-Memory is bounded by one 512-row band of the four maps plus per-thread scratch and one region's
-compressed chunks — it does not grow with map height, and only linearly (4 bytes × 512 rows × width)
-with width. The band buffers are 8 MB at 4096 wide (~112 MB at 56,000 wide); on the reference machine
-peak RSS for the 4096² scene was 26–29 MB.
+**What the world looks like after Minecraft saves it.** Opening the world and letting the game save
+chunks rewrites them in that release's format and rewrites whole region files: the payload usually
+grows (the data fixer adds fields, sometimes sections), the padding share falls, and `region/` can
+gain `entities/` and `poi/` folders beside it. The ~32 GB figure for the full 8.31 M-chunk map
+(~8 GB of it payload) is merna's untouched output; a played-in world has the game's own file sizes,
+not these.
 
-**Against WorldPainter** (baseline measured on the same machine: 2.48 s no-op startup;
-6.36–7.70 s wall for a 256 × 256 scene, single-threaded, ~17 ms CPU/chunk):
+### Against WorldPainter
 
-| dimension | WorldPainter | merna | fold |
-|---|---|---|---|
-| 256 × 256 scene, wall incl. startup | 6.36–7.70 s | 17–18 ms | **~350–450×** |
-| 256 × 256 scene, export work only | 3.9–5.2 s (1 thread) | 8–10 ms (16 threads) / 22–29 ms (1 thread) | **~430×** (16 threads), **~180×** (1 thread) |
-| CPU time per chunk | ~17 ms | ~21 µs (16 threads, L6) / ~87 µs (1 thread) | **~800×** / **~195×** |
-| 4096 × 4096 (65,536 chunks) | ~18.6 CPU-min → ~70 s wall on 16 cores (extrapolated) | 1.40 s wall (16 threads, L6) | **~50× wall** (extrapolated) |
-| 38,000 × 56,000 (8.31 M chunks, 8,250 regions, ~32 GB output) | ~39 CPU-hours → ~2.5 h on 16 cores, **and cannot load** (needs ~20–40 GB+ for tiles and 250 MB per export thread) | ~3.0 min on 16 threads (extrapolated from 46.7 k chunks/s), ~100–200 MB RAM | feasible vs infeasible; **~50× wall** if WP could run |
-| RAM for a 4096² map | ≥250 MB per export thread + world/tile objects | **29 MB** measured peak RSS | **~10–30× less** (more on the full map) |
+Read this as **for equivalent output, without lighting** — not as byte-identical worlds. merna writes
+terrain, water, biomes and trees and leaves lighting out (`isLightOn = 0`; singleplayer relights on
+load). It has no layers, annotations, custom-object sets or brush history, and WorldPainter's
+per-chunk cost includes all of that plus its tile and object model. On small scenes WorldPainter's
+wall clock is dominated by fixed JVM/Swing startup (2.48 s for a no-op on the reference machine),
+which merna does not pay. The folds say how much cheaper a terrain-only pipeline is, not which engine
+is better.
 
-In short: roughly **800× less CPU per chunk**, **350–450× less wall clock on small scenes** (where
-WorldPainter's startup and single-threaded region dominate) and **~50× less wall clock on large
-maps** (extrapolated, if WorldPainter had the RAM and 16 cores), with a memory footprint that turns
-a 38k × 56k map from "cannot load" into a ~3-minute, ~150 MB batch job on the reference machine.
+| dimension | WorldPainter | merna | fold | basis |
+|---|---|---|---|---|
+| CPU per chunk | ~17 ms | ~21 µs (16 threads, L6) / ~85–87 µs (1 thread) | ~800× / ~195× | measured on the same machine; WorldPainter includes lighting and layers |
+| 256 × 256 scene, wall incl. startup | 6.36–7.70 s | 17–18 ms | ~350–450× | measured; mostly JVM startup on the WorldPainter side |
+| 256 × 256 scene, export work only | 3.9–5.2 s (1 thread) | 8–10 ms (16 threads) / 22–29 ms (1 thread) | ~430× / ~180× | measured |
+| 4096 × 4096 (65,536 chunks) | ~70 s on 16 cores | 1.40 s wall | ~50× | **extrapolated** on the WorldPainter side from its CPU per chunk |
+| 8.31 M chunks (38k × 56k, ~32 GB output) | ~2.5 h on 16 cores, **and cannot load** (~20–40 GB+ for tiles and objects) | ~3.0 min on 16 threads | feasible vs infeasible | **both extrapolated**; WorldPainter cannot run this scene on a normal machine |
+| RAM, 4096² scene | ≥250 MB per export thread + world/tile objects | **29 MB** measured peak RSS | ~10–30× less | WorldPainter figure is documented, not measured here |
+
+In one sentence: for terrain-only output merna needs roughly 200× less CPU per chunk on one thread
+(800× on 16), its small-scene wall-clock advantage is mostly WorldPainter's fixed startup, and the
+large-map folds are extrapolations. What needs no extrapolation is memory: tens of megabytes against
+gigabytes, which is why the full map exports at all.
 
 ### How the numbers vary by machine
 
@@ -558,20 +632,24 @@ a 38k × 56k map from "cannot load" into a ~3-minute, ~150 MB batch job on the r
   decode/band reading, region assembly and I/O. More physical cores help; SMT helps less.
 - **Single-thread speed.** A chunk costs ~85 µs of CPU at level 6 on the reference machine (block fill,
   direct NBT, libdeflate). Faster or slower cores scale that roughly linearly, so CPU-time-per-chunk
-  folds against WorldPainter are the most portable metric: both sides run on the same CPU.
-- **Disk.** Output is ~3.9 KB/chunk (257 MB for 65,536 chunks; ~32 GB for the full map). The 1.40 s
-  4096² run implies ~185 MB/s sustained writes; slower disks, network shares or on-access virus
-  scanners will cap large exports. Region files are written sequentially, so an SSD/NVMe is recommended.
-- **RAM.** Bounded by the 512-row band buffers (4 bytes × 512 rows × width), per-thread scratch and one
-  region's compressed chunks; it does not grow with map height. 4096 wide → ~8 MB of bands (~26–29 MB
-  RSS observed); 56,000 wide → ~112 MB of bands (~150 MB RSS); 256 wide → a few MB.
+  folds are the most portable metric — both sides run on the same CPU — but they still compare
+  terrain-only output against WorldPainter's terrain plus lighting plus layers.
+- **Disk.** Output is ~3.9 KB/chunk on disk (257 MB for 65,536 chunks), of which only ~0.9 KB is
+  payload: Anvil rounds every chunk up to a 4 KiB sector. The full 8.31 M-chunk map is ~32 GB on
+  disk (~8 GB of payload), and the figures change once the game resaves the world (above). The
+  1.40 s 4096² run implies ~185 MB/s sustained writes; slower disks, network shares or on-access
+  virus scanners will cap large exports. Region files are written sequentially, so an SSD/NVMe is
+  recommended.
+- **RAM.** Covered under [Memory](#memory): bands cost width × 2 KiB, so RSS stays at tens of MB at
+  4096² and ~150 MB at 56,000 wide, regardless of map height.
 - **Compression level.** Level 1 is fastest and slightly larger, 6 is the default balance, 9–12 are
   smaller but slower (table above); on large maps level 1 was ~20% faster than level 6.
-- **WorldPainter comparison.** Its 256² time is dominated by fixed JVM/Swing/Nashorn startup plus a
-  single-threaded region, so a faster CPU or newer JVM shrinks both its startup and the small-scene
-  wall fold. More cores increase the large-map fold (its lighting pass is serial per region, merna
-  parallelizes per chunk). The "cannot load" limit for 38k × 56k is memory (~250 MB per export thread
-  plus world/tile objects) and applies to any normal PC.
+- **WorldPainter comparison.** Every fold compares terrain-only output against its full
+  terrain + lighting + layers work, and the 4096² and 8.31 M-chunk rows are extrapolations on the
+  WorldPainter side (marked in the table). Its 256² wall time is dominated by JVM/Swing startup and a
+  single-threaded region; its lighting pass is serial per region, while merna parallelizes per chunk.
+  The "cannot load" limit for 38k × 56k is memory (~250 MB per export thread plus world/tile objects)
+  and applies to any normal PC.
 - **Measure your own machine:** `merna bench --maps DIR --threads N --levels 1,3,6,9 --json` reports
   `logical_cpus`, `threads`, and per-level timings, throughput and output bytes; time `merna export`
   for wall clock and compare against WorldPainter on the same machine.
