@@ -15,6 +15,7 @@
 //! * [`nbt`] — direct NBT byte writer + generic value tree (for `level.dat` and verification)
 //! * [`region`] — Anvil `.mca` writer/reader
 //! * [`level`] — `level.dat` patching from the verified template
+//! * [`version`] — supported Minecraft target versions (`DataVersion` of `level.dat`)
 //! * [`job`] — the streaming export job (rayon, progress, cancellation)
 //! * [`verify`] — verification against the maps and against WorldPainter reference worlds
 //!
@@ -39,6 +40,7 @@ pub mod png;
 pub mod region;
 pub mod terrain;
 pub mod verify;
+pub mod version;
 
 use std::fmt;
 
@@ -46,6 +48,7 @@ pub use job::{export, region_path, CancelToken, ExportOptions, ExportReport, Pro
 pub use meta::{PaletteDef, SceneMeta};
 pub use palette::Palette;
 pub use verify::{verify, VerifyOptions, VerifyReport};
+pub use version::{McVersion, DEFAULT_MCV, MC_VERSIONS};
 
 /// Source cell size in metres used by the bundled example (informational; the exporter works in blocks
 /// and does not use this constant).

@@ -55,9 +55,12 @@ pub struct ExportOptions {
     /// Spawn point `(x, y, z)`; overrides `meta.spawn` and the automatic pick.
     #[serde(default)]
     pub spawn: Option<(i32, i32, i32)>,
-    /// Custom `level.dat` template (default: the bundled verified 1.18 template).
+    /// Custom `level.dat` template (default: the bundled verified 1.18+ template).
     #[serde(default)]
     pub level_template: Option<PathBuf>,
+    /// Minecraft target version or `DataVersion` (default: `1.18.2`, the oldest supported format).
+    #[serde(default)]
+    pub mc_version: Option<String>,
     /// Do not write `level.dat`.
     #[serde(default)]
     pub no_level: bool,
@@ -77,6 +80,7 @@ impl ExportOptions {
             level_name: None,
             spawn: None,
             level_template: None,
+            mc_version: None,
             no_level: false,
         }
     }
@@ -117,6 +121,8 @@ pub struct ExportReport {
     pub seed: i64,
     pub threads: usize,
     pub compression: i32,
+    /// Minecraft version the world is tagged for (`level.dat` `DataVersion`).
+    pub mc_version: String,
     pub out: String,
     pub level_dat: bool,
 }
@@ -403,6 +409,19 @@ pub fn export(
     // `meta.spawn` (written by `merna build` from `[scene] spawn`) pins the spawn
     // point; an explicit option still wins.
     let spawn_override = opts.spawn.or_else(|| meta_spawn(&meta));
+    let (mc_data_version, mc_name) = if opts.mc_version.is_none() && opts.level_template.is_some() {
+        (
+            crate::version::MIN_DATA_VERSION,
+            "custom template".to_string(),
+        )
+    } else {
+        crate::version::resolve(
+            opts.mc_version
+                .as_deref()
+                .unwrap_or(crate::version::DEFAULT_MCV),
+        )
+        .map_err(MernaError::msg)?
+    };
 
     let mut report = ExportReport {
         scene: meta.id.clone(),
@@ -420,6 +439,7 @@ pub fn export(
         seed,
         threads,
         compression: opts.compression,
+        mc_version: mc_name.clone(),
         out: opts.out.display().to_string(),
         level_dat: false,
     };
@@ -565,6 +585,12 @@ pub fn export(
                     seed,
                     spawn: report.spawn,
                     now_ms,
+                    data_version: if mc_name == "custom template" {
+                        None
+                    } else {
+                        Some(mc_data_version)
+                    },
+                    version_name: Some(mc_name.clone()),
                 },
             )
             .map_err(MernaError::msg)?;

@@ -6,6 +6,7 @@
 //! scene directory (four PNGs + meta.json) in a scratch folder and runs the same streaming
 //! `merna_core::export` the CLI uses.
 
+use crate::view3d::Camera3d;
 use crate::world::{self, WorldMap};
 use crate::{JobKind, MernaApp, Outcome, GREEN, MUTED, RED};
 use eframe::egui::{self, Color32, RichText};
@@ -92,6 +93,10 @@ pub struct Editor {
     needs_fit: bool,
     stroke: Option<StrokeState>,
     status: Option<(String, bool)>,
+
+    /// Show the read-only 3D preview instead of the painting viewport.
+    pub show_3d: bool,
+    pub cam3d: Camera3d,
 }
 
 impl Editor {
@@ -101,11 +106,7 @@ impl Editor {
         for &h in &w.heights {
             hsum += h as f64;
         }
-        let mean = if n > 0 {
-            (hsum / n as f64) as f32
-        } else {
-            0.0
-        };
+        let mean = if n > 0 { (hsum / n as f64) as f32 } else { 0.0 };
         let base = mean.round().clamp(w.min_y() as f32, w.max_y() as f32);
         // Water level: a wet column if there is one, otherwise one block below the average ground.
         let mut wet_sum = 0.0f32;
@@ -149,7 +150,17 @@ impl Editor {
             needs_fit: true,
             stroke: None,
             status: None,
+            show_3d: false,
+            cam3d: Camera3d::default(),
         }
+    }
+
+    /// Drop the preview texture (called when the editor tab is hidden or the world changes) and
+    /// mark it for re-render, so a hidden tab never keeps a full-size texture alive.
+    pub fn release_preview(&mut self) {
+        self.preview_tex = None;
+        self.preview_dims = (0, 0);
+        self.preview_dirty = true;
     }
 
     // -- undo / redo ---------------------------------------------------------
@@ -189,7 +200,9 @@ impl Editor {
     }
 
     pub fn undo(&mut self) -> bool {
-        let Some(s) = self.undo.pop() else { return false };
+        let Some(s) = self.undo.pop() else {
+            return false;
+        };
         let cur = self.snapshot();
         self.redo.push(cur);
         self.restore(s);
@@ -198,7 +211,9 @@ impl Editor {
     }
 
     pub fn redo(&mut self) -> bool {
-        let Some(s) = self.redo.pop() else { return false };
+        let Some(s) = self.redo.pop() else {
+            return false;
+        };
         let cur = self.snapshot();
         self.undo.push(cur);
         self.restore(s);
@@ -263,7 +278,11 @@ impl Editor {
         match tool {
             Tool::Height => match height_mode {
                 HeightMode::Raise | HeightMode::Lower => {
-                    let sign = if height_mode == HeightMode::Raise { 1.0 } else { -1.0 };
+                    let sign = if height_mode == HeightMode::Raise {
+                        1.0
+                    } else {
+                        -1.0
+                    };
                     let step = height_step * strength * sign;
                     for z in z0..=z1 {
                         for x in x0..=x1 {
@@ -380,7 +399,9 @@ impl Editor {
                 self.apply_dab(lx, lz, ft);
             }
             did = true;
-        } else if self.tool == Tool::Height && now.duration_since(last_dab) >= Duration::from_millis(60) {
+        } else if self.tool == Tool::Height
+            && now.duration_since(last_dab) >= Duration::from_millis(60)
+        {
             // Holding the button keeps raising / lowering under the cursor.
             self.apply_dab(wx, wz, ft);
             lx = wx;
@@ -410,7 +431,11 @@ pub fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
         (Ok(x), Ok(y)) => x == y,
         _ => {
             let norm = |p: &std::path::Path| {
-                let s = p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_string();
+                let s = p
+                    .to_string_lossy()
+                    .replace('/', "\\")
+                    .trim_end_matches('\\')
+                    .to_string();
                 if cfg!(windows) {
                     s.to_lowercase()
                 } else {
@@ -501,8 +526,9 @@ impl MernaApp {
             .as_ref()
             .and_then(|e| e.saved_dir.clone())
             .or_else(|| crate::parent_dir(&self.maps));
-        let mut dlg = rfd::FileDialog::new()
-            .set_title("Open scene folder (height.png, water.png, materials.png, biomes.png, meta)");
+        let mut dlg = rfd::FileDialog::new().set_title(
+            "Open scene folder (height.png, water.png, materials.png, biomes.png, meta)",
+        );
         if let Some(d) = start {
             dlg = dlg.set_directory(d);
         }
@@ -520,9 +546,20 @@ impl MernaApp {
     /// Install a freshly loaded / created world as the active editor world.
     pub fn editor_set_world(&mut self, w: WorldMap, dir: Option<PathBuf>, ctx: &egui::Context) {
         let id = w.id.clone();
+        // Drop everything tied to the previous world: a loader still in flight, its status, the
+        // scratch scene staged for the last export and the preview texture (freed when the old
+        // `Editor` is replaced).
+        self.world_rx = None;
+        self.world_loading = false;
+        self.world_error = None;
+        self.last_export_maps = None;
+        if self.job.is_none() {
+            if let Some(old) = self.editor_work.take() {
+                let _ = std::fs::remove_dir_all(old);
+            }
+        }
         self.editor = Some(Editor::from_world(w, dir.clone()));
         self.mode = Mode::Editor;
-        self.world_error = None;
         if let Some(d) = dir {
             if self.maps.trim().is_empty() {
                 self.maps = d.display().to_string();
@@ -581,41 +618,46 @@ impl MernaApp {
                 Err(e) => self.world_error = Some(e),
             }
         }
-        if let Some(ed) = self.editor.as_mut() {
-            let due = ed
-                .last_render
-                .map(|t| t.elapsed() >= Duration::from_millis(33))
-                .unwrap_or(true);
-            if ed.preview_dirty && due {
-                let p = world::render_preview(&ed.world, 1024);
-                let img = egui::ColorImage::from_rgba_unmultiplied([p.width, p.height], &p.pixels);
-                let tex = ctx.load_texture("editor_preview", img, egui::TextureOptions::LINEAR);
-                ed.preview_dims = (p.width, p.height);
-                ed.preview_tex = Some(tex);
-                ed.preview_dirty = false;
-                ed.last_render = Some(Instant::now());
-            }
-            if ed.preview_dirty || ed.stroke.is_some() {
-                ctx.request_repaint();
+        if self.mode == Mode::Editor {
+            if let Some(ed) = self.editor.as_mut() {
+                let due = ed
+                    .last_render
+                    .map(|t| t.elapsed() >= Duration::from_millis(33))
+                    .unwrap_or(true);
+                if ed.preview_dirty && due {
+                    let p = world::render_preview(&ed.world, 1024);
+                    let img =
+                        egui::ColorImage::from_rgba_unmultiplied([p.width, p.height], &p.pixels);
+                    let tex = ctx.load_texture("editor_preview", img, egui::TextureOptions::LINEAR);
+                    ed.preview_dims = (p.width, p.height);
+                    ed.preview_tex = Some(tex);
+                    ed.preview_dirty = false;
+                    ed.last_render = Some(Instant::now());
+                }
+                if ed.preview_dirty || ed.stroke.is_some() {
+                    ctx.request_repaint();
+                }
             }
         }
     }
 
     /// Save the edited world as a scene folder (four PNGs + meta.json).
     pub fn editor_save(&mut self, save_as: bool) {
-        let Some(ed) = self.editor.as_ref() else { return };
-        let dir = if save_as {
-            None
-        } else {
-            ed.saved_dir.clone()
+        let Some(ed) = self.editor.as_ref() else {
+            return;
         };
+        let dir = if save_as { None } else { ed.saved_dir.clone() };
         let dir = match dir {
             Some(d) => d,
             None => {
                 let mut dlg = rfd::FileDialog::new().set_title(
                     "Choose a folder to save the scene into (writes height.png, water.png, materials.png, biomes.png, meta.json)",
                 );
-                if let Some(p) = ed.saved_dir.clone().or_else(|| crate::parent_dir(&self.maps)) {
+                if let Some(p) = ed
+                    .saved_dir
+                    .clone()
+                    .or_else(|| crate::parent_dir(&self.maps))
+                {
                     dlg = dlg.set_directory(p);
                 }
                 match dlg.pick_folder() {
@@ -647,7 +689,9 @@ impl MernaApp {
             verify: None,
             elapsed_ms: 0.0,
         };
-        let Some(ed) = self.editor.as_ref() else { return };
+        let Some(ed) = self.editor.as_ref() else {
+            return;
+        };
         if self.out.trim().is_empty() {
             self.outcome = Some(err("Choose an output world directory first.".into()));
             return;
@@ -706,6 +750,7 @@ impl MernaApp {
                                 &mut self.out_auto,
                                 &mut self.force,
                                 &mut self.verify_after,
+                                &mut self.mc_version,
                             );
                         });
                 }
@@ -806,18 +851,26 @@ impl MernaApp {
         if self.editor.is_none() {
             return;
         }
+        // The 3D preview is read-only: painting input stays with the 2D viewport.
+        if self.editor.as_ref().map(|e| e.show_3d).unwrap_or(false) {
+            if let Some(ed) = self.editor.as_mut() {
+                crate::view3d::ui_viewport(ui, ctx, ed);
+            }
+            return;
+        }
         let avail = ui.available_size();
         let (rect, resp) = ui.allocate_exact_size(avail, egui::Sense::click_and_drag());
-        let (pointer_pos, primary_down, pan_down, pointer_delta, scroll, zoom_delta) = ctx.input(|i| {
-            (
-                i.pointer.hover_pos(),
-                i.pointer.primary_down(),
-                i.pointer.secondary_down() || i.pointer.middle_down(),
-                i.pointer.delta(),
-                i.smooth_scroll_delta.y,
-                i.zoom_delta(),
-            )
-        });
+        let (pointer_pos, primary_down, pan_down, pointer_delta, scroll, zoom_delta) =
+            ctx.input(|i| {
+                (
+                    i.pointer.hover_pos(),
+                    i.pointer.primary_down(),
+                    i.pointer.secondary_down() || i.pointer.middle_down(),
+                    i.pointer.delta(),
+                    i.smooth_scroll_delta.y,
+                    i.zoom_delta(),
+                )
+            });
         if self.editor.as_ref().map(|e| e.needs_fit).unwrap_or(false) {
             if let Some(ed) = self.editor.as_mut() {
                 ed.fit(rect);
@@ -855,7 +908,8 @@ impl MernaApp {
         }
 
         // Left button paints.
-        let painting = primary_down && resp.is_pointer_button_down_on() && self.new_dialog.is_none();
+        let painting =
+            primary_down && resp.is_pointer_button_down_on() && self.new_dialog.is_none();
         if painting {
             if let (Some(p), Some(ed)) = (pointer_pos, self.editor.as_ref()) {
                 if rect.contains(p) {
@@ -866,7 +920,12 @@ impl MernaApp {
                     }
                 }
             }
-        } else if self.editor.as_ref().map(|e| e.stroke.is_some()).unwrap_or(false) {
+        } else if self
+            .editor
+            .as_ref()
+            .map(|e| e.stroke.is_some())
+            .unwrap_or(false)
+        {
             if let Some(ed) = self.editor.as_mut() {
                 ed.stroke = None;
             }
@@ -940,7 +999,11 @@ impl MernaApp {
         let readout = match hover_world {
             Some(wp) => {
                 let (fx, fz) = (wp.x.floor(), wp.y.floor());
-                if fx >= 0.0 && fz >= 0.0 && (fx as u32) < ed.world.width && (fz as u32) < ed.world.height {
+                if fx >= 0.0
+                    && fz >= 0.0
+                    && (fx as u32) < ed.world.width
+                    && (fz as u32) < ed.world.height
+                {
                     let (x, z) = (fx as u32, fz as u32);
                     let i = ed.world.index(x, z);
                     let m = ed.world.mat[i] as usize;
@@ -1034,7 +1097,10 @@ impl MernaApp {
                             ui.horizontal(|ui| {
                                 for s in [256u32, 512, 1024, 2048] {
                                     if ui
-                                        .selectable_label(form.width == s && form.height == s, format!("{s}×{s}"))
+                                        .selectable_label(
+                                            form.width == s && form.height == s,
+                                            format!("{s}×{s}"),
+                                        )
                                         .clicked()
                                     {
                                         form.width = s;
@@ -1052,16 +1118,18 @@ impl MernaApp {
                                         .speed(1)
                                         .suffix(" Y"),
                                 );
-                                ui.label(RichText::new("sea level is one block lower").small().color(MUTED));
+                                ui.label(
+                                    RichText::new("sea level is one block lower")
+                                        .small()
+                                        .color(MUTED),
+                                );
                             });
                             ui.end_row();
 
                             ui.label(RichText::new("Surface").color(MUTED));
                             egui::ComboBox::from_id_salt("new_world_mat")
                                 .width(230.0)
-                                .selected_text(
-                                    world::TERRAIN_LABELS[form.material.min(9)],
-                                )
+                                .selected_text(world::TERRAIN_LABELS[form.material.min(9)])
                                 .show_ui(ui, |ui| {
                                     for (i, label) in world::TERRAIN_LABELS.iter().enumerate() {
                                         ui.selectable_value(&mut form.material, i, *label);
@@ -1072,10 +1140,20 @@ impl MernaApp {
                             ui.label(RichText::new("Biome").color(MUTED));
                             egui::ComboBox::from_id_salt("new_world_biome")
                                 .width(230.0)
-                                .selected_text(world::DEFAULT_BIOMES[form.biome.min(world::DEFAULT_BIOMES.len() - 1)].2)
+                                .selected_text(
+                                    world::DEFAULT_BIOMES
+                                        [form.biome.min(world::DEFAULT_BIOMES.len() - 1)]
+                                    .2,
+                                )
                                 .show_ui(ui, |ui| {
-                                    for (i, &(_, id, name)) in world::DEFAULT_BIOMES.iter().enumerate() {
-                                        ui.selectable_value(&mut form.biome, i, format!("{name} ({id})"));
+                                    for (i, &(_, id, name)) in
+                                        world::DEFAULT_BIOMES.iter().enumerate()
+                                    {
+                                        ui.selectable_value(
+                                            &mut form.biome,
+                                            i,
+                                            format!("{name} ({id})"),
+                                        );
                                     }
                                 });
                             ui.end_row();
@@ -1117,13 +1195,23 @@ impl MernaApp {
                 .trim()
                 .to_lowercase()
                 .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
                 .collect();
             while id.contains("__") {
                 id = id.replace("__", "_");
             }
             let id = id.trim_matches('_').to_string();
-            let id = if id.is_empty() { "my_world".to_string() } else { id };
+            let id = if id.is_empty() {
+                "my_world".to_string()
+            } else {
+                id
+            };
             let title = form.title.trim().to_string();
             let world = WorldMap::new_flat(
                 &id,
@@ -1181,7 +1269,9 @@ fn editor_world_ui(ui: &mut egui::Ui, ed: &mut Editor, actions: &mut Vec<Act>) {
         }
         if ui
             .button("Save")
-            .on_hover_text("Save the scene: height.png, water.png, materials.png, biomes.png and meta.json")
+            .on_hover_text(
+                "Save the scene: height.png, water.png, materials.png, biomes.png and meta.json",
+            )
             .clicked()
         {
             actions.push(Act::Save);
@@ -1199,9 +1289,12 @@ fn editor_world_ui(ui: &mut egui::Ui, ed: &mut Editor, actions: &mut Vec<Act>) {
     ui.add(egui::Label::new(RichText::new(name).strong()).truncate());
     let chunks = (w.width as u64).div_ceil(16) * (w.height as u64).div_ceil(16);
     ui.label(
-        RichText::new(format!("{} × {} blocks · {} chunks", w.width, w.height, chunks))
-            .small()
-            .color(MUTED),
+        RichText::new(format!(
+            "{} × {} blocks · {} chunks",
+            w.width, w.height, chunks
+        ))
+        .small()
+        .color(MUTED),
     );
     let mut hmin = f32::MAX;
     let mut hmax = f32::MIN;
@@ -1247,14 +1340,20 @@ fn editor_world_ui(ui: &mut egui::Ui, ed: &mut Editor, actions: &mut Vec<Act>) {
     side_title(ui, "HISTORY & VIEW");
     ui.horizontal(|ui| {
         if ui
-            .add_enabled(!ed.undo.is_empty(), egui::Button::new(format!("Undo ({})", ed.undo.len())))
+            .add_enabled(
+                !ed.undo.is_empty(),
+                egui::Button::new(format!("Undo ({})", ed.undo.len())),
+            )
             .on_hover_text("Ctrl+Z")
             .clicked()
         {
             actions.push(Act::Undo);
         }
         if ui
-            .add_enabled(!ed.redo.is_empty(), egui::Button::new(format!("Redo ({})", ed.redo.len())))
+            .add_enabled(
+                !ed.redo.is_empty(),
+                egui::Button::new(format!("Redo ({})", ed.redo.len())),
+            )
             .on_hover_text("Ctrl+Y")
             .clicked()
         {
@@ -1264,10 +1363,22 @@ fn editor_world_ui(ui: &mut egui::Ui, ed: &mut Editor, actions: &mut Vec<Act>) {
             actions.push(Act::Fit);
         }
     });
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut ed.show_3d, "3D view").on_hover_text(
+            "Read-only orbit view of the painted terrain (drag rotates, wheel zooms)",
+        );
+        if ed.show_3d && ui.button("Reset camera").clicked() {
+            ed.cam3d.reset();
+        }
+    });
     ui.label(
-        RichText::new("Left button paints · right/middle drag pans · wheel zooms around the cursor")
-            .small()
-            .color(MUTED),
+        RichText::new(if ed.show_3d {
+            "3D preview is read-only · drag orbits · wheel zooms · switch back to paint"
+        } else {
+            "Left button paints · right/middle drag pans · wheel zooms around the cursor"
+        })
+        .small()
+        .color(MUTED),
     );
 }
 
@@ -1278,6 +1389,7 @@ fn editor_export_ui(
     out_auto: &mut Option<String>,
     force: &mut bool,
     verify_after: &mut bool,
+    mc_version: &mut String,
 ) {
     side_title(ui, "EXPORT TO MINECRAFT");
     if ui
@@ -1317,9 +1429,30 @@ fn editor_export_ui(
         }
     });
     ui.checkbox(force, "Overwrite existing regions")
-        .on_hover_text("Without this, regions whose .mca already exists are skipped, so a rerun resumes.");
+        .on_hover_text(
+            "Without this, regions whose .mca already exists are skipped, so a rerun resumes.",
+        );
     ui.checkbox(verify_after, "Verify after export")
         .on_hover_text("Check the written world block-for-block against the maps (and the reference world, if set).");
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Minecraft").color(MUTED));
+        egui::ComboBox::from_id_salt("editor_mcv_combo")
+            .selected_text(mc_version.clone())
+            .show_ui(ui, |ui| {
+                for v in merna_core::MC_VERSIONS {
+                    ui.selectable_value(
+                        mc_version,
+                        v.name.to_string(),
+                        format!("{}  (DataVersion {})", v.name, v.data_version),
+                    );
+                }
+            });
+    })
+    .response
+    .on_hover_text(
+        "level.dat target version. A world tagged for an older release opens in that release \
+         and every newer one (the game upgrades it on load); newer tags are refused by older games.",
+    );
     if out.trim().is_empty() {
         ui.label(
             RichText::new("Tip: pick an empty folder, or use “Minecraft saves” to export straight into the game.")
@@ -1343,7 +1476,11 @@ fn editor_tools_ui(ui: &mut egui::Ui, ed: &mut Editor, _actions: &mut Vec<Act>) 
     });
     ui.add_space(4.0);
     ui.label(RichText::new("Brush radius").small().color(MUTED));
-    ui.add(egui::Slider::new(&mut ed.radius, 1.0..=128.0).logarithmic(true).suffix(" blocks"));
+    ui.add(
+        egui::Slider::new(&mut ed.radius, 1.0..=128.0)
+            .logarithmic(true)
+            .suffix(" blocks"),
+    );
 
     match ed.tool {
         Tool::Height => {
@@ -1358,11 +1495,17 @@ fn editor_tools_ui(ui: &mut egui::Ui, ed: &mut Editor, _actions: &mut Vec<Act>) 
             match ed.height_mode {
                 HeightMode::Raise | HeightMode::Lower => {
                     ui.label(RichText::new("Blocks per dab").small().color(MUTED));
-                    ui.add(egui::Slider::new(&mut ed.height_step, 0.1..=4.0).logarithmic(true).suffix(" blocks"));
+                    ui.add(
+                        egui::Slider::new(&mut ed.height_step, 0.1..=4.0)
+                            .logarithmic(true)
+                            .suffix(" blocks"),
+                    );
                     ui.label(
-                        RichText::new("Hold the button to keep raising or lowering under the brush.")
-                            .small()
-                            .color(MUTED),
+                        RichText::new(
+                            "Hold the button to keep raising or lowering under the brush.",
+                        )
+                        .small()
+                        .color(MUTED),
                     );
                 }
                 HeightMode::Flatten => {
@@ -1376,9 +1519,11 @@ fn editor_tools_ui(ui: &mut egui::Ui, ed: &mut Editor, _actions: &mut Vec<Act>) 
                         );
                     });
                     ui.label(
-                        RichText::new("Terrain under the brush is pulled towards the target height.")
-                            .small()
-                            .color(MUTED),
+                        RichText::new(
+                            "Terrain under the brush is pulled towards the target height.",
+                        )
+                        .small()
+                        .color(MUTED),
                     );
                 }
                 HeightMode::Smooth => {
@@ -1423,7 +1568,8 @@ fn editor_tools_ui(ui: &mut egui::Ui, ed: &mut Editor, _actions: &mut Vec<Act>) 
                     (c[2] * 255.0) as u8,
                 );
                 ui.horizontal(|ui| {
-                    let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
                     ui.painter().rect_filled(rect, 2.0, col);
                     if ui.selectable_label(ed.material == i, label).clicked() {
                         ed.material = i;
@@ -1446,7 +1592,8 @@ fn editor_tools_ui(ui: &mut egui::Ui, ed: &mut Editor, _actions: &mut Vec<Act>) 
                     (t[2] * 255.0) as u8,
                 );
                 ui.horizontal(|ui| {
-                    let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
                     ui.painter().rect_filled(rect, 2.0, col);
                     if ui
                         .selectable_label(ed.biome == i, format!("{bname}  ({bid})"))
@@ -1499,8 +1646,9 @@ pub fn spawn_export_job(
                     match merna_core::verify(&vo) {
                         Ok(v) => outcome.verify = Some(v),
                         Err(e) => {
-                            outcome.error =
-                                Some(format!("export finished, but verification failed to run: {e}"))
+                            outcome.error = Some(format!(
+                                "export finished, but verification failed to run: {e}"
+                            ))
                         }
                     }
                 }

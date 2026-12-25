@@ -106,6 +106,12 @@ struct ExportArgs {
     #[arg(long, value_name = "FILE")]
     level_template: Option<PathBuf>,
 
+    /// Minecraft version to tag the world for (1.18.2, 1.20.6, 1.21.5, …, or a DataVersion
+    /// number). Default 1.18.2, the oldest supported format, so the world opens in any 1.18.2+
+    /// release. With a custom --level-template, omitting this keeps the template's own version.
+    #[arg(long = "mc-version", visible_alias = "mcv", value_name = "VERSION")]
+    mc_version: Option<String>,
+
     /// Do not write level.dat
     #[arg(long)]
     no_level: bool,
@@ -152,6 +158,11 @@ struct BuildArgs {
     /// Verify the exported world (requires --world)
     #[arg(long)]
     verify: bool,
+
+    /// Minecraft version to tag the exported world for (same values as `merna export`
+    /// `--mc-version`; default 1.18.2)
+    #[arg(long = "mc-version", visible_alias = "mcv", value_name = "VERSION")]
+    mc_version: Option<String>,
 
     /// Suppress progress lines
     #[arg(short, long)]
@@ -307,6 +318,7 @@ impl ExportArgs {
         o.level_name = self.name.clone();
         o.spawn = self.spawn.map(|(x, z)| (x, 0, z));
         o.level_template = self.level_template.clone();
+        o.mc_version = self.mc_version.clone();
         o.no_level = self.no_level;
         o
     }
@@ -565,7 +577,8 @@ fn cmd_build(a: BuildArgs) -> Result<(), String> {
     let report = merna_build::build_scene(&scene, &opts)?;
 
     let vrep = if let Some(world) = &a.world {
-        let eopts = ExportOptions::new(&out, world);
+        let mut eopts = ExportOptions::new(&out, world);
+        eopts.mc_version = a.mc_version.clone();
         let pb = progress_bar(a.quiet || a.json);
         let cb = |p: &Progress| {
             if let Some(pb) = &pb {

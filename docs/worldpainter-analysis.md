@@ -333,3 +333,35 @@ and match.
   mesa strata (section 6) and occasional WorldPainter decorations (a surface chest on a water column).
 - Not implemented on purpose: `.world` format, GUI, layers, trees/objects, caves, ores, lighting,
   pre-1.18 platforms. WorldPainter's own script path is untouched.
+
+---
+
+## 9. Feature comparison after the editor release
+
+WorldPainter is a mature interactive tool; merna deliberately covers the "map data → playable world"
+core and grows from there. This is the honest gap list, grouped by area. "Editor" means `merna-gui`.
+
+| area | WorldPainter | merna today |
+|---|---|---|
+| terrain heights | brushes, shapes, custom brushes, layers | raise / lower / flatten / smooth brushes (circular, strength, radius, per-dab step) |
+| water | water level, flood/fill tools, finite water | fill/dry columns to a level; flooded terrain when lowered below it |
+| surface materials | ~50 terrain types, custom block mixes, per-layer blocks | 10 fixed materials (grass, podzol, stone, sand, snow, gravel, mud, desert, mesa, red sand) + deterministic sub-layer and mesa strata |
+| biomes | full biome list, biome schemes (random by height/soil) | 16 common biomes painted per column; no schemes |
+| trees / objects | tree layers, custom objects, schematics (`.schem`, `.bo2/.bo3`), population | **missing** — no trees, plants, structures or block entities |
+| caves / underground | cave/tunnel layers, caverns, ores, resources | **missing** — solid stone below the surface, no caves or ores |
+| layers | stacked terrain layers, visibility, 3D/combined layers | **missing** — one surface layer plus generated sub-layers |
+| dimensions | overworld, nether, end, custom dimensions | overworld only; `level.dat` still carries default nether/end generators |
+| world import / merge | opens and edits existing Minecraft worlds, merges exports | **missing** — write-only; re-running skips existing regions (`--force` overwrites) |
+| block palette | arbitrary block IDs, block mixes, resource packs | fixed 10-material palette baked into `merna-core` |
+| lighting / leaf decay | computes block light, sky light and leaf distance | intentionally absent — the game relights on first load |
+| undo | effectively unlimited, persistent history | in-memory undo/redo, 1–32 steps depending on map size (~192 MB budget) |
+| 3D view | 3D terrain preview with height/slope colouring | read-only orbit preview (decimated heightfield, material colours, water); no 3D painting |
+| scripting / plugins | JavaScript scripting, plugin API, custom brushes | none; `merna-build` descriptors and the HTTP API are the extension points |
+| platforms | 1.2–1.21+, Java edition | 1.18.2–1.21.8 Java edition (one chunk encoder, `level.dat` retagged per target) |
+| automation | GUI-centric, script host | CLI, HTTP API, scene descriptors, resume/region filters |
+| verification | none built in | block-for-block world-vs-maps verification, optional WorldPainter reference comparison |
+
+Highest-value additions, roughly in order: trees/objects (a scene needs vegetation to look alive),
+layers and a wider block palette, world import/merge, then caves/ores. Lighting stays a deliberate
+non-goal: `isLightOn = 0` + no light arrays is what lets the exporter stream at hundreds of
+thousands of chunks per second, and singleplayer relights within a second of loading.

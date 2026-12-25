@@ -22,6 +22,11 @@ merna build examples/synthetic/scene.toml --out out/synthetic --world saves/synt
 into `--out` (default: the descriptor's directory plus the scene id). `--force` rebuilds over an
 existing folder; `--json` prints the report as JSON; `--quiet` drops the progress lines.
 
+The export step targets the oldest supported Minecraft format (1.18.2) by default, so the world
+opens in every 1.18.2+ release. Pass `--mc-version` (`--mcv`) to `export` or `build` to tag
+`level.dat` for a particular release instead, e.g. `--mcv 1.21.5`; the value can be a release, a
+family alias (`1.20`), `latest`, or a raw `DataVersion`. See the README for the full list.
+
 A minimal descriptor — a DEM plus two rules, no vectors:
 
 ```toml

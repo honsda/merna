@@ -201,3 +201,63 @@ fn honours_meta_title_and_spawn() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+/// Read `(DataVersion, Version.Name)` from an exported `level.dat`.
+fn level_tag(out: &Path) -> (i32, String) {
+    use merna_core::nbt::Value;
+    let raw = fs::read(out.join("level.dat")).unwrap();
+    let nbt = merna_core::level::gzip_decompress(&raw, 1 << 20).unwrap();
+    let root = merna_core::nbt::read_compound(&nbt).unwrap();
+    let data = root.get("Data").expect("Data compound");
+    let dv = match data.get("DataVersion") {
+        Some(Value::Int(n)) => *n,
+        other => panic!("bad DataVersion: {other:?}"),
+    };
+    let name = match data.get("Version").and_then(|v| v.get("Name")) {
+        Some(Value::Str(s)) => s.clone(),
+        other => panic!("bad Version.Name: {other:?}"),
+    };
+    (dv, name)
+}
+
+#[test]
+fn level_dat_is_tagged_for_the_requested_version() {
+    let root = scratch("versions");
+    let maps = root.join("maps");
+    make_scene(&maps, "versions", 20, 20);
+
+    // Default target: the oldest supported format, so the world opens everywhere from 1.18.2 on.
+    let out = root.join("default");
+    let rep = export(&ExportOptions::new(&maps, &out), None, None).unwrap();
+    assert_eq!(rep.mc_version, "1.18.2");
+    assert_eq!(level_tag(&out), (2975, "1.18.2".to_string()));
+
+    // Explicit release and `latest`.
+    let out = root.join("newer");
+    let mut o = ExportOptions::new(&maps, &out);
+    o.mc_version = Some("1.20.6".into());
+    let rep = export(&o, None, None).unwrap();
+    assert_eq!(rep.mc_version, "1.20.6");
+    assert_eq!(level_tag(&out), (3839, "1.20.6".to_string()));
+
+    let out = root.join("latest");
+    let mut o = ExportOptions::new(&maps, &out);
+    o.mc_version = Some("latest".into());
+    export(&o, None, None).unwrap();
+    assert_eq!(level_tag(&out), (4440, "1.21.8".to_string()));
+
+    // A custom template without an explicit target keeps its own tag.
+    let out = root.join("custom");
+    let mut o = ExportOptions::new(&maps, &out);
+    o.level_template = Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/level.dat"));
+    let rep = export(&o, None, None).unwrap();
+    assert_eq!(rep.mc_version, "custom template");
+    assert_eq!(level_tag(&out), (3837, "WorldPainter".to_string()));
+
+    // A too-old target is rejected before anything is written.
+    let mut o = ExportOptions::new(&maps, root.join("ancient"));
+    o.mc_version = Some("1.12.2".into());
+    assert!(export(&o, None, None).is_err());
+
+    let _ = fs::remove_dir_all(&root);
+}

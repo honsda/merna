@@ -87,6 +87,9 @@ or drop a folder containing `height.png` on the window) and paint it:
   **Fit view** resets. The live preview is shaded (hillshade, material colour, water depth, biome
   tint); the readout in the bottom-left shows zoom, x/z, height, water, material and biome under the
   cursor.
+- **3D view** (History & view) — a read-only orbit preview of the painted terrain and water. Drag to
+  rotate, wheel/pinch to zoom, double-click or `R` resets the camera (**Reset camera** does the same).
+  Switching back to the 2D viewport resumes painting; edits show up in 3D immediately.
 - **Undo / Redo** — buttons or Ctrl+Z, Ctrl+Shift+Z, Ctrl+Y (up to 32 steps, fewer on very large maps
   to keep memory bounded).
 - **Save / Save as…** — write the scene back out as `height.png`, `water.png`, `materials.png`,
@@ -177,7 +180,8 @@ merna help | version
 | `--seed N` | world seed for `level.dat` (default: FNV-1a of the scene id) |
 | `--name NAME` | `LevelName` (default: the scene title, else the scene id) |
 | `--spawn X,Z` | spawn point (default: `meta.spawn`, else a dry column on the middle row) |
-| `--level-template FILE` | custom `level.dat` template (gzip NBT) |
+| `--mc-version VERSION` / `--mcv` | target release (`1.18.2` … `1.21.8`, `latest`) or a raw `DataVersion`; tags `level.dat`. Default `1.18.2` (oldest supported format) |
+| `--level-template FILE` | custom `level.dat` template (gzip NBT); without `--mc-version` its own version is kept |
 | `--no-level` | do not write `level.dat` |
 | `--verify` / `--reference DIR` | verify after export, optionally against a WorldPainter reference world |
 | `--dry-run` | validate the inputs and print the export plan without writing anything |
@@ -185,7 +189,26 @@ merna help | version
 | `-q, --quiet` | suppress the progress bar |
 
 `build` options: `--out DIR` (default `<descriptor dir>/<scene id>`), `--force`, `--world DIR` (also
-export the built maps), `--verify` (with `--world`), `--quiet`, `--json`.
+export the built maps), `--verify` (with `--world`), `--mc-version`, `--quiet`, `--json`.
+
+### Minecraft versions
+
+The chunk format and world height have not changed since 1.18, so one encoder covers every release
+from 1.18.2 onwards; only `level.dat`'s `DataVersion`/`Version` tag changes. merna tags the world for
+**1.18.2 by default**, which means it opens in 1.18.2, 1.19, 1.20, 1.21 and later — the game runs
+its data fixer on first load and upgrades the chunks in place. Pick a newer target when you want the
+world to be tagged for a specific release:
+
+```sh
+merna export --maps maps/my_scene --out out/my_scene --mc-version 1.21.5
+merna build scene.toml --world out/my_scene --mcv 1.20.6
+```
+
+Known releases: 1.18.2, 1.19.4, 1.20.1, 1.20.4, 1.20.6, 1.21.1, 1.21.4, 1.21.5, 1.21.8 (and
+`latest`). A family alias (`1.20`) picks the newest listed patch, and a raw number is taken as a
+`DataVersion` (e.g. `3700`). Anything older than 1.18.2 is rejected because merna writes the 1.18
+world height (−64..320). With `--level-template FILE` and no `--mc-version`, the template's own tag
+is preserved. The export report (and `--json`) includes the resulting `mc_version`.
 
 - On a terminal, `export` shows a progress bar (regions, chunks, MB, elapsed) and `verify` a spinner;
   when piped or redirected the bar is omitted automatically. `--json` gives a single JSON document
@@ -371,8 +394,10 @@ Terrain profile (a clean deterministic version of WorldPainter's, not a copy of 
   `java.util.Random(0)`, 4-octave `FastPerlin` noise with seed offset 110335839, float-height top
   block), unit-tested against a Java oracle built from the WorldPainter jars.
 
-Deliberately **not** reimplemented: `.world` format, GUI painting, layers, trees/objects, caves,
-tunnels, ores, biome schemes, pre-1.18 platforms, plugins/scripts, lighting.
+Deliberately **not** reimplemented: `.world` format, resource packs/painting tools beyond the four
+rasters, layers, trees/objects, caves, tunnels, ores, biome schemes, pre-1.18 platforms,
+plugins/scripts, lighting. See [`docs/worldpainter-analysis.md`](docs/worldpainter-analysis.md) for
+the full feature comparison.
 
 ## Verification
 

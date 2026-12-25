@@ -26,7 +26,8 @@ pub fn gzip_decompress(data: &[u8], limit: usize) -> Result<Vec<u8>, String> {
 }
 
 pub fn gzip_compress(data: &[u8], level: i32) -> Result<Vec<u8>, String> {
-    let lvl = CompressionLvl::new(level).map_err(|_| format!("invalid compression level {level}"))?;
+    let lvl =
+        CompressionLvl::new(level).map_err(|_| format!("invalid compression level {level}"))?;
     let mut c = Compressor::new(lvl);
     let mut out = vec![0u8; c.gzip_compress_bound(data.len())];
     let n = c
@@ -43,6 +44,10 @@ pub struct LevelPatch {
     /// Spawn block coordinates: feet position (x, y, z) with y = terrain top + 1.
     pub spawn: (i32, i32, i32),
     pub now_ms: i64,
+    /// Target `DataVersion`; `None` keeps the template's own version.
+    pub data_version: Option<i32>,
+    /// `Version.Name` for the target (informational; shown by some tools).
+    pub version_name: Option<String>,
 }
 
 /// Patch the template and return a gzip-compressed `level.dat`.
@@ -59,6 +64,23 @@ pub fn patch_level_dat(template_gz: &[u8], patch: &LevelPatch) -> Result<Vec<u8>
         data.set("SpawnX", Value::Int(patch.spawn.0));
         data.set("SpawnY", Value::Int(patch.spawn.1));
         data.set("SpawnZ", Value::Int(patch.spawn.2));
+        if let Some(dv) = patch.data_version {
+            data.set("DataVersion", Value::Int(dv));
+            let version = vec![
+                ("Id".to_string(), Value::Int(dv)),
+                (
+                    "Name".to_string(),
+                    Value::Str(
+                        patch
+                            .version_name
+                            .clone()
+                            .unwrap_or_else(|| format!("DataVersion {dv}")),
+                    ),
+                ),
+                ("Snapshot".to_string(), Value::Byte(0)),
+            ];
+            data.set("Version", Value::Compound(version));
+        }
 
         if let Some(player) = data.get_mut("Player") {
             player.set("SpawnX", Value::Int(patch.spawn.0));

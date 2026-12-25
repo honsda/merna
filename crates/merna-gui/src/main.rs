@@ -12,14 +12,16 @@
 
 mod editor;
 mod scene;
+mod view3d;
 mod world;
 
 use clap::Parser;
-use eframe::egui;
 use editor::{Editor, Mode, NewWorldForm, WorldLoad};
+use eframe::egui;
 use egui::{Color32, RichText};
 use merna_core::{
-    verify, CancelToken, ExportOptions, ExportReport, Progress, VerifyOptions, VerifyReport, VERSION,
+    verify, CancelToken, ExportOptions, ExportReport, Progress, VerifyOptions, VerifyReport,
+    VERSION,
 };
 use scene::{build_preview, load_scene, Preview, SceneInfo};
 use std::path::{Path, PathBuf};
@@ -57,8 +59,14 @@ fn window_icon() -> Option<egui::IconData> {
     let mut rgba = vec![0u8; SIZE * SIZE * 4];
     for y in 0..SIZE {
         for x in 0..SIZE {
-            let (x0, x1) = (x * w / SIZE, ((x + 1) * w / SIZE).max(x * w / SIZE + 1).min(w));
-            let (y0, y1) = (y * h / SIZE, ((y + 1) * h / SIZE).max(y * h / SIZE + 1).min(h));
+            let (x0, x1) = (
+                x * w / SIZE,
+                ((x + 1) * w / SIZE).max(x * w / SIZE + 1).min(w),
+            );
+            let (y0, y1) = (
+                y * h / SIZE,
+                ((y + 1) * h / SIZE).max(y * h / SIZE + 1).min(h),
+            );
             let mut acc = [0u32; 4];
             for sy in y0..y1 {
                 for sx in x0..x1 {
@@ -180,6 +188,7 @@ struct MernaApp {
     verify_after: bool,
     seed: String,
     level_name: String,
+    mc_version: String,
     no_level: bool,
 
     scene: SceneState,
@@ -218,15 +227,25 @@ impl MernaApp {
             s.spacing.button_padding = egui::vec2(12.0, 5.0);
         });
         let mut app = MernaApp {
-            maps: args.maps.map(|p| p.display().to_string()).unwrap_or_default(),
-            out: args.out.map(|p| p.display().to_string()).unwrap_or_default(),
-            reference: args.reference.map(|p| p.display().to_string()).unwrap_or_default(),
+            maps: args
+                .maps
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            out: args
+                .out
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            reference: args
+                .reference
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
             threads: String::new(),
             compression: 6,
             force: true,
             verify_after: false,
             seed: String::new(),
             level_name: String::new(),
+            mc_version: merna_core::DEFAULT_MCV.to_string(),
             no_level: false,
             scene: SceneState::Empty,
             scene_rx: None,
@@ -320,7 +339,8 @@ impl MernaApp {
                     self.preview_tex = None;
                 }
                 SceneMsg::Preview(Ok(p)) => {
-                    let img = egui::ColorImage::from_rgba_unmultiplied([p.width, p.height], &p.pixels);
+                    let img =
+                        egui::ColorImage::from_rgba_unmultiplied([p.width, p.height], &p.pixels);
                     let tex = ctx.load_texture("preview", img, egui::TextureOptions::LINEAR);
                     self.preview_dims = (p.width, p.height);
                     self.preview_tex = Some(tex);
@@ -339,7 +359,10 @@ impl MernaApp {
         self.build_options_for(Path::new(self.maps.trim()))
     }
 
-    fn build_options_for(&self, maps: &Path) -> Result<(ExportOptions, Option<PathBuf>, bool), String> {
+    fn build_options_for(
+        &self,
+        maps: &Path,
+    ) -> Result<(ExportOptions, Option<PathBuf>, bool), String> {
         let maps = maps.to_path_buf();
         let out = PathBuf::from(self.out.trim());
         if maps.as_os_str().is_empty() {
@@ -377,6 +400,7 @@ impl MernaApp {
         if !self.level_name.trim().is_empty() {
             opts.level_name = Some(self.level_name.trim().to_string());
         }
+        opts.mc_version = Some(self.mc_version.clone());
         let reference = if self.reference.trim().is_empty() {
             None
         } else {
@@ -521,11 +545,30 @@ impl MernaApp {
             self.outcome = Some(o);
         }
         if done {
+            // The job's channel and progress snapshot are dropped with the handle; keeping the
+            // last progress around would show a finished job as still running.
             self.job = None;
+            self.progress = None;
         }
     }
 
     // -- UI -----------------------------------------------------------------
+
+    /// Drop the preview texture of the tab the user just left. Both previews can be several MB;
+    /// the editor one is re-rendered on demand, the export one is rebuilt when the maps change.
+    fn release_hidden_previews(&mut self) {
+        match self.mode {
+            Mode::Editor => {
+                self.preview_tex = None;
+                self.preview_dims = (0, 0);
+            }
+            Mode::Export => {
+                if let Some(ed) = self.editor.as_mut() {
+                    ed.release_preview();
+                }
+            }
+        }
+    }
 
     fn ui_form(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         self.ui_maps(ui, ctx);
@@ -540,8 +583,9 @@ impl MernaApp {
                 let buttons_w = 168.0;
                 let resp = ui.add_sized(
                     [ui.available_width() - buttons_w, 24.0],
-                    egui::TextEdit::singleline(&mut self.maps)
-                        .hint_text("maps folder: height.png, water.png, materials.png, biomes.png, meta.js"),
+                    egui::TextEdit::singleline(&mut self.maps).hint_text(
+                        "maps folder: height.png, water.png, materials.png, biomes.png, meta.js",
+                    ),
                 );
                 if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     load_now = true;
@@ -566,7 +610,10 @@ impl MernaApp {
             ui.add_space(4.0);
             match &self.scene {
                 SceneState::Empty => {
-                    ui.label(RichText::new("Pick a maps folder (or drop one on this window).").color(MUTED));
+                    ui.label(
+                        RichText::new("Pick a maps folder (or drop one on this window).")
+                            .color(MUTED),
+                    );
                 }
                 SceneState::Loading => {
                     ui.horizontal(|ui| {
@@ -642,7 +689,8 @@ impl MernaApp {
                                 .map(|b| format!("{} = {} ({})", b.key, b.id, b.name))
                                 .collect::<Vec<_>>()
                                 .join("\n");
-                            ui.add(egui::Label::new(text).truncate()).on_hover_text(full);
+                            ui.add(egui::Label::new(text).truncate())
+                                .on_hover_text(full);
                             ui.end_row();
                         }
                         ui.label(RichText::new("Maps").color(MUTED));
@@ -661,11 +709,15 @@ impl MernaApp {
                 if pw > 0 && ph > 0 {
                     ui.add_space(8.0);
                     ui.vertical(|ui| {
-                        let avail = ui.available_width().min(scene::PREVIEW_MAX as f32).max(120.0);
+                        let avail = ui
+                            .available_width()
+                            .min(scene::PREVIEW_MAX as f32)
+                            .max(120.0);
                         let scale = (avail / pw as f32).min(1.0);
                         let size = egui::vec2(pw as f32 * scale, ph as f32 * scale);
                         let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-                        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                        let uv =
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
                         ui.painter().image(tex.id(), rect, uv, Color32::WHITE);
                         ui.label(
                             RichText::new("material colours · water depth · hillshade")
@@ -730,7 +782,9 @@ impl MernaApp {
                     .num_columns(2)
                     .spacing([14.0, 8.0])
                     .show(ui, |ui| {
-                        let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0);
+                        let logical = std::thread::available_parallelism()
+                            .map(|n| n.get())
+                            .unwrap_or(0);
                         ui.label(RichText::new("Threads").color(MUTED));
                         ui.horizontal(|ui| {
                             ui.add(
@@ -738,14 +792,47 @@ impl MernaApp {
                                     .desired_width(70.0)
                                     .hint_text(format!("auto ({logical})")),
                             );
-                            ui.label(RichText::new("worker threads; empty = all logical CPUs").small().color(MUTED));
+                            ui.label(
+                                RichText::new("worker threads; empty = all logical CPUs")
+                                    .small()
+                                    .color(MUTED),
+                            );
                         });
                         ui.end_row();
 
                         ui.label(RichText::new("Compression").color(MUTED));
                         ui.horizontal(|ui| {
                             ui.add(egui::Slider::new(&mut self.compression, 1..=12));
-                            ui.label(RichText::new("libdeflate zlib level (1 fastest · 6 default · 12 smallest)").small().color(MUTED));
+                            ui.label(
+                                RichText::new(
+                                    "libdeflate zlib level (1 fastest · 6 default · 12 smallest)",
+                                )
+                                .small()
+                                .color(MUTED),
+                            );
+                        });
+                        ui.end_row();
+
+                        ui.label(RichText::new("Minecraft").color(MUTED));
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt("mcv_combo")
+                                .selected_text(self.mc_version.clone())
+                                .show_ui(ui, |ui| {
+                                    for v in merna_core::MC_VERSIONS {
+                                        ui.selectable_value(
+                                            &mut self.mc_version,
+                                            v.name.to_string(),
+                                            format!("{}  (DataVersion {})", v.name, v.data_version),
+                                        );
+                                    }
+                                });
+                            ui.label(
+                                RichText::new(
+                                    "level.dat target; older versions open in newer games",
+                                )
+                                .small()
+                                .color(MUTED),
+                            );
                         });
                         ui.end_row();
 
@@ -788,7 +875,9 @@ impl MernaApp {
                         ui.end_row();
                     });
                 ui.checkbox(&mut self.no_level, "Do not write level.dat")
-                    .on_hover_text("Only useful when the output folder already has a level.dat you want to keep.");
+                    .on_hover_text(
+                    "Only useful when the output folder already has a level.dat you want to keep.",
+                );
             });
     }
 
@@ -847,7 +936,10 @@ impl MernaApp {
         let ready = !self.maps.trim().is_empty() && !self.out.trim().is_empty();
         ui.horizontal(|ui| {
             if ui
-                .add_enabled(!busy && ready, egui::Button::new(RichText::new("Export world").strong()))
+                .add_enabled(
+                    !busy && ready,
+                    egui::Button::new(RichText::new("Export world").strong()),
+                )
                 .on_hover_text("Write region/*.mca and level.dat")
                 .clicked()
             {
@@ -918,7 +1010,11 @@ impl MernaApp {
             }
         }
         if let Some(t0) = self.started {
-            ui.label(RichText::new(format!("elapsed {:.1} s", t0.elapsed().as_secs_f64())).small().color(MUTED));
+            ui.label(
+                RichText::new(format!("elapsed {:.1} s", t0.elapsed().as_secs_f64()))
+                    .small()
+                    .color(MUTED),
+            );
         }
     }
 
@@ -953,6 +1049,7 @@ impl MernaApp {
 
 impl eframe::App for MernaApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let mode_before = self.mode;
         self.poll_scene(ctx);
         self.poll_job();
         self.editor_poll(ctx);
@@ -1006,8 +1103,10 @@ impl eframe::App for MernaApp {
             let (undo_key, redo_key) = ctx.input_mut(|i| {
                 (
                     i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z),
-                    i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z)
-                        || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y),
+                    i.consume_key(
+                        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                        egui::Key::Z,
+                    ) || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y),
                 )
             });
             if let Some(ed) = self.editor.as_mut() {
@@ -1076,8 +1175,22 @@ impl eframe::App for MernaApp {
             }
         }
 
+        if self.mode != mode_before {
+            self.release_hidden_previews();
+        }
+
         if self.job.is_some() {
             ctx.request_repaint_after(Duration::from_millis(80));
+        }
+    }
+}
+
+impl Drop for MernaApp {
+    /// Remove the scratch scene staged for export. Without this, every editor export leaves a
+    /// four-PNG scene folder behind in the temp directory.
+    fn drop(&mut self) {
+        if let Some(dir) = self.editor_work.take() {
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 }
@@ -1100,7 +1213,11 @@ fn section<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) ->
 
 fn outcome_body(ui: &mut egui::Ui, o: &Outcome) {
     if o.cancelled {
-        ui.label(RichText::new("Cancelled — the export stopped before finishing.").color(AMBER).strong());
+        ui.label(
+            RichText::new("Cancelled — the export stopped before finishing.")
+                .color(AMBER)
+                .strong(),
+        );
         return;
     }
     if let Some(e) = &o.error {
@@ -1138,9 +1255,15 @@ fn outcome_body(ui: &mut egui::Ui, o: &Outcome) {
             .color(GREEN)
             .strong(),
         );
-        details.push(format!("spawn: x {}  y {}  z {}", r.spawn.0, r.spawn.1, r.spawn.2));
+        details.push(format!(
+            "spawn: x {}  y {}  z {}",
+            r.spawn.0, r.spawn.1, r.spawn.2
+        ));
         details.push(format!("seed: {}", r.seed));
-        details.push(format!("threads: {}   compression level: {}", r.threads, r.compression));
+        details.push(format!(
+            "threads: {}   compression level: {}",
+            r.threads, r.compression
+        ));
         if r.bytes_written > 0 {
             details.push(format!(
                 "payload: {:.2} MB compressed ({:.1}% of the region files; the rest is headers and 4 KiB sector padding)",
@@ -1148,9 +1271,19 @@ fn outcome_body(ui: &mut egui::Ui, o: &Outcome) {
                 r.payload_bytes as f64 * 100.0 / r.bytes_written as f64
             ));
         }
-        details.push(format!("level.dat: {}", if r.level_dat { "written" } else { "not written" }));
+        details.push(format!(
+            "level.dat: {}",
+            if r.level_dat {
+                "written"
+            } else {
+                "not written"
+            }
+        ));
         if r.regions_skipped > 0 {
-            details.push(format!("{} existing region(s) left untouched (overwrite is off)", r.regions_skipped));
+            details.push(format!(
+                "{} existing region(s) left untouched (overwrite is off)",
+                r.regions_skipped
+            ));
         }
     }
     if let Some(v) = &o.verify {
@@ -1176,7 +1309,11 @@ fn outcome_body(ui: &mut egui::Ui, o: &Outcome) {
             .strong(),
         );
         if let Some(rr) = &v.reference {
-            let (rc, verdict) = if rr.ok { (GREEN, "OK") } else { (RED, "FAILED") };
+            let (rc, verdict) = if rr.ok {
+                (GREEN, "OK")
+            } else {
+                (RED, "FAILED")
+            };
             ui.label(
                 RichText::new(format!(
                     "vs WorldPainter reference: {verdict} — {} chunks compared · top height mismatches {} · top block mismatches {} (mesa strata skipped {}) · water top mismatches {} (decorated skipped {}) · biome cell mismatches {} · missing {} / {}",
@@ -1208,23 +1345,25 @@ fn outcome_body(ui: &mut egui::Ui, o: &Outcome) {
         .and_then(|v| v.reference.as_ref())
         .map(|r| r.samples.len())
         .unwrap_or(0);
-    egui::CollapsingHeader::new(format!("Details ({notes} notes, {samples} reference samples)"))
-        .default_open(false)
-        .show(ui, |ui| {
-            for d in &details {
-                ui.label(RichText::new(d).small().color(MUTED));
+    egui::CollapsingHeader::new(format!(
+        "Details ({notes} notes, {samples} reference samples)"
+    ))
+    .default_open(false)
+    .show(ui, |ui| {
+        for d in &details {
+            ui.label(RichText::new(d).small().color(MUTED));
+        }
+        if let Some(v) = &o.verify {
+            for s in v.meta_errors.iter().take(20) {
+                ui.label(RichText::new(s).monospace().small());
             }
-            if let Some(v) = &o.verify {
-                for s in v.meta_errors.iter().take(20) {
+            if let Some(rr) = &v.reference {
+                for s in rr.samples.iter().take(12) {
                     ui.label(RichText::new(s).monospace().small());
                 }
-                if let Some(rr) = &v.reference {
-                    for s in rr.samples.iter().take(12) {
-                        ui.label(RichText::new(s).monospace().small());
-                    }
-                }
             }
-        });
+        }
+    });
 }
 
 fn fmt_bytes(n: u64) -> String {
@@ -1272,7 +1411,8 @@ fn minecraft_saves_dir() -> Option<PathBuf> {
     }
     #[cfg(target_os = "macos")]
     {
-        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support/minecraft/saves"))
+        std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("Library/Application Support/minecraft/saves"))
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
