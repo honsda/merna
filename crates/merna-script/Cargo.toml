@@ -1,0 +1,13 @@
+[package]
+name = "merna-script"
+version = "0.1.0"
+edition = "2021"
+description = "Scriptable scene pipeline for merna: canonical steps, a Rhai frontend and a WorldPainter (wpscript) emitter"
+license = "MIT"
+
+[dependencies]
+merna-core = { path = "../merna-core" }
+rhai = { version = "1.20", features = ["sync"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"

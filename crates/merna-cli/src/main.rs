@@ -52,6 +52,8 @@ enum Command {
     Info(InfoArgs),
     /// Run the HTTP API server (GET /health, POST /export, GET /status, POST /cancel)
     Serve(ServeArgs),
+    /// Run, inspect or translate a scene script (.rhai)
+    Script(ScriptArgs),
     /// Open the graphical interface (merna-gui)
     Gui(GuiArgs),
     /// Print shell completions
@@ -274,6 +276,48 @@ struct GuiArgs {
 }
 
 #[derive(Args, Debug)]
+struct ScriptArgs {
+    #[command(subcommand)]
+    cmd: ScriptCmd,
+}
+
+#[derive(Subcommand, Debug)]
+enum ScriptCmd {
+    /// Run a script: apply its steps (saving and exporting as it says)
+    Run {
+        /// Script file (.rhai)
+        file: PathBuf,
+        /// Print the steps and stop before touching any files
+        #[arg(long)]
+        dry_run: bool,
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Parse a script and report what it would do, without writing anything
+    Check {
+        /// Script file (.rhai)
+        file: PathBuf,
+    },
+    /// Print the canonical TOML pipeline a script produces
+    Show {
+        /// Script file (.rhai)
+        file: PathBuf,
+    },
+    /// Translate a script into another engine (WorldPainter `wpscript`)
+    Emit {
+        /// Script file (.rhai)
+        file: PathBuf,
+        /// Target engine: only `wpscript` is supported
+        #[arg(long, default_value = "wpscript")]
+        target: String,
+        /// Output directory (default: `<script>-wpscript` next to the script)
+        #[arg(short, long, value_name = "DIR")]
+        out: Option<PathBuf>,
+    },
+}
+
+#[derive(Args, Debug)]
 struct CompletionsArgs {
     /// Shell to generate completions for
     #[arg(value_enum)]
@@ -370,6 +414,7 @@ fn main() {
         Command::Bench(a) => cmd_bench(a),
         Command::Info(a) => cmd_info(a),
         Command::Serve(a) => serve::serve(&a.addr),
+        Command::Script(a) => cmd_script(a),
         Command::Gui(a) => cmd_gui(a),
         Command::Completions(a) => cmd_completions(a),
     };
@@ -1262,6 +1307,202 @@ fn spawn_detached(exe: &Path, args: &[std::ffi::OsString]) -> Result<(), String>
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Scripts
+// ---------------------------------------------------------------------------
+
+fn cmd_script(a: ScriptArgs) -> Result<(), String> {
+    match a.cmd {
+        ScriptCmd::Run {
+            file,
+            dry_run,
+            json,
+        } => {
+            let run = merna_script::run_file(&file)?;
+            let base = file.parent().unwrap_or_else(|| Path::new("."));
+            if dry_run {
+                for p in &run.pipelines {
+                    println!("{}", p.to_toml());
+                }
+                return Ok(());
+            }
+            let mut lines = run.prints;
+            let mut failed: Option<String> = None;
+            for p in &run.pipelines {
+                let (_, report) = p.run(base)?;
+                lines.extend(report.lines);
+                if let Some(vr) = &report.verify {
+                    if !vr.ok {
+                        failed = Some(format!(
+                            "verify failed: {} block mismatches, {} heightmap mismatches",
+                            vr.block_mismatches, vr.heightmap_mismatches
+                        ));
+                    }
+                }
+            }
+            if json {
+                println!("{}", json!({ "ok": failed.is_none(), "lines": lines }));
+            } else {
+                for line in &lines {
+                    println!("{line}");
+                }
+            }
+            if let Some(msg) = failed {
+                return Err(msg);
+            }
+            Ok(())
+        }
+        ScriptCmd::Check { file } => {
+            let run = merna_script::run_file(&file)?;
+            for p in &run.pipelines {
+                let scene = match &p.scene {
+                    merna_script::SceneSource::New {
+                        id, width, height, ..
+                    } => format!("new scene {id:?} {width}x{height}"),
+                    merna_script::SceneSource::Open { dir } => format!("open {}", dir.display()),
+                };
+                println!("{} steps on {scene}", p.steps.len());
+                for (i, step) in p.steps.iter().enumerate() {
+                    println!("  {:>2}. {}", i + 1, step_line(step));
+                }
+            }
+            println!(
+                "{} pipeline(s) parsed, nothing written",
+                run.pipelines.len()
+            );
+            Ok(())
+        }
+        ScriptCmd::Show { file } => {
+            let run = merna_script::run_file(&file)?;
+            for (i, p) in run.pipelines.iter().enumerate() {
+                if i > 0 {
+                    println!();
+                }
+                print!("{}", p.to_toml());
+            }
+            Ok(())
+        }
+        ScriptCmd::Emit { file, target, out } => {
+            if target != "wpscript" {
+                return Err(format!(
+                    "emit: unknown target {target:?} (supported: wpscript)"
+                ));
+            }
+            let run = merna_script::run_file(&file)?;
+            let base = file.parent().unwrap_or_else(|| Path::new("."));
+            let out = out.unwrap_or_else(|| {
+                let stem = file
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "script".into());
+                base.join(format!("{stem}-wpscript"))
+            });
+            let name = file
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| file.display().to_string());
+            for (i, p) in run.pipelines.iter().enumerate() {
+                let dir = if i == 0 {
+                    out.clone()
+                } else {
+                    out.join(format!("scene{}", i + 1))
+                };
+                let rep = merna_script::emit(p, base, &dir, &name)?;
+                println!("wrote {}", rep.script.display());
+                println!("  heights: {}", rep.heights.display());
+                for line in &rep.carried {
+                    println!("  carried: {line}");
+                }
+                for line in &rep.skipped {
+                    println!("  skipped: {line}");
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn step_line(step: &merna_script::Step) -> String {
+    use merna_script::Step;
+    match step {
+        Step::HeightSet { rect, height } => {
+            format!("height_set {:?} -> {height}", rect_array(*rect))
+        }
+        Step::HeightAdd { rect, delta } => format!("height_add {:?} {delta:+}", rect_array(*rect)),
+        Step::Noise {
+            rect,
+            amplitude,
+            scale,
+            seed,
+            octaves,
+        } => format!(
+            "noise {:?} amplitude {amplitude} scale {scale} seed {seed} octaves {octaves}",
+            rect_array(*rect)
+        ),
+        Step::Terrain { rect, material } => {
+            format!("terrain {:?} {material}", rect_array(*rect))
+        }
+        Step::Water { rect, level } => match level {
+            Some(l) => format!("water {:?} level {l}", rect_array(*rect)),
+            None => format!("water {:?} drained", rect_array(*rect)),
+        },
+        Step::Biome { rect, biome } => format!("biome {:?} {biome}", rect_array(*rect)),
+        Step::Filter {
+            above,
+            below,
+            only_on,
+            set_terrain,
+            add_height,
+        } => {
+            let mut parts = Vec::new();
+            if let Some(a) = above {
+                parts.push(format!("above {a}"));
+            }
+            if let Some(b) = below {
+                parts.push(format!("below {b}"));
+            }
+            if let Some(m) = only_on {
+                parts.push(format!("only_on {m}"));
+            }
+            if let Some(m) = set_terrain {
+                parts.push(format!("set {m}"));
+            }
+            if let Some(d) = add_height {
+                parts.push(format!("height {d:+}"));
+            }
+            format!("filter {}", parts.join(", "))
+        }
+        Step::Tree { rect, kind } => format!("tree {:?} kind {kind}", rect_array(*rect)),
+        Step::Stamp {
+            key, x, z, offset, ..
+        } => format!("stamp {key} at ({x}, {z}) {offset:+}"),
+        Step::Note { message } => format!("note {message}"),
+        Step::Save { dir } => format!("save {}", dir.display()),
+        Step::Export {
+            out,
+            mc_version,
+            seed,
+            verify,
+        } => {
+            let mut parts = vec![format!("export {}", out.display())];
+            if let Some(v) = mc_version {
+                parts.push(format!("mc {v}"));
+            }
+            if let Some(s) = seed {
+                parts.push(format!("seed {s}"));
+            }
+            if *verify {
+                parts.push("verify".into());
+            }
+            parts.join(", ")
+        }
+    }
+}
+
+fn rect_array(r: merna_script::Rect) -> [i32; 4] {
+    [r.x0, r.z0, r.x1, r.z1]
 }
 
 fn cmd_completions(a: CompletionsArgs) -> Result<(), String> {

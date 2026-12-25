@@ -7,26 +7,31 @@
 A from-scratch, streaming **raster maps → Minecraft Java (Anvil) exporter** written in Rust. Feed it
 four equal-sized 8-bit PNG maps (height, water, materials, biomes) plus a small scene descriptor and it
 writes a playable Minecraft Java Edition world (`level.dat` + `region/r.x.z.mca`) directly — no JVM, no
-WorldPainter `.world` files. A native desktop app (`merna-gui`) wraps the same engine as a small
-WorldPainter-style **world editor**: start a flat world, paint heights, water, materials and biomes,
-save it as a scene folder, and export it straight into your Minecraft saves.
+WorldPainter `.world` files.
 
-`merna build` also covers the step before the maps: give it a scene descriptor (`scene.toml`) and
-your data — GeoTIFF rasters, GeoPackage/GeoJSON/Shapefile vectors, material and biome rules — and it
-writes the four maps, so a new dataset is a configuration file instead of a one-off script.
+Three ways to get there, all on the same engine:
+
+* **From data** — `merna build` turns a `scene.toml` (GeoTIFF rasters, GeoPackage/GeoJSON/Shapefile
+  vectors, material and biome rules) into the four maps, so a new dataset is a configuration file
+  instead of a one-off script.
+* **From a script** — a `.rhai` pipeline (`merna script run`) paints heights, noise, filters,
+  materials, biomes, trees and structures from nothing, deterministically, then saves and exports.
+* **From the editor** — `merna-gui` is a small WorldPainter-style world editor over the same engine.
 
 It works for **any map shape**: square or rectangular, aligned or unaligned to chunks and regions,
 single-region or hundreds of regions. Memory is bounded by the map *width* (one band of rows at a
 time), never by the map area or height.
 
-> **Status.** `merna-core` (library), `merna-build` (data → maps), `merna-cli` (`build`, `export`,
-> `verify`, `bench`, `info`, `serve`, `gui`, `completions`), the HTTP API and the desktop GUI
-> (`merna-gui`) all work. Exports are verified block-for-block against the input maps on synthetic
-> arbitrary-size scenes and against WorldPainter reference worlds. See [Verification](#verification)
-> and [Performance](#performance).
+> **Status.** `merna-core` (library), `merna-build` (data → maps), `merna-script` (pipelines and the
+> WorldPainter emitter), `merna-cli` (`build`, `export`, `verify`, `script`, `bench`, `info`, `serve`,
+> `gui`, `completions`), the HTTP API and the desktop GUI (`merna-gui`) all work. Exports are verified
+> block-for-block against the input maps on synthetic arbitrary-size scenes and against WorldPainter
+> reference worlds. See [Verification](#verification) and [Performance](#performance).
 
 Docs:
 
+- [`docs/scripting.md`](docs/scripting.md) — the scripting pipeline: Rhai API, canonical TOML, the
+  WorldPainter (`wpscript`) mapping and what does not translate.
 - [`docs/scene-building.md`](docs/scene-building.md) — building a scene from data: descriptor
   reference for rasters, vectors, hydrology, rules, palette and biomes.
 - [`docs/worldpainter-analysis.md`](docs/worldpainter-analysis.md) — what WorldPainter does, why it is
@@ -52,89 +57,57 @@ cargo install --path crates\merna-cli --force
 cargo install --path crates\merna-gui --force
 ```
 
-From here there are four ways to run it.
+From here there are five ways to run it.
 
-**1. The desktop app (`merna-gui`) — world editor and exporter**
-
-```powershell
-merna                # no arguments: opens the desktop app (help text if merna-gui is not installed)
-merna-gui
-# or open a scene in the editor with the output prefilled:
-merna-gui --maps C:\path\to\scene --out C:\path\to\world
-# the same via the CLI (finds merna-gui next to merna.exe or on PATH):
-merna gui --maps C:\path\to\scene --out C:\path\to\world
-```
-
-`merna gui` (and the bare `merna` launcher) returns immediately and detaches the window, so it never
-hangs a script or a terminal. If `merna.exe` is double-clicked from Explorer and the GUI cannot start
-(or when it prints its help), the console waits for Enter instead of flashing and closing.
-
-The window has two tabs.
-
-**World editor** — build a world from scratch, or open an existing scene folder (`--maps DIR`, **Open…**,
-or drop a folder containing `height.png` on the window) and paint it:
-
-- **New world…** — name, optional title, size (16–4096 blocks per side, 256/512/1024/2048 presets),
-  ground level (1–250 Y), surface material (grass, podzol, stone, sand, snow, gravel, mud, desert
-  sand, mesa, red sand) and biome (16 common biomes).
-- **Height** tool — Raise, Lower, Flatten (to a target height) or Smooth; brush radius 1–128 blocks,
-  strength 5–100 %, blocks per dab. Hold the button to keep building under the brush.
-- **Water** tool — Fill columns to a chosen water level, or Dry them. Lower terrain with the Height
-  tool to flood it, raise it to make islands.
-- **Material** and **Biome** tools — paint any of the 10 surface materials or any biome in the
-  scene's biome table.
-- **Trees** tool — paint trees (oak, birch, spruce or the eraser) straight onto the terrain with the
-  brush; the painted layer is saved as `trees.png` next to the other rasters. Painted trees are
-  planted on any material and take precedence over the exporter's `--trees` scatter.
-- **Viewport** — left button paints, right/middle drag pans, wheel or pinch zooms around the cursor,
-  **Fit view** resets. The live preview is shaded (hillshade, material colour, water depth, biome
-  tint); the readout in the bottom-left shows zoom, x/z, height, water, material and biome under the
-  cursor.
-- **3D view** (History & view) — a read-only orbit preview of the painted terrain and water drawn as
-  flat-shaded blocks: one top face per cell plus only the exposed side faces (hidden-face culling)
-  that face the camera (backface culling), with painted trees shown as a trunk and canopy cube.
-  Drag to rotate, wheel/pinch to zoom, double-click or `R` resets the camera (**Reset camera** does
-  the same). Switching back to the 2D viewport resumes painting; edits show up in 3D immediately.
-- **Undo / Redo** — buttons or Ctrl+Z, Ctrl+Shift+Z, Ctrl+Y (up to 32 steps, fewer on very large maps
-  to keep memory bounded).
-- **Save / Save as…** — write the scene back out as `height.png`, `water.png`, `materials.png`,
-  `biomes.png` (plus `trees.png` when trees are painted) and `meta.json`. When saving into an existing scene folder, rasters that did not change
-  are left untouched and `meta.js` is kept (the exporter reads `meta.json` first).
-- **Export world** — stages the edited world in a scratch folder and runs the same streaming exporter
-  as the CLI. The output folder defaults to `%APPDATA%\.minecraft\saves\<name>` when Minecraft is
-  installed (**Minecraft saves** resets it), **Verify after export** checks the written world
-  block-for-block, **Verify only** re-checks the last export, and **Open folder** opens the output in
-  Explorer.
-
-![the merna world editor](docs/gui-editor.png)
-
-![the New world dialog](docs/gui-new-world.png)
-
-**Export a maps folder** — the classic front end for an existing scene: pick a maps folder (type it,
-**Browse…**, or drop it on the window) and the scene summary and shaded preview load immediately.
-Choose the output world folder, set threads, compression, seed, level name and an optional
-WorldPainter reference world, then press **Export world**. The bottom bar shows live progress
-(`regions 18/64 · 18432 chunks · 72.1 MB`) with **Cancel** (stops after the current region), then the
-export report and — when **Verify after export** is ticked or a reference is set — the verification
-result. **Verify only** checks an existing world.
-
-![merna-gui after an export and reference verification](docs/gui.png)
-
-![merna-gui during a 4096x4096 export](docs/gui-progress.png)
-
-**2. Export a world from the command line**
+**1. The command line, end to end**
 
 ```powershell
-merna export --maps C:\path\to\scene --out C:\path\to\world --force
+# 1. build the four maps from data (or skip this and point the next step at any maps folder)
+merna build examples\synthetic\scene.toml --out maps\synthetic
+# 2. export them as a playable world, checking it block for block
+merna export --maps maps\synthetic --out worlds\synthetic --verify
+# 3. or re-check an existing world without exporting
+merna verify --maps maps\synthetic --world worlds\synthetic
 ```
 
 `--maps` is a directory with `height.png`, `water.png`, `materials.png`, `biomes.png` (optionally
-`trees.png`) and `meta.js`
-(or `meta.json`). `--out` is created if needed and receives `level.dat` and `region\r.x.z.mca`. To play
-the result, copy the output directory into your Minecraft saves folder (e.g.
-`%APPDATA%\.minecraft\saves\<name>`) and open it in Minecraft Java Edition 1.18.2+.
+`trees.png`) and `meta.js` (or `meta.json`). `--out` is created if needed and receives `level.dat`
+and `region\r.x.z.mca`. To play the result, copy the output directory into your Minecraft saves
+folder (e.g. `%APPDATA%\.minecraft\saves\<name>`) and open it in Minecraft Java Edition 1.18.2+.
 
-**3. The HTTP API server**
+**2. A script**
+
+A `.rhai` script builds the same maps from nothing, then saves and exports them in one pass:
+
+```powershell
+merna script run   examples/coast.rhai   # build, save, export and verify a 512x512 coastline
+merna script check examples/coast.rhai   # list the steps, write nothing
+merna script show  examples/coast.rhai   # the same pipeline as canonical TOML
+merna script emit  examples/coast.rhai   # translate it to a WorldPainter (wpscript) script
+```
+
+Scripts are deterministic and sandboxed; see [Scripting](#scripting) and
+[`docs/scripting.md`](docs/scripting.md).
+
+**3. As a library**
+
+```rust
+use merna_core::{export, verify, ExportOptions, VerifyOptions};
+
+let report = export(&ExportOptions::new("maps/synthetic", "worlds/synthetic"), None, None)?;
+let check = verify(&VerifyOptions {
+    maps: "maps/synthetic".into(),
+    world: "worlds/synthetic".into(),
+    reference: None, // or Some("reference/world".into())
+})?;
+assert!(check.ok);
+# Ok::<(), merna_core::MernaError>(())
+```
+
+Three crates do the work: `merna-core` (streaming exporter and verifier), `merna-build` (data to
+maps) and `merna-script` (pipelines and the WorldPainter emitter). See [Library](#library).
+
+**4. The HTTP API server**
 
 ```powershell
 merna serve --addr 127.0.0.1:7878
@@ -149,10 +122,22 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:7878/export -ContentType ap
 Invoke-RestMethod "http://127.0.0.1:7878/status?id=1"
 ```
 
-**4. As a Rust library**
+**5. The desktop app (`merna-gui`)**
 
-Add `merna-core = { path = "../merna-core" }` and call `merna_core::export` / `verify` (see
-[Library](#library)).
+```powershell
+merna                # no arguments: opens the desktop app (help text if merna-gui is not installed)
+merna-gui
+# or open a scene in the editor with the output prefilled:
+merna-gui --maps C:\path\to\scene --out C:\path\to\world
+# the same via the CLI (finds merna-gui next to merna.exe or on PATH):
+merna gui --maps C:\path\to\scene --out C:\path\to\world
+```
+
+`merna gui` (and the bare `merna` launcher) returns immediately and detaches the window, so it never
+hangs a script or a terminal. If `merna.exe` is double-clicked from Explorer and the GUI cannot start
+(or when it prints its help), the console waits for Enter instead of flashing and closing.
+
+See [GUI editor](#gui-editor) for the editor tour.
 
 ## CLI
 
@@ -164,6 +149,7 @@ and otherwise prints the command overview.
 merna build        scene.toml [--out DIR]              Build the four maps from data (rasters, vectors, rules)
 merna export       --maps DIR --out DIR [options]      Export a scene into a playable world
 merna verify       --maps DIR --world DIR [--ref DIR]  Check an exported world
+merna script       run|check|show|emit FILE.rhai       Apply, inspect or translate a scene script
 merna bench        --maps DIR [--levels 1,3,6,9]       Benchmark compression levels
 merna info         --maps DIR                          Show scene metadata and map dimensions
 merna serve        [--addr 127.0.0.1:7878]             Run the HTTP API server
@@ -197,6 +183,11 @@ merna help | version
 
 `build` options: `--out DIR` (default `<descriptor dir>/<scene id>`), `--force`, `--world DIR` (also
 export the built maps), `--verify` (with `--world`), `--mc-version`, `--trees`, `--quiet`, `--json`.
+
+`script` subcommands: `run FILE [--dry-run] [--json]`, `check FILE`, `show FILE`,
+`emit FILE [--target wpscript] [-o DIR]`. `run` applies the pipeline, `check` only parses, `show`
+prints the canonical TOML and `emit` writes the WorldPainter translation (see
+[Scripting](#scripting)).
 
 ### Minecraft versions
 
@@ -249,6 +240,79 @@ the surface.
 - Output directories are partitioned by region (512 × 512 blocks): only regions that intersect the
   map are written, so a non-square or non-aligned map produces only the regions/chunks it needs.
 
+## Library
+
+Three crates, usable on their own:
+
+| Crate | What it does |
+|---|---|
+| `merna-core` | streaming maps → world exporter and the block-for-block verifier |
+| `merna-build` | `scene.toml` → maps (rasters, vectors, rules, palette, biomes) |
+| `merna-script` | script pipeline, Rhai frontend and the WorldPainter emitter |
+
+```rust
+use merna_core::{export, verify, ExportOptions, VerifyOptions};
+
+let report = export(&ExportOptions::new("maps/my_scene", "out/my_scene"), None, None)?;
+println!("{} chunks in {:.1} s", report.chunks, report.elapsed_ms / 1000.0);
+
+let check = verify(&VerifyOptions {
+    maps: "maps/my_scene".into(),
+    world: "out/my_scene".into(),
+    reference: None, // or Some("reference/saves/my_scene".into())
+})?;
+assert!(check.ok);
+# Ok::<(), merna_core::MernaError>(())
+```
+
+Public API of `merna-core`: `export`, `verify`, `ExportOptions`, `ExportReport`, `Progress`,
+`CancelToken`, `VerifyOptions`, `VerifyReport`, `SceneMeta`, `Palette`, `PaletteDef`,
+`MernaError`, plus the building blocks `schem` (Sponge v2/v3, structure NBT, MCEdit parsing and
+writing), `png` (streaming row reader/writer), `region`, `nbt` and `tree`.
+
+`ExportOptions` is a plain struct, so a caller can set only what it needs:
+
+```rust
+let mut o = ExportOptions::new("maps/alps", "worlds/alps");
+o.threads = Some(8);
+o.compression = 9;
+o.regions = vec![(0, 0), (1, 0)];   // or o.region_range = Some(((0, 0), (3, 3)))
+o.seed = Some(42);
+o.mc_version = Some("1.21.4".into());
+o.trees = Some("mixed:6".into());
+let report = export(&o, None, None)?;
+# Ok::<(), merna_core::MernaError>(())
+```
+
+Cancellation is cooperative: pass a `CancelToken` (or a `Progress` sink) as the second/third
+argument and the export stops after the current region, leaving the regions it already wrote (rerun
+without `force` to resume). Errors are one `MernaError` string with the file or field that failed,
+so embedding code can surface it verbatim.
+
+Scripting lives in `merna-script` too — `run_file`, `Pipeline::run`, `Pipeline::simulate`,
+`Pipeline::to_toml`, `emit` — see [`docs/scripting.md`](docs/scripting.md#from-rust).
+
+## Scripting
+
+A script is a pipeline of typed steps (heights, noise, filters, materials, biomes, trees,
+structures, save, export). The same list is printed as TOML, executed by the CLI and translated to
+WorldPainter, so the three never disagree.
+
+```rhai
+let s = scene_new(#{ id: "coast", width: 512, height: 512, hoff: 64, base: 72 });
+s.noise(#{ rect: [0, 0, 512, 512], amplitude: 12, scale: 180.0, seed: 2024, octaves: 4 });
+s.filter(#{ below: 62, set_terrain: "sand" });
+s.save("out/coast");
+s.export_world(#{ out: "out/coast-world", verify: true });
+```
+
+Rhai runs in-process with operation and call-depth limits, so a script cannot hang an export, and
+seeded noise makes a build byte-for-byte reproducible. `merna script emit` writes a WorldPainter
+`wpscript` for the part of a pipeline that maps onto it (heights as a heightmap image, filters as
+`createFilter`, save and export) and lists what it had to leave behind.
+
+Full reference: [`docs/scripting.md`](docs/scripting.md).
+
 ## HTTP API
 
 `merna serve --addr 127.0.0.1:7878` starts a small threaded HTTP/1.1 server:
@@ -265,23 +329,6 @@ the surface.
 `level_template`, `no_level`, `spawn`. Each job runs on its own thread; jobs are kept in memory for
 the lifetime of the process. Errors are JSON `{"error": "..."}` with 400 (bad options/maps directory)
 or 404 (unknown job).
-
-## Library
-
-```rust
-use merna_core::{export, verify, ExportOptions, VerifyOptions};
-
-let report = export(&ExportOptions::new("maps/my_scene", "out/my_scene"), None, None)?;
-let check = verify(&VerifyOptions {
-    maps: "maps/my_scene".into(),
-    world: "out/my_scene".into(),
-    reference: None, // or Some("reference/saves/my_scene".into())
-})?;
-assert!(check.ok);
-```
-
-Public API: `export`, `verify`, `ExportOptions`, `ExportReport`, `Progress`, `CancelToken`,
-`VerifyOptions`, `VerifyReport`, `SceneMeta`, `Palette`, `PaletteDef`, `MernaError`.
 
 ## Building a scene from data
 
@@ -529,6 +576,61 @@ a 38k × 56k map from "cannot load" into a ~3-minute, ~150 MB batch job on the r
   `logical_cpus`, `threads`, and per-level timings, throughput and output bytes; time `merna export`
   for wall clock and compare against WorldPainter on the same machine.
 
+## GUI editor
+
+`merna-gui` wraps the same engine as a small WorldPainter-style world editor. It has two tabs.
+
+**World editor** — build a world from scratch, or open an existing scene folder (`--maps DIR`, **Open…**,
+or drop a folder containing `height.png` on the window) and paint it:
+
+- **New world…** — name, optional title, size (16–4096 blocks per side, 256/512/1024/2048 presets),
+  ground level (1–250 Y), surface material (grass, podzol, stone, sand, snow, gravel, mud, desert
+  sand, mesa, red sand) and biome (16 common biomes).
+- **Height** tool — Raise, Lower, Flatten (to a target height) or Smooth; brush radius 1–128 blocks,
+  strength 5–100 %, blocks per dab. Hold the button to keep building under the brush.
+- **Water** tool — Fill columns to a chosen water level, or Dry them. Lower terrain with the Height
+  tool to flood it, raise it to make islands.
+- **Material** and **Biome** tools — paint any of the 10 surface materials or any biome in the
+  scene's biome table.
+- **Trees** tool — paint trees (oak, birch, spruce or the eraser) straight onto the terrain with the
+  brush; the painted layer is saved as `trees.png` next to the other rasters. Painted trees are
+  planted on any material and take precedence over the exporter's `--trees` scatter.
+- **Viewport** — left button paints, right/middle drag pans, wheel or pinch zooms around the cursor,
+  **Fit view** resets. The live preview is shaded (hillshade, material colour, water depth, biome
+  tint); the readout in the bottom-left shows zoom, x/z, height, water, material and biome under the
+  cursor.
+- **3D view** (History & view) — a read-only orbit preview of the painted terrain and water drawn as
+  flat-shaded blocks: one top face per cell plus only the exposed side faces (hidden-face culling)
+  that face the camera (backface culling), with painted trees shown as a trunk and canopy cube.
+  Drag to rotate, wheel/pinch to zoom, double-click or `R` resets the camera (**Reset camera** does
+  the same). Switching back to the 2D viewport resumes painting; edits show up in 3D immediately.
+- **Undo / Redo** — buttons or Ctrl+Z, Ctrl+Shift+Z, Ctrl+Y (up to 32 steps, fewer on very large maps
+  to keep memory bounded).
+- **Save / Save as…** — write the scene back out as `height.png`, `water.png`, `materials.png`,
+  `biomes.png` (plus `trees.png` when trees are painted) and `meta.json`. When saving into an existing scene folder, rasters that did not change
+  are left untouched and `meta.js` is kept (the exporter reads `meta.json` first).
+- **Export world** — stages the edited world in a scratch folder and runs the same streaming exporter
+  as the CLI. The output folder defaults to `%APPDATA%\.minecraft\saves\<name>` when Minecraft is
+  installed (**Minecraft saves** resets it), **Verify after export** checks the written world
+  block-for-block, **Verify only** re-checks the last export, and **Open folder** opens the output in
+  Explorer.
+
+![the merna world editor](docs/gui-editor.png)
+
+![the New world dialog](docs/gui-new-world.png)
+
+**Export a maps folder** — the classic front end for an existing scene: pick a maps folder (type it,
+**Browse…**, or drop it on the window) and the scene summary and shaded preview load immediately.
+Choose the output world folder, set threads, compression, seed, level name and an optional
+WorldPainter reference world, then press **Export world**. The bottom bar shows live progress
+(`regions 18/64 · 18432 chunks · 72.1 MB`) with **Cancel** (stops after the current region), then the
+export report and — when **Verify after export** is ticked or a reference is set — the verification
+result. **Verify only** checks an existing world.
+
+![merna-gui after an export and reference verification](docs/gui.png)
+
+![merna-gui during a 4096x4096 export](docs/gui-progress.png)
+
 ## Repository
 
 <p align="left">
@@ -539,6 +641,8 @@ a 38k × 56k map from "cannot load" into a ~3-minute, ~150 MB batch job on the r
 - Workspace:
   - `crates/merna-core` — the streaming exporter library (PNG maps + metadata → Anvil world);
   - `crates/merna-build` — data → maps: GeoTIFF/vector ingestion, hydrology, rules, tiled builder;
+  - `crates/merna-script` — scene pipelines: Rhai frontend, canonical TOML and the WorldPainter
+    (`wpscript`) emitter;
   - `crates/merna-cli` — command line tool and HTTP API;
   - `crates/merna-gui` — egui/eframe desktop world editor and exporter.
 - Icons: `docs/mernaicontext.png` (wordmark) and `docs/mernaiconnotext.png` (mark).
