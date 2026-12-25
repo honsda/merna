@@ -292,3 +292,135 @@ fn tree_scatter_exports_deterministically_and_verifies() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn custom_models_export_and_verify() {
+    use merna_core::nbt;
+    use merna_core::palette::parse_block;
+    use merna_core::region::read_region_raw;
+    use merna_core::schem::{self, Blueprint, SchemBlock};
+    use merna_core::verify::ChunkView;
+
+    let root = scratch("models");
+    let maps = root.join("maps");
+    make_scene(&maps, "models", 32, 32);
+    let n = 32 * 32;
+    // Flat dry grass, top solid block at world Y 64.
+    write_png(
+        &maps.join("height.png"),
+        32,
+        32,
+        &vec![(64 + HOFF) as u8; n],
+    );
+    write_png(&maps.join("water.png"), 32, 32, &vec![0u8; n]);
+    write_png(&maps.join("materials.png"), 32, 32, &vec![0u8; n]);
+
+    // Two models on disk, in the normalised Sponge v3 form the GUI writes.
+    fs::create_dir_all(maps.join("schematics")).unwrap();
+    let post = Blueprint {
+        name: "post".into(),
+        size: [1, 2, 1],
+        palette: vec![parse_block("minecraft:gold_block").unwrap()],
+        blocks: vec![
+            SchemBlock {
+                x: 0,
+                y: 0,
+                z: 0,
+                block: 0,
+            },
+            SchemBlock {
+                x: 0,
+                y: 1,
+                z: 0,
+                block: 0,
+            },
+        ],
+    };
+    schem::write_sponge(&maps.join("schematics/post.schem"), &post).unwrap();
+    let cairn = Blueprint {
+        name: "cairn".into(),
+        size: [2, 1, 2],
+        palette: vec![parse_block("minecraft:diamond_block").unwrap()],
+        blocks: vec![
+            SchemBlock {
+                x: 0,
+                y: 0,
+                z: 0,
+                block: 0,
+            },
+            SchemBlock {
+                x: 1,
+                y: 0,
+                z: 1,
+                block: 0,
+            },
+        ],
+    };
+    schem::write_sponge(&maps.join("schematics/cairn.schem"), &cairn).unwrap();
+
+    // Painted tree layer: code 5 = the first schematic (a `kind: "tree"` model).
+    let mut trees = vec![0u8; n];
+    trees[20 * 32 + 20] = 5;
+    write_png(&maps.join("trees.png"), 32, 32, &trees);
+
+    // Extend meta.json with the custom-model fields.
+    let mut meta: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(maps.join("meta.json")).unwrap()).unwrap();
+    meta["tree_style"] = serde_json::json!({"trunk": 7, "canopy": 3});
+    meta["schematics"] = serde_json::json!([
+        {"key": "cairn", "file": "schematics/cairn.schem", "kind": "tree"},
+        {"key": "post", "file": "schematics/post.schem", "kind": "structure"}
+    ]);
+    meta["structures"] = serde_json::json!([{"key": "post", "x": 8, "z": 8, "offset": 1}]);
+    fs::write(
+        maps.join("meta.json"),
+        serde_json::to_string_pretty(&meta).unwrap(),
+    )
+    .unwrap();
+
+    let out = root.join("world");
+    export(&ExportOptions::new(&maps, &out), None, None).unwrap();
+    // Verification accepts the stamped decoration above the surface.
+    check_world(&maps, &out);
+
+    // Read every chunk back and check the model blocks landed where they belong.
+    let mut dec = libdeflater::Decompressor::new();
+    let mut post_found = false;
+    let mut cairn_found = false;
+    for raw in read_region_raw(&out.join("region/r.0.0.mca")).unwrap() {
+        let mut cap = 64 * 1024usize;
+        let bytes = loop {
+            let mut buf = vec![0u8; cap];
+            match dec.zlib_decompress(&raw.payload, &mut buf) {
+                Ok(len) => {
+                    buf.truncate(len);
+                    break buf;
+                }
+                Err(libdeflater::DecompressionError::InsufficientSpace) if cap < 64 << 20 => {
+                    cap *= 2
+                }
+                Err(e) => panic!("zlib: {e}"),
+            }
+        };
+        let cv = ChunkView::from_nbt(&nbt::read_compound(&bytes).unwrap()).unwrap();
+        let (cx, cz) = ((raw.local_index & 31) as i32, (raw.local_index >> 5) as i32);
+        if (cx, cz) == (0, 0) {
+            // Structure `post`: bottom-centre at (8, 8), offset +1 -> blocks at Y 66 and 67.
+            assert_eq!(cv.block(8, 66, 8), "minecraft:gold_block");
+            assert_eq!(cv.block(8, 67, 8), "minecraft:gold_block");
+            assert_eq!(cv.block(8, 68, 8), "minecraft:air");
+            post_found = true;
+        }
+        if (cx, cz) == (1, 1) {
+            // Painted `cairn` tree at world (20, 20): 2x1x2, bottom-centre -> local (3, 65, 3)
+            // and (4, 65, 4) inside chunk (1, 1).
+            assert_eq!(cv.block(3, 65, 3), "minecraft:diamond_block");
+            assert_eq!(cv.block(4, 65, 4), "minecraft:diamond_block");
+            assert_eq!(cv.block(3, 66, 3), "minecraft:air");
+            cairn_found = true;
+        }
+    }
+    assert!(post_found && cairn_found, "expected chunks were not exported");
+
+    let _ = fs::remove_dir_all(&root);
+}

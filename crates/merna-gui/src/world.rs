@@ -4,7 +4,10 @@
 //! memory ([`WorldMap`]), lets the user paint them, and writes them back out as a normal scene
 //! directory (four grayscale PNGs + `meta.json`) that `merna-core` can export or verify.
 
+use merna_core::meta::{SchematicDef, StructureDef};
 use merna_core::png::{write_gray_png, RowReader};
+use merna_core::schem::{self, Blueprint};
+use merna_core::tree::TreeStyle;
 use merna_core::SceneMeta;
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -63,6 +66,20 @@ pub struct BiomeRow {
     pub name: String,
 }
 
+/// A custom model (schematic) loaded from the scene folder.
+#[derive(Debug, Clone)]
+pub struct SchematicEntry {
+    pub def: SchematicDef,
+    pub bp: Blueprint,
+}
+
+impl SchematicEntry {
+    /// `tree` models are painted from `trees.png`; anything else is a structure.
+    pub fn is_tree(&self) -> bool {
+        !self.def.kind.eq_ignore_ascii_case("structure")
+    }
+}
+
 /// In-memory copy of a scene. `heights` and `water` are world Y values (PNG value - `hoff`);
 /// `mat` indexes the terrain material table and `biome` indexes `biomes`.
 #[derive(Debug, Clone)]
@@ -78,8 +95,17 @@ pub struct WorldMap {
     pub water: Vec<f32>,
     pub mat: Vec<u8>,
     pub biome: Vec<u8>,
-    /// Painted trees per column: 0 none, 1 oak, 2 birch, 3 spruce, 4 mixed.
+    /// Painted trees per column: 0 none, 1 oak, 2 birch, 3 spruce, 4 mixed,
+    /// `5 + i` = the `i`-th tree model in [`WorldMap::schematics`].
     pub tree: Vec<u8>,
+    /// Shape overrides for the built-in trees (0 = automatic).
+    pub tree_style: TreeStyle,
+    /// Custom schematic models used as trees and structures.
+    pub schematics: Vec<SchematicEntry>,
+    /// Stamped structure placements (bottom-centre on the terrain).
+    pub structures: Vec<StructureDef>,
+    /// Directory the scene was loaded from (used to keep schematic files in place on save).
+    pub source_dir: Option<PathBuf>,
 }
 
 impl WorldMap {
@@ -133,6 +159,10 @@ impl WorldMap {
             mat: vec![mat; n],
             biome: vec![biome; n],
             tree: vec![0; n],
+            tree_style: TreeStyle::default(),
+            schematics: Vec::new(),
+            structures: Vec::new(),
+            source_dir: None,
         }
     }
 
@@ -185,6 +215,9 @@ impl WorldMap {
                     terrain: DEFAULT_TERRAIN.iter().map(|s| s.to_string()).collect(),
                     biomes: Vec::new(),
                     palette: Vec::new(),
+                    tree_style: TreeStyle::default(),
+                    schematics: Vec::new(),
+                    structures: Vec::new(),
                     extra: serde_json::Value::Null,
                 }
             }
@@ -272,6 +305,20 @@ impl WorldMap {
             }
         }
 
+        // Custom models: a file that fails to parse is kept in the list (with an empty blueprint)
+        // so saving the scene never drops the reference.
+        let mut schematics = Vec::with_capacity(meta.schematics.len());
+        for def in &meta.schematics {
+            let bp = match def.resolve(dir) {
+                Ok(path) => schem::load(&path).unwrap_or_default(),
+                Err(_) => Blueprint::default(),
+            };
+            schematics.push(SchematicEntry {
+                def: def.clone(),
+                bp,
+            });
+        }
+
         Ok(WorldMap {
             id: meta.id,
             title: meta.title,
@@ -285,6 +332,10 @@ impl WorldMap {
             mat,
             biome,
             tree,
+            tree_style: meta.tree_style,
+            schematics,
+            structures: meta.structures,
+            source_dir: Some(dir.to_path_buf()),
         })
     }
 
@@ -367,6 +418,12 @@ impl WorldMap {
             .iter()
             .map(|b| json!({"key": b.key, "id": b.id, "name": b.name}))
             .collect();
+        let schematics = self.write_schematics(dir)?;
+        let structures: Vec<serde_json::Value> = self
+            .structures
+            .iter()
+            .map(|s| json!({"key": s.key, "x": s.x, "z": s.z, "offset": s.offset}))
+            .collect();
         let meta = json!({
             "id": self.id,
             "title": self.title,
@@ -377,12 +434,85 @@ impl WorldMap {
             "terrain": terrain,
             "mats": mats,
             "biomes": biomes,
+            "tree_style": {"trunk": self.tree_style.trunk, "canopy": self.tree_style.canopy},
+            "schematics": schematics,
+            "structures": structures,
         });
         let text = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
         std::fs::write(dir.join("meta.json"), text)
             .map_err(|e| format!("cannot write {}: {e}", dir.join("meta.json").display()))?;
         Ok(())
     }
+
+    /// Store the scene's custom models under `dir/schematics` and return the `meta.schematics`
+    /// entries. Models imported from elsewhere are normalised to Sponge `.schem` v3 so the scene
+    /// folder is self-contained; saving back into the folder the scene came from leaves the
+    /// existing files untouched.
+    fn write_schematics(&self, dir: &Path) -> Result<Vec<serde_json::Value>, String> {
+        let same_dir = self.source_dir.as_deref() == Some(dir);
+        let mut used = std::collections::HashSet::new();
+        let mut out = Vec::with_capacity(self.schematics.len());
+        for (i, entry) in self.schematics.iter().enumerate() {
+            let mut def = entry.def.clone();
+            let rel = def.file.clone();
+            let target = dir.join(&rel);
+            let present = !rel.is_empty() && target.is_file();
+            if !same_dir || !present {
+                let stem = unique_slug(&def.label(), i, &mut used);
+                let rel = format!("schematics/{stem}.schem");
+                let path = dir.join(&rel);
+                if entry.bp.size.iter().all(|&s| s > 0) && !entry.bp.blocks.is_empty() {
+                    schem::write_sponge(&path, &entry.bp)?;
+                    def.file = rel;
+                } else if let Some(src) = &self.source_dir {
+                    // Unparseable model: carry the original bytes instead of an empty file.
+                    let from = def.resolve(src)?;
+                    if from.is_file() {
+                        if let Some(parent) = path.parent() {
+                            std::fs::create_dir_all(parent)
+                                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+                        }
+                        std::fs::copy(&from, &path).map_err(|e| {
+                            format!("cannot copy {} to {}: {e}", from.display(), path.display())
+                        })?;
+                        def.file = rel;
+                    }
+                }
+            }
+            out.push(json!({"key": def.key, "file": def.file, "kind": def.kind}));
+        }
+        Ok(out)
+    }
+}
+
+/// Filesystem-safe unique name for a schematic file.
+fn unique_slug(label: &str, index: usize, used: &mut std::collections::HashSet<String>) -> String {
+    let mut slug: String = label
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    while slug.starts_with('_') {
+        slug.remove(0);
+    }
+    while slug.ends_with('_') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        slug = format!("model-{index}");
+    }
+    let mut name = slug.clone();
+    let mut n = 2;
+    while !used.insert(name.clone()) {
+        name = format!("{slug}-{n}");
+        n += 1;
+    }
+    name
 }
 
 /// True when `path` already holds exactly the pixels `want` (used to skip rewriting unchanged
@@ -469,6 +599,93 @@ pub fn material_color(mat: u8, y: i32) -> [f32; 3] {
         }
         9 => [0.74, 0.40, 0.13], // red sand
         _ => [0.50, 0.50, 0.50],
+    }
+}
+
+/// Approximate colour of a schematic block state (`minecraft:oak_log[axis=y]`, ...).
+pub fn block_color(name: &str) -> [f32; 3] {
+    let base = name
+        .split('[')
+        .next()
+        .unwrap_or(name)
+        .trim()
+        .trim_start_matches("minecraft:");
+    let n = base.to_ascii_lowercase();
+    let n = n.as_str();
+    if n.ends_with("_log") || n.ends_with("_wood") || n.ends_with("_stem") || n == "log" {
+        let t = if n.starts_with("birch") {
+            [0.78, 0.74, 0.62]
+        } else if n.starts_with("spruce") || n.starts_with("dark_oak") {
+            [0.30, 0.22, 0.15]
+        } else if n.starts_with("jungle") {
+            [0.45, 0.33, 0.20]
+        } else if n.starts_with("acacia") {
+            [0.55, 0.38, 0.22]
+        } else {
+            [0.44, 0.33, 0.20]
+        };
+        t
+    } else if n.ends_with("_leaves") || n.ends_with("_wart_block") {
+        if n.starts_with("birch") {
+            [0.55, 0.68, 0.40]
+        } else if n.starts_with("spruce") || n.starts_with("dark_oak") {
+            [0.18, 0.36, 0.24]
+        } else if n.starts_with("jungle") {
+            [0.24, 0.55, 0.22]
+        } else if n.starts_with("acacia") {
+            [0.42, 0.55, 0.24]
+        } else {
+            [0.30, 0.55, 0.26]
+        }
+    } else if n.ends_with("_planks")
+        || n.ends_with("_stairs")
+        || n.ends_with("_slab")
+        || n.ends_with("_fence")
+        || n == "planks"
+    {
+        if n.starts_with("birch") {
+            [0.78, 0.72, 0.55]
+        } else if n.starts_with("spruce") || n.starts_with("dark_oak") {
+            [0.40, 0.28, 0.16]
+        } else {
+            [0.62, 0.47, 0.28]
+        }
+    } else if n.contains("cobble") || n == "stone" || n.ends_with("stone") || n == "andesite" {
+        [0.52, 0.52, 0.53]
+    } else if n.contains("stone_brick") || n.contains("brick") || n == "bricks" {
+        [0.58, 0.40, 0.35]
+    } else if n.contains("sand") {
+        [0.83, 0.78, 0.60]
+    } else if n.contains("terracotta") {
+        [0.66, 0.42, 0.30]
+    } else if n.contains("water") || n.contains("ice") {
+        [0.32, 0.52, 0.82]
+    } else if n.contains("glass") {
+        [0.70, 0.82, 0.88]
+    } else if n.contains("snow") {
+        [0.94, 0.96, 0.98]
+    } else if n.contains("gold") {
+        [0.92, 0.76, 0.26]
+    } else if n.contains("iron") || n.contains("copper") {
+        [0.74, 0.72, 0.68]
+    } else if n.contains("grass") || n.contains("moss") {
+        [0.42, 0.63, 0.27]
+    } else if n.contains("dirt") || n.contains("podzol") || n.contains("mud") {
+        [0.44, 0.32, 0.20]
+    } else if n.contains("white_") {
+        [0.92, 0.92, 0.92]
+    } else if n.contains("black_") {
+        [0.12, 0.12, 0.13]
+    } else if n.contains("red_") {
+        [0.64, 0.22, 0.20]
+    } else if n.contains("blue_") {
+        [0.22, 0.32, 0.66]
+    } else if n.contains("green_") {
+        [0.34, 0.52, 0.24]
+    } else if n.contains("yellow_") {
+        [0.86, 0.78, 0.30]
+    } else {
+        [0.55, 0.55, 0.57]
     }
 }
 
@@ -609,6 +826,54 @@ mod tests {
         cleared.save(&dir).unwrap();
         let again = WorldMap::load(&dir).unwrap();
         assert!(again.tree.iter().all(|&t| t == 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schematics_structures_and_tree_style_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("merna_world_schem_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut w = WorldMap::new_flat("t", "Test", 8, 8, 64, 0, 0);
+        w.tree_style.trunk = 6;
+        w.tree_style.canopy = 3;
+        w.schematics.push(SchematicEntry {
+            def: SchematicDef {
+                key: "hut".into(),
+                file: "schematics/hut.schem".into(),
+                kind: "structure".into(),
+            },
+            bp: Blueprint {
+                name: "hut".into(),
+                size: [2, 2, 2],
+                palette: vec![merna_core::palette::parse_block("minecraft:oak_planks").unwrap()],
+                blocks: vec![schem::SchemBlock {
+                    x: 0,
+                    y: 0,
+                    z: 0,
+                    block: 0,
+                }],
+            },
+        });
+        w.structures.push(StructureDef {
+            key: "hut".into(),
+            x: 3,
+            z: 4,
+            offset: 1,
+        });
+        w.save(&dir).unwrap();
+        assert!(dir.join("schematics").join("hut.schem").is_file());
+
+        let back = WorldMap::load(&dir).unwrap();
+        assert_eq!(back.tree_style.trunk, 6);
+        assert_eq!(back.tree_style.canopy, 3);
+        assert_eq!(back.schematics.len(), 1);
+        assert_eq!(back.schematics[0].def.key, "hut");
+        assert!(!back.schematics[0].is_tree());
+        assert_eq!(back.schematics[0].bp.size, [2, 2, 2]);
+        assert_eq!(back.schematics[0].bp.blocks.len(), 1);
+        assert_eq!(back.structures.len(), 1);
+        assert_eq!(back.structures[0].key, "hut");
+        assert_eq!((back.structures[0].x, back.structures[0].z), (3, 4));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -5,12 +5,13 @@
 
 use crate::chunk::{build_chunk_nbt, ChunkColumns, ChunkScratch};
 use crate::level::{patch_level_dat, LevelPatch, DEFAULT_LEVEL_TEMPLATE};
-use crate::meta::SceneMeta;
+use crate::meta::{SceneMeta, SchematicDef, StructureDef};
 use crate::palette::Palette;
 use crate::png::RowReader;
 use crate::region::write_region;
+use crate::schem::{self, Blueprint};
 use crate::terrain::{majority_biome_id, mesa_offset, BiomeTable, MAT_MESA};
-use crate::tree::{self, TreeKind, TreeSpec, TREE_DY};
+use crate::tree::{self, TreeKind, TreeSpec, TreeStyle, DECO_DY};
 use crate::MernaError;
 use libdeflater::{CompressionError, CompressionLvl, Compressor};
 use rayon::prelude::*;
@@ -279,6 +280,82 @@ fn fill_columns(
     }
 }
 
+/// A loaded schematic with its palette blocks interned into the export block table.
+struct DecoModel {
+    bp: Blueprint,
+    ids: Vec<u16>,
+}
+
+impl DecoModel {
+    /// Stamp the model with its bottom-centre at `(x, base, z)` into the chunk overlay.
+    fn stamp(&self, cols: &mut ChunkColumns, x0: i32, z0: i32, x: i32, base: i32, z: i32) {
+        schem::place(&self.bp, x, base, z, |bx, by, bz, local| {
+            let tx = bx - x0;
+            let tz = bz - z0;
+            if !(0..16).contains(&tx) || !(0..16).contains(&tz) {
+                return;
+            }
+            let ci = (tz * 16 + tx) as usize;
+            let surface = cols.h[ci].max(cols.w[ci]);
+            let d = by - surface - 1;
+            if (0..DECO_DY as i32).contains(&d) {
+                cols.deco[ci * DECO_DY + d as usize] = self.ids[local as usize];
+                cols.deco_top = cols.deco_top.max(by);
+            }
+        });
+    }
+}
+
+/// Custom-tree models (parallel to `meta.schematics`), structure models and their placements.
+struct Deco {
+    trees: Vec<Option<DecoModel>>,
+    structures: Vec<(SchematicDef, DecoModel)>,
+    placements: Vec<StructureDef>,
+    /// How far outside a chunk a stamped model can reach (blocks).
+    radius: i32,
+}
+
+impl Deco {
+    fn structure(&self, key: &str) -> Option<&DecoModel> {
+        self.structures
+            .iter()
+            .find(|(def, _)| def.key == key || def.label() == key)
+            .map(|(_, model)| model)
+    }
+}
+
+/// Parse every `meta.schematics` file and intern its blocks into `pal`.
+fn load_deco(meta: &SceneMeta, dir: &Path, pal: &mut Palette) -> Result<Deco, String> {
+    let mut trees = Vec::with_capacity(meta.schematics.len());
+    let mut structures = Vec::new();
+    let mut radius = 0i32;
+    for def in &meta.schematics {
+        let path = def.resolve(dir)?;
+        let bp = schem::load(&path)?;
+        let mut ids = Vec::with_capacity(bp.palette.len());
+        for block in &bp.palette {
+            let id = pal
+                .add(block.clone())
+                .map_err(|e| format!("{}: {e}", def.label()))?;
+            ids.push(id);
+        }
+        radius = radius.max(bp.size[0] / 2 + 1).max(bp.size[2] / 2 + 1);
+        let model = DecoModel { bp, ids };
+        if def.kind.eq_ignore_ascii_case("structure") {
+            trees.push(None);
+            structures.push((def.clone(), model));
+        } else {
+            trees.push(Some(model));
+        }
+    }
+    Ok(Deco {
+        trees,
+        structures,
+        placements: meta.structures.clone(),
+        radius,
+    })
+}
+
 /// Write the tree overlay into `cols` for chunk `(cx, cz)`.
 ///
 /// A painted column (`trees.png`, code 1..=4) always gets its tree. Other columns use the optional
@@ -295,8 +372,10 @@ fn fill_trees(
     hoff: i32,
     seed: u64,
     spec: Option<TreeSpec>,
+    style: TreeStyle,
+    deco: &Deco,
 ) {
-    cols.deco = [0; 256 * TREE_DY];
+    cols.deco = [0; 256 * DECO_DY];
     cols.deco_top = i32::MIN;
     let width = band.width as i32;
     let height = band.height as i32;
@@ -317,7 +396,7 @@ fn fill_trees(
             band.t[i],
         ))
     };
-    let r = tree::TREE_RADIUS;
+    let r = tree::TREE_RADIUS.max(deco.radius);
     for rz in z0 - r..=z0 + 15 + r {
         for rx in x0 - r..=x0 + 15 + r {
             let Some((h, w, mat, painted)) = read(rx, rz) else {
@@ -338,7 +417,17 @@ fn fill_trees(
                 continue;
             }
             let tree = if let Some(kind) = TreeKind::from_code(painted) {
-                Some(tree::painted(kind, seed, rx, rz))
+                Some(tree::painted(kind, seed, rx, rz, style))
+            } else if painted >= 5 {
+                // Painted schematic tree: code 5 + index into `meta.schematics`.
+                if let Some(model) = deco
+                    .trees
+                    .get((painted - 5) as usize)
+                    .and_then(|m| m.as_ref())
+                {
+                    model.stamp(cols, x0, z0, rx, h + 1, rz);
+                }
+                None
             } else {
                 spec.and_then(|s| s.tree_at(seed, rx, rz, h, mat, w > h, slope))
             };
@@ -354,8 +443,8 @@ fn fill_trees(
                 let ci = (tz * 16 + tx) as usize;
                 let surface = cols.h[ci].max(cols.w[ci]);
                 let d = by - surface - 1;
-                if (0..TREE_DY as i32).contains(&d) {
-                    cols.deco[ci * TREE_DY + d as usize] = id;
+                if (0..DECO_DY as i32).contains(&d) {
+                    cols.deco[ci * DECO_DY + d as usize] = id;
                     cols.deco_top = cols.deco_top.max(by);
                 }
             });
@@ -363,9 +452,53 @@ fn fill_trees(
     }
 }
 
+/// Stamp every structure placement that can reach chunk `(cx, cz)`.
+fn fill_structures(cols: &mut ChunkColumns, cx: i32, cz: i32, band: &Band, hoff: i32, deco: &Deco) {
+    if deco.structures.is_empty() || deco.placements.is_empty() {
+        return;
+    }
+    let width = band.width as i32;
+    let height = band.height as i32;
+    let band_z0 = band.row0 as i32;
+    let band_z1 = band_z0 + band.rows as i32 - 1;
+    let read = |wx: i32, wz: i32| -> Option<(i32, i32)> {
+        if wx < 0 || wz < 0 || wx >= width || wz >= height {
+            return None;
+        }
+        let wz = wz.clamp(band_z0, band_z1);
+        let i = (wz - band_z0) as usize * band.width as usize + wx as usize;
+        Some((band.h[i] as i32 - hoff, band.w[i] as i32 - hoff))
+    };
+    let x0 = cx * 16;
+    let z0 = cz * 16;
+    for p in &deco.placements {
+        let Some(model) = deco.structure(&p.key) else {
+            continue;
+        };
+        let hw = model.bp.size[0] / 2 + 1;
+        let hl = model.bp.size[2] / 2 + 1;
+        if p.x + hw < x0 || p.x - hw > x0 + 15 || p.z + hl < z0 || p.z - hl > z0 + 15 {
+            continue;
+        }
+        let Some((h, w)) = read(p.x, p.z) else {
+            continue;
+        };
+        model.stamp(cols, x0, z0, p.x, h.max(w) + 1 + p.offset, p.z);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn empty_deco() -> Deco {
+        Deco {
+            trees: Vec::new(),
+            structures: Vec::new(),
+            placements: Vec::new(),
+            radius: 0,
+        }
+    }
 
     #[test]
     fn fill_trees_scatters_deterministically_over_grass() {
@@ -383,14 +516,35 @@ mod tests {
             cols
         };
         let spec = tree::parse("oak:100").unwrap().unwrap();
+        let deco = empty_deco();
         let mut cols = baseline();
-        fill_trees(&mut cols, 0, 0, &band, 64, 1, Some(spec));
+        fill_trees(
+            &mut cols,
+            0,
+            0,
+            &band,
+            64,
+            1,
+            Some(spec),
+            TreeStyle::default(),
+            &deco,
+        );
         assert!(cols.deco.iter().any(|&b| b != 0));
         assert!(cols.deco_top > 64);
 
         // The same terrain and seed produce the same overlay.
         let mut again = baseline();
-        fill_trees(&mut again, 0, 0, &band, 64, 1, Some(spec));
+        fill_trees(
+            &mut again,
+            0,
+            0,
+            &band,
+            64,
+            1,
+            Some(spec),
+            TreeStyle::default(),
+            &deco,
+        );
         assert_eq!(cols.deco, again.deco);
 
         // A painted column plants even without a spec (and on any material).
@@ -398,18 +552,96 @@ mod tests {
         painted.t = vec![0; 256];
         painted.t[5 * 16 + 5] = TreeKind::Spruce.code();
         let mut cols = baseline();
-        fill_trees(&mut cols, 0, 0, &painted, 64, 1, None);
+        fill_trees(
+            &mut cols,
+            0,
+            0,
+            &painted,
+            64,
+            1,
+            None,
+            TreeStyle::default(),
+            &deco,
+        );
         assert!(cols.deco.iter().any(|&b| b == crate::terrain::B_SPRUCE_LOG));
         // Nothing is scattered away from the painted root: every block sits over its column.
         for tz in 0..16usize {
             for tx in 0..16usize {
                 if (tx as i32 - 5).abs() > 2 || (tz as i32 - 5).abs() > 2 {
                     let ci = tz * 16 + tx;
-                    let col = &cols.deco[ci * TREE_DY..(ci + 1) * TREE_DY];
+                    let col = &cols.deco[ci * DECO_DY..(ci + 1) * DECO_DY];
                     assert!(col.iter().all(|&b| b == 0), "stray tree at {tx},{tz}");
                 }
             }
         }
+    }
+
+    #[test]
+    fn fill_structures_stamps_on_the_surface_with_offset() {
+        use crate::palette::parse_block;
+        use crate::schem::{Blueprint, SchemBlock};
+        let mut band = Band::new(16, 16);
+        band.rows = 16;
+        band.h = vec![128; 256]; // world Y 64 with hoff 64
+        band.w = vec![64; 256]; // world Y 0 (dry)
+        band.m = vec![0; 256];
+        band.t = vec![0; 256];
+        let bp = Blueprint {
+            name: "hut".into(),
+            size: [3, 2, 3],
+            palette: vec![parse_block("minecraft:oak_planks").unwrap()],
+            blocks: vec![
+                SchemBlock {
+                    x: 0,
+                    y: 0,
+                    z: 0,
+                    block: 0,
+                },
+                SchemBlock {
+                    x: 2,
+                    y: 1,
+                    z: 2,
+                    block: 0,
+                },
+            ],
+        };
+        let def = SchematicDef {
+            key: "hut".into(),
+            file: "schematics/hut.schem".into(),
+            kind: "structure".into(),
+        };
+        let deco = Deco {
+            trees: vec![None],
+            structures: vec![(def, DecoModel { bp, ids: vec![42] })],
+            placements: vec![StructureDef {
+                key: "hut".into(),
+                x: 8,
+                z: 8,
+                offset: 1,
+            }],
+            radius: 2,
+        };
+        let baseline = || {
+            let mut cols = ChunkColumns::default();
+            cols.h = [64; 256];
+            cols.w = [0; 256];
+            cols.depth = [4; 256];
+            cols
+        };
+
+        let mut cols = baseline();
+        fill_structures(&mut cols, 0, 0, &band, 64, &deco);
+        // Bottom-centre: ox = 8 - 1 = 7, oz = 7; first block at max(h, w) + 1 + offset = 66.
+        // dy = 66 - 64 - 1 = 1.
+        assert_eq!(cols.deco[(7 * 16 + 7) * DECO_DY + 1], 42);
+        // Local (2, 1, 2) -> world (9, 67, 9): dy = 2.
+        assert_eq!(cols.deco[(9 * 16 + 9) * DECO_DY + 2], 42);
+        assert_eq!(cols.deco_top, 67);
+
+        // A chunk that the model does not overlap is left untouched.
+        let mut other = baseline();
+        fill_structures(&mut other, 1, 0, &band, 64, &deco);
+        assert!(other.deco.iter().all(|&b| b == 0));
     }
 }
 
@@ -426,6 +658,8 @@ fn build_region(
     now_secs: u32,
     seed: u64,
     trees: Option<TreeSpec>,
+    style: TreeStyle,
+    deco: &Deco,
     out: &Path,
 ) -> Result<(usize, u64, u64, u64), MernaError> {
     let mut list: Vec<(u16, i32, i32)> = Vec::with_capacity(1024);
@@ -455,7 +689,8 @@ fn build_region(
             let mut out = Vec::with_capacity(slice.len());
             for &(li, cx, cz) in slice {
                 fill_columns(&mut w.cols, cx, cz, band, hoff, biomes, pal);
-                fill_trees(&mut w.cols, cx, cz, band, hoff, seed, trees);
+                fill_trees(&mut w.cols, cx, cz, band, hoff, seed, trees, style, deco);
+                fill_structures(&mut w.cols, cx, cz, band, hoff, deco);
                 build_chunk_nbt(cx, cz, &w.cols, biomes, pal, &mut w.cscratch, &mut w.nbt);
                 let raw_len = w.nbt.len() as u64;
                 let clen = w.compress();
@@ -528,7 +763,8 @@ pub fn export(
     }
 
     let biomes = BiomeTable::from_meta(&meta);
-    let pal = Palette::from_meta(&meta).map_err(MernaError::msg)?;
+    let mut pal = Palette::from_meta(&meta).map_err(MernaError::msg)?;
+    let deco = load_deco(&meta, &opts.maps, &mut pal).map_err(MernaError::msg)?;
     let threads = opts.threads.filter(|&t| t > 0).unwrap_or_else(|| {
         std::thread::available_parallelism()
             .map(|n| n.get())
@@ -719,6 +955,8 @@ pub fn export(
                         now_secs,
                         seed as u64,
                         trees,
+                        meta.tree_style,
+                        &deco,
                         &opts.out,
                     )
                 })?;

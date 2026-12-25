@@ -6,10 +6,12 @@
 //! scene directory (four PNGs + meta.json) in a scratch folder and runs the same streaming
 //! `merna_core::export` the CLI uses.
 
+use crate::brush::{self, Builtin, Mask};
 use crate::view3d::Camera3d;
 use crate::world::{self, WorldMap};
 use crate::{JobKind, MernaApp, Outcome, GREEN, MUTED, RED};
 use eframe::egui::{self, Color32, RichText};
+use merna_core::meta::StructureDef;
 use merna_core::{CancelToken, Progress};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
@@ -36,6 +38,16 @@ pub enum Tool {
     Material,
     Biome,
     Tree,
+    Structure,
+}
+
+/// Active brush pattern. Custom masks index [`Editor::brushes`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Pattern {
+    Round,
+    Square,
+    Diamond,
+    Custom(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -59,6 +71,7 @@ struct Snapshot {
     mat: Vec<u8>,
     biome: Vec<u8>,
     tree: Vec<u8>,
+    structures: Vec<StructureDef>,
 }
 
 struct StrokeState {
@@ -84,8 +97,16 @@ pub struct Editor {
     water_level: f32,
     material: usize,
     biome: usize,
-    /// Tree brush value: 0 erases, 1 oak, 2 birch, 3 spruce.
+    /// Tree brush value: 0 erases, 1..=4 built-in kinds, `5 + i` = `world.schematics[i]`.
     tree_kind: u8,
+    /// Brush pattern (built-in shape or a custom mask).
+    pattern: Pattern,
+    /// Custom masks loaded from `brushes/` folders.
+    brushes: Vec<Mask>,
+    /// Selected structure model (index into `world.schematics`).
+    structure_sel: Option<usize>,
+    /// Vertical offset for newly stamped structures.
+    structure_offset: i32,
 
     preview_tex: Option<egui::TextureHandle>,
     preview_dims: (usize, usize),
@@ -127,8 +148,12 @@ impl Editor {
             (base - 1.0).round()
         }
         .clamp(w.min_y() as f32, w.max_y() as f32);
-        let radius = ((w.width.min(w.height) as f32) / 24.0).clamp(4.0, 48.0);
+        let radius = ((w.width.min(w.height) as f32) / 24.0)
+            .clamp(4.0, 48.0)
+            .round();
         let center = egui::vec2(w_half(w.width), w_half(w.height));
+        let brushes = brush::load_dirs(&brush_dirs(saved_dir.as_deref()));
+        let structure_sel = w.schematics.iter().position(|e| !e.is_tree());
         Editor {
             world: w,
             saved_dir,
@@ -146,6 +171,10 @@ impl Editor {
             material: 0,
             biome: 0,
             tree_kind: 1,
+            pattern: Pattern::Round,
+            brushes,
+            structure_sel,
+            structure_offset: 0,
             preview_tex: None,
             preview_dims: (0, 0),
             preview_dirty: true,
@@ -183,6 +212,7 @@ impl Editor {
             mat: self.world.mat.clone(),
             biome: self.world.biome.clone(),
             tree: self.world.tree.clone(),
+            structures: self.world.structures.clone(),
         }
     }
 
@@ -192,6 +222,7 @@ impl Editor {
         self.world.mat = s.mat;
         self.world.biome = s.biome;
         self.world.tree = s.tree;
+        self.world.structures = s.structures;
         self.dirty = true;
         self.preview_dirty = true;
     }
@@ -244,7 +275,7 @@ impl Editor {
 
     /// Apply one brush dab centred on world position `(cx, cz)` (continuous block coordinates).
     fn apply_dab(&mut self, cx: f32, cz: f32, flatten_target: f32) {
-        let r = self.radius.max(0.5);
+        let r = self.radius.round().max(1.0);
         let strength = (self.strength_pct / 100.0).clamp(0.0, 1.0);
         let tool = self.tool;
         let height_mode = self.height_mode;
@@ -254,6 +285,14 @@ impl Editor {
         let material = self.material;
         let biome = self.biome;
         let tree_kind = self.tree_kind;
+        let pattern = self.pattern;
+        let custom: Option<(usize, usize, Vec<u8>)> = match pattern {
+            Pattern::Custom(i) => self
+                .brushes
+                .get(i)
+                .map(|m| (m.width, m.height, m.alpha.clone())),
+            _ => None,
+        };
         let w = &mut self.world;
         let (ww, wh) = (w.width as i32, w.height as i32);
         if ww == 0 || wh == 0 {
@@ -271,16 +310,52 @@ impl Editor {
         let r2 = r * r;
         let wu = w.width as usize;
         let idx = |x: i32, z: i32| -> usize { z as usize * wu + x as usize };
-        // Smooth falloff: 1 at the centre, 0 at the rim.
+        let smooth = |t: f32| t * t * (3.0 - 2.0 * t);
+        // Pattern strength at a column: 1 at the centre, 0 at the rim (or the mask's alpha).
         let falloff = |x: i32, z: i32| -> Option<f32> {
             let dx = x as f32 + 0.5 - cx;
             let dz = z as f32 + 0.5 - cz;
-            let d2 = dx * dx + dz * dz;
-            if d2 > r2 {
-                return None;
+            match pattern {
+                Pattern::Round => {
+                    let d2 = dx * dx + dz * dz;
+                    if d2 > r2 {
+                        return None;
+                    }
+                    Some(smooth(1.0 - d2.sqrt() / r))
+                }
+                Pattern::Square => {
+                    let m = dx.abs().max(dz.abs());
+                    if m > r {
+                        None
+                    } else {
+                        Some(smooth(1.0 - m / r))
+                    }
+                }
+                Pattern::Diamond => {
+                    let m = dx.abs() + dz.abs();
+                    if m > r {
+                        None
+                    } else {
+                        Some(smooth(1.0 - m / r))
+                    }
+                }
+                Pattern::Custom(_) => {
+                    let (mw, mh, ref alpha) = custom.as_ref()?;
+                    let u = (dx / r + 1.0) * 0.5;
+                    let v = (dz / r + 1.0) * 0.5;
+                    if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+                        return None;
+                    }
+                    let px = ((u * *mw as f32) as usize).min(mw.saturating_sub(1));
+                    let py = ((v * *mh as f32) as usize).min(mh.saturating_sub(1));
+                    let a = alpha[py * *mw + px];
+                    if a == 0 {
+                        None
+                    } else {
+                        Some(a as f32 / 255.0)
+                    }
+                }
             }
-            let t = 1.0 - d2.sqrt() / r;
-            Some(t * t * (3.0 - 2.0 * t))
         };
 
         match tool {
@@ -385,11 +460,112 @@ impl Editor {
                     }
                 }
             }
+            // Structures are placed once per click (see `stroke_to`), not painted per dab.
+            Tool::Structure => {}
+        }
+    }
+
+    /// Stamp the selected structure with its bottom centre on the surface under `(wx, wz)`.
+    fn place_structure(&mut self, wx: f32, wz: f32) {
+        let Some(idx) = self.structure_sel else {
+            return;
+        };
+        let Some(entry) = self.world.schematics.get(idx) else {
+            return;
+        };
+        if entry.is_tree() {
+            return;
+        }
+        let x = (wx.floor() as i32).clamp(0, self.world.width as i32 - 1);
+        let z = (wz.floor() as i32).clamp(0, self.world.height as i32 - 1);
+        self.world.structures.push(StructureDef {
+            key: entry.def.key.clone(),
+            x,
+            z,
+            offset: self.structure_offset,
+        });
+        self.dirty = true;
+        self.preview_dirty = true;
+    }
+
+    /// Import a schematic as a tree (`kind = "tree"`) or structure (`kind = "structure"`).
+    ///
+    /// The model is normalised to Sponge `.schem` v3 and written into the scene folder when one
+    /// is known; otherwise the save step writes it. Returns the new key.
+    pub fn import_schematic(&mut self, path: &Path, kind: &str) -> Result<String, String> {
+        let bp = merna_core::schem::load(path)?;
+        if bp.blocks.is_empty() {
+            return Err(format!("{} contains no blocks", path.display()));
+        }
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "model".into());
+        let mut key = stem.clone();
+        let mut n = 2;
+        while self
+            .world
+            .schematics
+            .iter()
+            .any(|e| e.def.key.eq_ignore_ascii_case(&key))
+        {
+            key = format!("{stem}-{n}");
+            n += 1;
+        }
+        let mut slug: String = key
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        if slug.is_empty() {
+            slug = "model".into();
+        }
+        let def = merna_core::meta::SchematicDef {
+            key: key.clone(),
+            file: format!("schematics/{slug}.schem"),
+            kind: kind.to_string(),
+        };
+        if let Some(dir) = self.saved_dir.clone() {
+            merna_core::schem::write_sponge(&dir.join(&def.file), &bp)?;
+        }
+        self.world
+            .schematics
+            .push(world::SchematicEntry { def, bp });
+        self.dirty = true;
+        self.preview_dirty = true;
+        Ok(key)
+    }
+
+    /// Rescan the `brushes/` folders (scene, working directory, executable folder).
+    pub fn reload_brushes(&mut self) {
+        self.brushes = brush::load_dirs(&brush_dirs(self.saved_dir.as_deref()));
+        if let Pattern::Custom(i) = self.pattern {
+            if i >= self.brushes.len() {
+                self.pattern = Pattern::Round;
+            }
         }
     }
 
     /// Continue (or begin) a stroke at world position `(wx, wz)`.
     fn stroke_to(&mut self, wx: f32, wz: f32, now: Instant) {
+        // Structures are placed once per click, not smeared along the stroke.
+        if self.tool == Tool::Structure {
+            if self.stroke.is_none() {
+                self.push_undo();
+                self.place_structure(wx, wz);
+            }
+            self.stroke = Some(StrokeState {
+                last: egui::vec2(wx, wz),
+                last_dab: now,
+                flatten_target: 0.0,
+            });
+            return;
+        }
         let Some(s) = &self.stroke else {
             self.push_undo();
             let ft = self.flatten_level;
@@ -404,7 +580,7 @@ impl Editor {
             return;
         };
         let (mut lx, mut lz, ft, last_dab) = (s.last.x, s.last.y, s.flatten_target, s.last_dab);
-        let spacing = (self.radius * 0.22).max(0.5);
+        let spacing = (self.radius.round() * 0.22).max(0.5);
         let (dx, dz) = (wx - lx, wz - lz);
         let dist = (dx * dx + dz * dz).sqrt();
         let mut did = false;
@@ -441,6 +617,24 @@ impl Editor {
 
 fn w_half(v: u32) -> f32 {
     v as f32 * 0.5
+}
+
+/// Folders scanned for custom brush masks: the scene's own `brushes/`, then the working
+/// directory and the folder next to the executable.
+fn brush_dirs(scene: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(s) = scene {
+        dirs.push(s.join("brushes"));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        dirs.push(cwd.join("brushes"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            dirs.push(parent.join("brushes"));
+        }
+    }
+    dirs
 }
 
 /// True when `a` and `b` name the same existing directory (or the same path when missing).
@@ -688,6 +882,7 @@ impl MernaApp {
         match ed.world.save(&dir) {
             Ok(()) => {
                 ed.saved_dir = Some(dir.clone());
+                ed.world.source_dir = Some(dir.clone());
                 ed.dirty = false;
                 ed.status = Some((format!("Saved scene to {}", dir.display()), false));
             }
@@ -998,13 +1193,29 @@ impl MernaApp {
                     Tool::Material => Color32::from_rgb(170, 240, 150),
                     Tool::Biome => Color32::from_rgb(225, 165, 255),
                     Tool::Tree => Color32::from_rgb(120, 220, 130),
+                    Tool::Structure => Color32::from_rgb(240, 180, 110),
                 };
-                painter.circle_filled(
-                    c,
-                    rpx,
-                    Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 24),
-                );
-                painter.circle_stroke(c, rpx, egui::Stroke::new(1.5_f32, col));
+                let fill = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 24);
+                let edge = egui::Stroke::new(1.5_f32, col);
+                match ed.pattern {
+                    Pattern::Round | Pattern::Custom(_) => {
+                        painter.circle_filled(c, rpx, fill);
+                        painter.circle_stroke(c, rpx, edge);
+                    }
+                    Pattern::Square => {
+                        let r = egui::Rect::from_center_size(c, egui::vec2(rpx * 2.0, rpx * 2.0));
+                        painter.rect_filled(r, 0.0, fill);
+                        painter.rect_stroke(r, 0.0, edge, egui::StrokeKind::Inside);
+                    }
+                    Pattern::Diamond => {
+                        let d = |dx: f32, dy: f32| c + egui::vec2(dx, dy);
+                        painter.add(egui::Shape::convex_polygon(
+                            vec![d(0.0, -rpx), d(rpx, 0.0), d(0.0, rpx), d(-rpx, 0.0)],
+                            fill,
+                            edge,
+                        ));
+                    }
+                }
                 painter.circle_stroke(
                     c,
                     rpx * 0.5,
@@ -1494,55 +1705,149 @@ fn editor_export_ui(
 
 fn editor_tools_ui(ui: &mut egui::Ui, ed: &mut Editor, _actions: &mut Vec<Act>) {
     side_title(ui, "TOOLS");
-    ui.horizontal_wrapped(|ui| {
-        ui.selectable_value(&mut ed.tool, Tool::Height, "Height")
-            .on_hover_text("Raise, lower, flatten or smooth the terrain");
-        ui.selectable_value(&mut ed.tool, Tool::Water, "Water")
-            .on_hover_text("Fill columns up to a water level, or dry them");
-        ui.selectable_value(&mut ed.tool, Tool::Material, "Material")
-            .on_hover_text("Paint the surface material");
-        ui.selectable_value(&mut ed.tool, Tool::Biome, "Biome")
-            .on_hover_text("Paint the biome");
-        ui.selectable_value(&mut ed.tool, Tool::Tree, "Trees")
-            .on_hover_text("Plant or erase trees; pick the kind below");
+    ui.spacing_mut().item_spacing = egui::vec2(3.0, 3.0);
+    egui::Grid::new("tool_grid")
+        .min_col_width(30.0)
+        .spacing([3.0, 3.0])
+        .show(ui, |ui| {
+            for (i, tool) in [
+                Tool::Height,
+                Tool::Water,
+                Tool::Material,
+                Tool::Biome,
+                Tool::Tree,
+                Tool::Structure,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                tool_button(ui, ed, tool);
+                if i % 6 == 5 {
+                    ui.end_row();
+                }
+            }
+        });
+
+    // Radius: whole blocks only, like WorldPainter's brush size.
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Radius").small().color(MUTED));
+        let mut r = ed.radius.round().clamp(1.0, 128.0) as i32;
+        if ui
+            .add(
+                egui::DragValue::new(&mut r)
+                    .range(1..=128)
+                    .speed(1.0)
+                    .suffix(" b"),
+            )
+            .changed()
+        {
+            ed.radius = r as f32;
+        }
+        ui.add(
+            egui::Slider::new(&mut ed.radius, 1.0..=128.0)
+                .integer()
+                .show_value(false),
+        );
     });
-    ui.add_space(4.0);
-    ui.label(RichText::new("Brush radius").small().color(MUTED));
-    ui.add(
-        egui::Slider::new(&mut ed.radius, 1.0..=128.0)
-            .logarithmic(true)
-            .suffix(" blocks"),
-    );
+
+    // Brush pattern grid: three built-in shapes plus every mask in `brushes/`.
+    ui.label(RichText::new("Brush pattern").small().color(MUTED));
+    let thumbs: Vec<egui::TextureId> = ed.brushes.iter_mut().map(|m| m.thumb(ui.ctx())).collect();
+    let mut pick: Option<Pattern> = None;
+    egui::Grid::new("brush_grid")
+        .min_col_width(32.0)
+        .spacing([3.0, 3.0])
+        .show(ui, |ui| {
+            let builtins = [
+                (Builtin::Round, Pattern::Round, "Round brush"),
+                (Builtin::Square, Pattern::Square, "Square brush"),
+                (Builtin::Diamond, Pattern::Diamond, "Diamond brush"),
+            ];
+            for (i, (kind, pat, tip)) in builtins.into_iter().enumerate() {
+                if pattern_cell(ui, ed.pattern == pat, tip, |p, r, c| {
+                    brush::paint_builtin(p, r, kind, c)
+                })
+                .clicked()
+                {
+                    pick = Some(pat);
+                }
+                if i == 2 {
+                    ui.end_row();
+                }
+            }
+            for (i, tex) in thumbs.iter().enumerate() {
+                let name = ed.brushes[i].name.clone();
+                if pattern_cell(ui, ed.pattern == Pattern::Custom(i), &name, |p, r, _| {
+                    p.image(
+                        *tex,
+                        r,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                })
+                .clicked()
+                {
+                    pick = Some(Pattern::Custom(i));
+                }
+                if (i + 1) % 6 == 0 {
+                    ui.end_row();
+                }
+            }
+            if ed.brushes.is_empty() {
+                ui.label(
+                    RichText::new("drop PNG/SVG masks in brushes/")
+                        .small()
+                        .color(MUTED),
+                );
+                ui.end_row();
+            }
+        });
+    if let Some(p) = pick {
+        ed.pattern = p;
+    }
+    if ui
+        .small_button("Reload brushes")
+        .on_hover_text(
+            "Rescan the scene's brushes/ folder, the working directory and the app folder",
+        )
+        .clicked()
+    {
+        ed.reload_brushes();
+    }
 
     match ed.tool {
         Tool::Height => {
             ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut ed.height_mode, HeightMode::Raise, "Raise");
-                ui.selectable_value(&mut ed.height_mode, HeightMode::Lower, "Lower");
-                ui.selectable_value(&mut ed.height_mode, HeightMode::Flatten, "Flatten");
-                ui.selectable_value(&mut ed.height_mode, HeightMode::Smooth, "Smooth");
+                for (mode, label) in [
+                    (HeightMode::Raise, "Raise"),
+                    (HeightMode::Lower, "Lower"),
+                    (HeightMode::Flatten, "Flatten"),
+                    (HeightMode::Smooth, "Smooth"),
+                ] {
+                    if ui.selectable_label(ed.height_mode == mode, label).clicked() {
+                        ed.height_mode = mode;
+                    }
+                }
             });
-            ui.label(RichText::new("Strength").small().color(MUTED));
-            ui.add(egui::Slider::new(&mut ed.strength_pct, 5.0..=100.0).suffix(" %"));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Strength").small().color(MUTED));
+                ui.add(egui::Slider::new(&mut ed.strength_pct, 5.0..=100.0).suffix(" %"));
+            });
             match ed.height_mode {
                 HeightMode::Raise | HeightMode::Lower => {
-                    ui.label(RichText::new("Blocks per dab").small().color(MUTED));
-                    ui.add(
-                        egui::Slider::new(&mut ed.height_step, 0.1..=4.0)
-                            .logarithmic(true)
-                            .suffix(" blocks"),
-                    );
-                    ui.label(
-                        RichText::new(
-                            "Hold the button to keep raising or lowering under the brush.",
-                        )
-                        .small()
-                        .color(MUTED),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Blocks/dab").small().color(MUTED));
+                        ui.add(
+                            egui::DragValue::new(&mut ed.height_step)
+                                .range(0.1..=8.0)
+                                .speed(0.1)
+                                .suffix(" b"),
+                        );
+                    });
                 }
                 HeightMode::Flatten => {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Target height").small().color(MUTED));
+                        ui.label(RichText::new("Target").small().color(MUTED));
                         ui.add(
                             egui::DragValue::new(&mut ed.flatten_level)
                                 .speed(0.5)
@@ -1550,17 +1855,10 @@ fn editor_tools_ui(ui: &mut egui::Ui, ed: &mut Editor, _actions: &mut Vec<Act>) 
                                 .suffix(" Y"),
                         );
                     });
-                    ui.label(
-                        RichText::new(
-                            "Terrain under the brush is pulled towards the target height.",
-                        )
-                        .small()
-                        .color(MUTED),
-                    );
                 }
                 HeightMode::Smooth => {
                     ui.label(
-                        RichText::new("Terrain under the brush is averaged with its surroundings.")
+                        RichText::new("Averages the terrain under the brush.")
                             .small()
                             .color(MUTED),
                     );
@@ -1569,102 +1867,450 @@ fn editor_tools_ui(ui: &mut egui::Ui, ed: &mut Editor, _actions: &mut Vec<Act>) 
         }
         Tool::Water => {
             ui.horizontal(|ui| {
-                ui.selectable_value(&mut ed.water_mode, WaterMode::Fill, "Fill to level");
-                ui.selectable_value(&mut ed.water_mode, WaterMode::Dry, "Dry");
-            });
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Water level").small().color(MUTED));
+                for (mode, label) in [(WaterMode::Fill, "Fill"), (WaterMode::Dry, "Dry")] {
+                    if ui.selectable_label(ed.water_mode == mode, label).clicked() {
+                        ed.water_mode = mode;
+                    }
+                }
+                let max = ed.world.max_y() as f32;
+                let min = ed.world.min_y() as f32;
+                ui.label(RichText::new("level").small().color(MUTED));
                 ui.add(
                     egui::DragValue::new(&mut ed.water_level)
                         .speed(0.5)
-                        .range(ed.world.min_y() as f32..=ed.world.max_y() as f32)
+                        .range(min..=max)
                         .suffix(" Y"),
                 );
             });
-            ui.label(
-                RichText::new("Filled columns hold water wherever the terrain is below the level. Lower terrain with the Height tool to flood it, raise it to make islands.")
-                    .small()
-                    .color(MUTED),
-            );
         }
         Tool::Material => {
-            ui.label(RichText::new("Material to paint").small().color(MUTED));
-            let n = ed.world.terrain.len().min(10);
-            for i in 0..n {
-                let key = ed.world.terrain.get(i).map(|s| s.as_str()).unwrap_or("");
-                let label = world::terrain_label(i, key);
-                let c = world::material_color(i as u8, 64);
-                let col = Color32::from_rgb(
-                    (c[0] * 255.0) as u8,
-                    (c[1] * 255.0) as u8,
-                    (c[2] * 255.0) as u8,
+            let items: Vec<(usize, String, [f32; 3])> = ed
+                .world
+                .terrain
+                .iter()
+                .enumerate()
+                .map(|(i, key)| {
+                    (
+                        i,
+                        world::terrain_label(i, key),
+                        world::material_color(i as u8, 64),
+                    )
+                })
+                .collect();
+            swatch_grid(ui, &items, &mut ed.material, 10);
+        }
+        Tool::Biome => {
+            let items: Vec<(usize, String, [f32; 3])> = ed
+                .world
+                .biomes
+                .iter()
+                .enumerate()
+                .map(|(i, b)| {
+                    (
+                        i,
+                        format!("{} ({})", b.name, b.id),
+                        world::biome_tint(&b.key),
+                    )
+                })
+                .collect();
+            swatch_grid(ui, &items, &mut ed.biome, 10);
+        }
+        Tool::Tree => {
+            ui.label(RichText::new("Painted tree").small().color(MUTED));
+            let mut codes: Vec<(u8, String, [f32; 3])> = vec![
+                (0, "Eraser".into(), [0.45, 0.45, 0.45]),
+                (1, "Oak".into(), [0.28, 0.52, 0.22]),
+                (2, "Birch".into(), [0.62, 0.72, 0.42]),
+                (3, "Spruce".into(), [0.16, 0.36, 0.24]),
+                (4, "Mixed".into(), [0.32, 0.55, 0.30]),
+            ];
+            for (i, e) in ed.world.schematics.iter().enumerate() {
+                if e.is_tree() {
+                    codes.push((5 + i as u8, e.def.label(), [0.34, 0.50, 0.30]));
+                }
+            }
+            let mut sel = ed.tree_kind;
+            swatch_grid_codes(ui, &codes, &mut sel, 8);
+            ed.tree_kind = sel;
+
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Trunk").small().color(MUTED));
+                ui.add(
+                    egui::DragValue::new(&mut ed.world.tree_style.trunk)
+                        .range(0..=16)
+                        .speed(1.0)
+                        .custom_formatter(|n, _| {
+                            if n <= 0.0 {
+                                "auto".into()
+                            } else {
+                                format!("{n:.0}")
+                            }
+                        }),
                 );
+                ui.label(RichText::new("Canopy").small().color(MUTED));
+                ui.add(
+                    egui::DragValue::new(&mut ed.world.tree_style.canopy)
+                        .range(0..=3)
+                        .speed(1.0)
+                        .custom_formatter(|n, _| {
+                            if n <= 0.0 {
+                                "auto".into()
+                            } else {
+                                format!("{n:.0}")
+                            }
+                        }),
+                );
+            });
+            if ui
+                .button("Import tree model…")
+                .on_hover_text("Schematic (.schem, .nbt, .schematic) painted like a tree")
+                .clicked()
+            {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Import a schematic as a tree")
+                    .add_filter("Schematic", &["schem", "nbt", "schematic"])
+                    .pick_file()
+                {
+                    match ed.import_schematic(&path, "tree") {
+                        Ok(key) => {
+                            let code = 5 + ed
+                                .world
+                                .schematics
+                                .iter()
+                                .position(|e| e.def.key == key)
+                                .unwrap_or(0) as u8;
+                            ed.tree_kind = code;
+                            ed.status = Some((format!("Imported tree {key}."), false));
+                        }
+                        Err(e) => ed.status = Some((e, true)),
+                    }
+                }
+            }
+        }
+        Tool::Structure => {
+            ui.label(RichText::new("Structure model").small().color(MUTED));
+            let models: Vec<usize> = ed
+                .world
+                .schematics
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| !e.is_tree())
+                .map(|(i, _)| i)
+                .collect();
+            if models.is_empty() {
+                ui.label(
+                    RichText::new("No structure models yet: import one below.")
+                        .small()
+                        .color(MUTED),
+                );
+            } else {
+                if !ed
+                    .structure_sel
+                    .map(|i| models.contains(&i))
+                    .unwrap_or(false)
+                {
+                    ed.structure_sel = models.first().copied();
+                }
+                egui::Grid::new("structure_grid")
+                    .min_col_width(120.0)
+                    .spacing([4.0, 2.0])
+                    .show(ui, |ui| {
+                        for (n, &i) in models.iter().enumerate() {
+                            let label = ed.world.schematics[i].def.label();
+                            let size = ed.world.schematics[i].bp.size;
+                            if ui
+                                .selectable_label(ed.structure_sel == Some(i), label)
+                                .on_hover_text(format!("{}x{}x{}", size[0], size[1], size[2]))
+                                .clicked()
+                            {
+                                ed.structure_sel = Some(i);
+                            }
+                            if n % 2 == 1 {
+                                ui.end_row();
+                            }
+                        }
+                    });
                 ui.horizontal(|ui| {
-                    let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-                    ui.painter().rect_filled(rect, 2.0, col);
-                    if ui.selectable_label(ed.material == i, label).clicked() {
-                        ed.material = i;
+                    ui.label(RichText::new("Offset").small().color(MUTED));
+                    ui.add(
+                        egui::DragValue::new(&mut ed.structure_offset)
+                            .range(-64..=64)
+                            .speed(1.0)
+                            .suffix(" Y"),
+                    );
+                    if ui
+                        .small_button("Clear placed")
+                        .on_hover_text("Remove every stamped structure")
+                        .clicked()
+                    {
+                        ed.world.structures.clear();
+                        ed.dirty = true;
+                        ed.preview_dirty = true;
                     }
                 });
+                ui.label(
+                    RichText::new(format!(
+                        "{} placed - click on the map to stamp",
+                        ed.world.structures.len()
+                    ))
+                    .small()
+                    .color(MUTED),
+                );
+            }
+            if ui
+                .button("Import structure model…")
+                .on_hover_text("Schematic (.schem, .nbt, .schematic) stamped as a building")
+                .clicked()
+            {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Import a schematic as a structure")
+                    .add_filter("Schematic", &["schem", "nbt", "schematic"])
+                    .pick_file()
+                {
+                    match ed.import_schematic(&path, "structure") {
+                        Ok(key) => {
+                            ed.structure_sel =
+                                ed.world.schematics.iter().position(|e| e.def.key == key);
+                            ed.status = Some((format!("Imported structure {key}."), false));
+                        }
+                        Err(e) => ed.status = Some((e, true)),
+                    }
+                }
+            }
+        }
+    }
+}
+
+const ACCENT: Color32 = Color32::from_rgb(122, 170, 245);
+
+fn tool_button(ui: &mut egui::Ui, ed: &mut Editor, tool: Tool) {
+    let selected = ed.tool == tool;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::click());
+    let bg = if selected {
+        Color32::from_rgb(54, 84, 138)
+    } else if resp.hovered() {
+        Color32::from_rgb(48, 53, 62)
+    } else {
+        Color32::from_rgb(36, 40, 47)
+    };
+    ui.painter().rect_filled(rect, 0.0, bg);
+    ui.painter().rect_stroke(
+        rect,
+        0.0,
+        egui::Stroke::new(
+            1.0_f32,
+            if selected {
+                ACCENT
+            } else {
+                Color32::from_rgb(58, 63, 72)
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    let col = if selected {
+        Color32::WHITE
+    } else {
+        Color32::from_rgb(198, 204, 214)
+    };
+    draw_tool_glyph(ui.painter(), rect.shrink(7.0), tool, col);
+    let resp = resp.on_hover_text(tool_label(tool));
+    if resp.clicked() {
+        ed.tool = tool;
+    }
+}
+
+fn tool_label(tool: Tool) -> &'static str {
+    match tool {
+        Tool::Height => "Height: raise, lower, flatten or smooth",
+        Tool::Water => "Water: fill to a level or dry",
+        Tool::Material => "Material: paint the surface material",
+        Tool::Biome => "Biome: paint the biome",
+        Tool::Tree => "Trees: plant or erase trees",
+        Tool::Structure => "Structures: stamp a schematic model",
+    }
+}
+
+/// Painter-drawn 16x16 glyph (the box passed in is 16 px square).
+fn draw_tool_glyph(p: &egui::Painter, r: egui::Rect, tool: Tool, col: Color32) {
+    let s = egui::Stroke::new(1.5_f32, col);
+    let (w, h) = (r.width(), r.height());
+    let pt = |x: f32, y: f32| egui::pos2(r.left() + x * w, r.top() + y * h);
+    match tool {
+        Tool::Height => {
+            p.add(egui::Shape::line(
+                vec![pt(0.0, 0.75), pt(0.35, 0.15), pt(0.62, 0.55), pt(1.0, 0.0)],
+                s,
+            ));
+            p.line_segment([pt(0.0, 0.92), pt(1.0, 0.92)], s);
+        }
+        Tool::Water => {
+            for i in 0..3 {
+                let y = 0.25 + i as f32 * 0.26;
+                p.add(egui::Shape::line(
+                    vec![
+                        pt(0.0, y),
+                        pt(0.25, y - 0.12),
+                        pt(0.5, y),
+                        pt(0.75, y - 0.12),
+                        pt(1.0, y),
+                    ],
+                    s,
+                ));
+            }
+        }
+        Tool::Material => {
+            let cell = egui::vec2(w * 0.44, h * 0.44);
+            for (x, y) in [(0.0, 0.0), (0.56, 0.0), (0.0, 0.56), (0.56, 0.56)] {
+                p.rect_stroke(
+                    egui::Rect::from_min_size(pt(x, y), cell),
+                    0.0,
+                    s,
+                    egui::StrokeKind::Inside,
+                );
             }
         }
         Tool::Biome => {
-            ui.label(RichText::new("Biome to paint").small().color(MUTED));
-            let n = ed.world.biomes.len();
-            for i in 0..n {
-                let (bname, bid, bkey) = {
-                    let b = &ed.world.biomes[i];
-                    (b.name.clone(), b.id, b.key.clone())
-                };
-                let t = world::biome_tint(&bkey);
-                let col = Color32::from_rgb(
-                    (t[0] * 255.0) as u8,
-                    (t[1] * 255.0) as u8,
-                    (t[2] * 255.0) as u8,
-                );
-                ui.horizontal(|ui| {
-                    let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-                    ui.painter().rect_filled(rect, 2.0, col);
-                    if ui
-                        .selectable_label(ed.biome == i, format!("{bname}  ({bid})"))
-                        .clicked()
-                    {
-                        ed.biome = i;
-                    }
-                });
-            }
+            p.add(egui::Shape::convex_polygon(
+                vec![pt(0.5, 0.0), pt(1.0, 0.45), pt(0.5, 0.95), pt(0.0, 0.45)],
+                Color32::TRANSPARENT,
+                s,
+            ));
+            p.line_segment([pt(0.5, 0.2), pt(0.5, 0.9)], s);
         }
         Tool::Tree => {
-            ui.label(RichText::new("Tree to plant").small().color(MUTED));
-            for (code, name, rgb) in [
-                (0u8, "Eraser (no tree)", [0.55, 0.55, 0.55]),
-                (1, "Oak", [0.28, 0.52, 0.22]),
-                (2, "Birch", [0.62, 0.72, 0.42]),
-                (3, "Spruce", [0.16, 0.36, 0.24]),
-            ] {
-                let col = Color32::from_rgb(
-                    (rgb[0] * 255.0) as u8,
-                    (rgb[1] * 255.0) as u8,
-                    (rgb[2] * 255.0) as u8,
-                );
-                ui.horizontal(|ui| {
-                    let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-                    ui.painter().rect_filled(rect, 2.0, col);
-                    if ui.selectable_label(ed.tree_kind == code, name).clicked() {
-                        ed.tree_kind = code;
-                    }
-                });
+            p.line_segment([pt(0.5, 1.0), pt(0.5, 0.55)], s);
+            for (top, half, base) in [(0.0, 0.32, 0.42), (0.26, 0.45, 0.72)] {
+                p.add(egui::Shape::convex_polygon(
+                    vec![pt(0.5, top), pt(0.5 + half, base), pt(0.5 - half, base)],
+                    Color32::TRANSPARENT,
+                    s,
+                ));
             }
-            ui.label(
-                RichText::new("Painted trees win over the export's scatter setting and are planted on any material. The brush sets one tree per column; a radius of 1-2 gives a sapling-sized dot, larger radii give a small grove.")
-                    .small()
-                    .color(MUTED),
+        }
+        Tool::Structure => {
+            p.rect_stroke(
+                egui::Rect::from_min_max(pt(0.12, 0.45), pt(0.88, 1.0)),
+                0.0,
+                s,
+                egui::StrokeKind::Inside,
             );
+            p.add(egui::Shape::line(
+                vec![pt(0.0, 0.48), pt(0.5, 0.0), pt(1.0, 0.48)],
+                s,
+            ));
+            p.line_segment([pt(0.42, 1.0), pt(0.42, 0.68)], s);
+            p.line_segment([pt(0.62, 1.0), pt(0.62, 0.68)], s);
         }
     }
+}
+
+/// Draw one pattern cell (32x32) and return its click response.
+fn pattern_cell(
+    ui: &mut egui::Ui,
+    selected: bool,
+    tip: &str,
+    draw: impl FnOnce(&egui::Painter, egui::Rect, Color32),
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
+    let bg = if selected {
+        Color32::from_rgb(54, 84, 138)
+    } else if resp.hovered() {
+        Color32::from_rgb(48, 53, 62)
+    } else {
+        Color32::from_rgb(30, 33, 39)
+    };
+    let p = ui.painter();
+    p.rect_filled(rect, 0.0, bg);
+    p.rect_stroke(
+        rect,
+        0.0,
+        egui::Stroke::new(
+            1.0_f32,
+            if selected {
+                ACCENT
+            } else {
+                Color32::from_rgb(58, 63, 72)
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    draw(p, rect.shrink(5.0), Color32::from_rgb(196, 202, 214));
+    resp.on_hover_text(tip)
+}
+
+fn swatch_grid(
+    ui: &mut egui::Ui,
+    items: &[(usize, String, [f32; 3])],
+    selected: &mut usize,
+    cols: usize,
+) {
+    egui::Grid::new(egui::Id::new(("swatch", items.len())))
+        .min_col_width(22.0)
+        .spacing([3.0, 3.0])
+        .show(ui, |ui| {
+            for (i, item) in items.iter().enumerate() {
+                let (idx, name, rgb) = item;
+                if swatch(ui, *selected == *idx, *rgb, 22.0)
+                    .on_hover_text(name)
+                    .clicked()
+                {
+                    *selected = *idx;
+                }
+                if (i + 1) % cols == 0 {
+                    ui.end_row();
+                }
+            }
+        });
+}
+
+fn swatch_grid_codes(
+    ui: &mut egui::Ui,
+    items: &[(u8, String, [f32; 3])],
+    selected: &mut u8,
+    cols: usize,
+) {
+    egui::Grid::new(egui::Id::new(("codes", items.len())))
+        .min_col_width(22.0)
+        .spacing([3.0, 3.0])
+        .show(ui, |ui| {
+            for (i, item) in items.iter().enumerate() {
+                let (code, name, rgb) = item;
+                if swatch(ui, *selected == *code, *rgb, 22.0)
+                    .on_hover_text(name)
+                    .clicked()
+                {
+                    *selected = *code;
+                }
+                if (i + 1) % cols == 0 {
+                    ui.end_row();
+                }
+            }
+        });
+}
+
+fn swatch(ui: &mut egui::Ui, selected: bool, rgb: [f32; 3], size: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
+    let col = Color32::from_rgb(
+        (rgb[0] * 255.0) as u8,
+        (rgb[1] * 255.0) as u8,
+        (rgb[2] * 255.0) as u8,
+    );
+    let p = ui.painter();
+    p.rect_filled(rect, 0.0, col);
+    p.rect_stroke(
+        rect,
+        0.0,
+        egui::Stroke::new(
+            if selected { 2.0_f32 } else { 1.0_f32 },
+            if selected {
+                ACCENT
+            } else {
+                Color32::from_rgb(60, 65, 74)
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    resp
 }
 
 /// Run a background export job (shared by the editor and the "Export a maps folder" tab).

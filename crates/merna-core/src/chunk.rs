@@ -10,7 +10,7 @@
 use crate::nbt::*;
 use crate::palette::Palette;
 use crate::terrain::*;
-use crate::tree::TREE_DY;
+use crate::tree::DECO_DY;
 
 pub const DATA_VERSION: i32 = 2860;
 
@@ -26,8 +26,9 @@ pub struct ChunkColumns {
     pub mesa_off: [f32; 256],
     /// 4x4 biome cells (index `z4 * 4 + x4`), numeric Minecraft biome ids.
     pub biome_cell: [u16; 16],
-    /// Tree overlay: column-major `[ci * TREE_DY + dy]`, dy = `y - max(h, w) - 1` (0 = empty).
-    pub deco: [u16; 256 * TREE_DY],
+    /// Decoration overlay (trees, structures): column-major `[ci * DECO_DY + dy]`,
+    /// dy = `y - max(h, w) - 1` (0 = empty).
+    pub deco: [u16; 256 * DECO_DY],
     /// Highest world Y written by the overlay (`i32::MIN` when there are no trees).
     pub deco_top: i32,
 }
@@ -41,7 +42,7 @@ impl Default for ChunkColumns {
             depth: [0; 256],
             mesa_off: [0.0; 256],
             biome_cell: [1; 16],
-            deco: [0; 256 * TREE_DY],
+            deco: [0; 256 * DECO_DY],
             deco_top: i32::MIN,
         }
     }
@@ -255,7 +256,7 @@ fn write_section_blocks(
     }
 
     // --- general path: fill the 4096 block states ---
-    let mut mask: u64 = 0;
+    let mut mask = [0u64; MAX_BLOCKS / 64];
     let blocks = &mut *sc.blocks;
     for lz in 0..16usize {
         for lx in 0..16usize {
@@ -268,11 +269,11 @@ fn write_section_blocks(
             let mesa_off = sc.mesa_off[ci];
             let base = (lz << 4) | lx;
             let surface = h.max(w);
-            let deco = &cols.deco[ci * TREE_DY..ci * TREE_DY + TREE_DY];
+            let deco = &cols.deco[ci * DECO_DY..(ci + 1) * DECO_DY];
             for ly in 0..16usize {
                 let y = ymin + ly as i32;
                 let dy = y - surface - 1;
-                let over = if (0..TREE_DY as i32).contains(&dy) {
+                let over = if (0..DECO_DY as i32).contains(&dy) {
                     deco[dy as usize]
                 } else {
                     0
@@ -283,26 +284,30 @@ fn write_section_blocks(
                     block_at(y, h, w, top, sub, depth, sc.mesa[ci] != 0, mesa_off)
                 };
                 blocks[(ly << 8) | base] = b;
-                mask |= 1u64 << b;
+                mask[(b >> 6) as usize] |= 1u64 << (b & 63);
             }
         }
     }
 
-    let k = mask.count_ones() as usize;
+    let k = mask.iter().map(|w| w.count_ones() as usize).sum::<usize>();
     if k == 1 {
-        write_palette_list(out, table, &[mask.trailing_zeros() as u16]);
+        let w = *mask.iter().find(|w| **w != 0).unwrap();
+        let b =
+            (mask.iter().position(|w| *w != 0).unwrap() * 64) as u16 + w.trailing_zeros() as u16;
+        write_palette_list(out, table, &[b]);
         out.push(TAG_END);
         return;
     }
 
     let mut pal = [0u16; MAX_BLOCKS];
     let mut kk = 0usize;
-    let mut m = mask;
-    while m != 0 {
-        let b = m.trailing_zeros() as u16;
-        pal[kk] = b;
-        kk += 1;
-        m &= m - 1;
+    for (wi, &word) in mask.iter().enumerate() {
+        let mut m = word;
+        while m != 0 {
+            pal[kk] = (wi * 64) as u16 + m.trailing_zeros() as u16;
+            kk += 1;
+            m &= m - 1;
+        }
     }
     let mut local = [0u8; MAX_BLOCKS];
     for (i, &b) in pal[..kk].iter().enumerate() {
@@ -464,7 +469,7 @@ mod tests {
         cols.w = [63; 256];
         cols.depth = [4; 256];
         cols.deco[0] = B_OAK_LOG; // (0, 0) at y 65
-        cols.deco[1 + TREE_DY] = B_OAK_LEAVES; // (1, 0) at y 66
+        cols.deco[1 + DECO_DY] = B_OAK_LEAVES; // (1, 0) at y 66
         cols.deco_top = 66;
 
         let mut sc = ChunkScratch::new();
@@ -476,7 +481,7 @@ mod tests {
 
         // Without an overlay the same columns stay pure terrain.
         let mut plain = cols.clone();
-        plain.deco = [0; 256 * TREE_DY];
+        plain.deco = [0; 256 * DECO_DY];
         plain.deco_top = i32::MIN;
         let mut out = Vec::new();
         build_chunk_nbt(0, 0, &plain, &biomes, &pal, &mut sc, &mut out);

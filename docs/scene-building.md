@@ -21,9 +21,9 @@ merna build examples/synthetic/scene.toml --out out/synthetic --world saves/synt
 `build` writes `height.png`, `water.png`, `materials.png`, `biomes.png`, `meta.json` and `meta.js`
 into `--out` (default: the descriptor's directory plus the scene id). `--force` rebuilds over an
 existing folder; `--json` prints the report as JSON; `--quiet` drops the progress lines. A scene
-may also carry an optional `trees.png` (0 none, 1 oak, 2 birch, 3 spruce, 4 mixed per block),
-written by the GUI's Trees brush; `export` plants those trees on any material and lets `--trees`
-scatter fill the unpainted columns.
+may also carry an optional `trees.png` (0 none, 1 oak, 2 birch, 3 spruce, 4 mixed per block,
+`5 + i` = the `i`-th entry in `meta.schematics`), written by the GUI's Trees brush; `export`
+plants those trees on any material and lets `--trees` scatter fill the unpainted columns.
 
 The export step targets the oldest supported Minecraft format (1.18.2) by default, so the world
 opens in every 1.18.2+ release. Pass `--mc-version` (`--mcv`) to `export` or `build` to tag
@@ -264,7 +264,43 @@ It exercises the whole descriptor surface: one height raster, channel and pool v
 material rules, six biome rules and a pinned `spawn`. It is small enough to read, diff and rerun in a
 second, and `make_data.py` documents exactly what the input data contains.
 
-## 6. What is still missing
+## 6. Custom trees, structures and brush masks
+
+WorldPainter-style objects are scene data, not compiled-in assets. Three optional `meta` blocks
+extend a scene; the GUI writes them, and a hand-built scene can too.
+
+```json
+"tree_style": { "trunk": 6, "canopy": 3 },
+"schematics": [
+  { "key": "pine", "file": "schematics/pine.schem", "kind": "tree" },
+  { "key": "hut",  "file": "schematics/hut.schem",  "kind": "structure" }
+],
+"structures": [
+  { "key": "hut", "x": 128, "z": 96, "offset": 0 }
+]
+```
+
+* `tree_style` overrides the built-in tree shape (`0` = automatic per kind; trunk `2..16`,
+  canopy radius `1..3`). It applies to painted trees and to the `--trees` scatter.
+* `schematics` lists models relative to the scene folder. Supported formats are Sponge `.schem`
+  v2/v3, Minecraft structure `.nbt` and MCEdit `.schematic`; the GUI normalises imports to
+  Sponge v3 when it saves, so a scene folder is self-contained. `kind: "tree"` models are planted
+  from `trees.png` (`5 + i`, where `i` is the index in this array); any other kind is a structure.
+* `structures` is a placement list, not a raster: each entry stamps its model with the bottom
+  centre on the surface at `(x, z)`, plus `offset` blocks vertically. Stamping respects the
+  chunk border, so a model can cross regions.
+
+Both models are clipped to a 256-block side and 2,000,000 decoded blocks, and are written through
+the same decoration overlay as built-in trees, so nothing hangs over the world border.
+
+**Brush masks.** The GUI's pattern picker lists three built-in shapes plus every PNG/SVG file in a
+`brushes/` folder (the scene's own folder, the working directory, and the folder next to the
+executable). PNG alpha (or luminance) is the brush strength; SVG is rasterized with `resvg`.
+Use PNG for smooth or photographic masks (splatter, noise, hand-painted strokes) and SVG for crisp
+parametric shapes (stars, leaves, lettering) that stay sharp at any size. Two samples ship in
+[`brushes/`](../brushes): `star.svg` and `splatter.png`.
+
+## 7. What is still missing
 
 * **Hydraulic detail at coarse blocks.** Widths are metres-in-blocks (`w/block_m`), so at very coarse
   blocks a creek and a large river can both round to one block. `round_width = true` snaps to whole

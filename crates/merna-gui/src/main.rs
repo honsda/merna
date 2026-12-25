@@ -10,6 +10,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod brush;
 mod editor;
 mod scene;
 mod view3d;
@@ -224,8 +225,17 @@ impl MernaApp {
     fn new(cc: &eframe::CreationContext<'_>, args: Args) -> MernaApp {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         cc.egui_ctx.style_mut(|s| {
-            s.spacing.item_spacing = egui::vec2(8.0, 6.0);
-            s.spacing.button_padding = egui::vec2(12.0, 5.0);
+            // Compact, square-cornered tool UI in the spirit of WorldPainter.
+            s.spacing.item_spacing = egui::vec2(5.0, 4.0);
+            s.spacing.button_padding = egui::vec2(7.0, 3.0);
+            let z = egui::CornerRadius::ZERO;
+            s.visuals.widgets.noninteractive.corner_radius = z;
+            s.visuals.widgets.inactive.corner_radius = z;
+            s.visuals.widgets.hovered.corner_radius = z;
+            s.visuals.widgets.active.corner_radius = z;
+            s.visuals.widgets.open.corner_radius = z;
+            s.visuals.window_corner_radius = z;
+            s.visuals.menu_corner_radius = z;
         });
         let mut app = MernaApp {
             maps: args

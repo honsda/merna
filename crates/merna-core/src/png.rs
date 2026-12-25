@@ -60,6 +60,11 @@ impl RowReader {
     pub fn height(&self) -> u32 {
         self.height
     }
+    /// Channels per pixel in the rows returned by [`RowReader::read_row_into`].
+    #[inline]
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
 
     /// Read the next row, writing `width` bytes (first channel of each pixel) into `dst`.
     /// Returns `Ok(false)` at end of image.

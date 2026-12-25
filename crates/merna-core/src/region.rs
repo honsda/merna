@@ -23,15 +23,17 @@ pub fn build_region_bytes(chunks: &[(u16, Vec<u8>)], now_secs: u32) -> Result<Ve
         let len = payload.len() + 1; // + compression type byte
         let sectors = (len + SECTOR - 1) / SECTOR;
         if sectors > 255 {
-            return Err(format!("chunk {} too large for one region entry ({} bytes)", idx, len));
+            return Err(format!(
+                "chunk {} too large for one region entry ({} bytes)",
+                idx, len
+            ));
         }
         if sector + sectors as u32 > 0x00FF_FFFF {
             return Err("region file exceeds the 24-bit sector limit".into());
         }
         let loc = (sector << 8) | sectors as u32;
         buf[idx * 4..idx * 4 + 4].copy_from_slice(&loc.to_be_bytes());
-        buf[SECTOR + idx * 4..SECTOR + idx * 4 + 4]
-            .copy_from_slice(&now_secs.to_be_bytes());
+        buf[SECTOR + idx * 4..SECTOR + idx * 4 + 4].copy_from_slice(&now_secs.to_be_bytes());
         buf.extend_from_slice(&(len as u32).to_be_bytes());
         buf.push(2u8); // compression: zlib
         buf.extend_from_slice(payload);
@@ -46,16 +48,20 @@ pub fn build_region_bytes(chunks: &[(u16, Vec<u8>)], now_secs: u32) -> Result<Ve
 pub fn write_region(path: &Path, chunks: &[(u16, Vec<u8>)], now_secs: u32) -> Result<u64, String> {
     let bytes = build_region_bytes(chunks, now_secs)?;
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     }
     let tmp = path.with_extension("mca.tmp");
     {
-        let mut f = fs::File::create(&tmp).map_err(|e| format!("cannot create {}: {e}", tmp.display()))?;
+        let mut f =
+            fs::File::create(&tmp).map_err(|e| format!("cannot create {}: {e}", tmp.display()))?;
         f.write_all(&bytes)
             .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-        f.flush().map_err(|e| format!("cannot flush {}: {e}", tmp.display()))?;
+        f.flush()
+            .map_err(|e| format!("cannot flush {}: {e}", tmp.display()))?;
     }
-    fs::rename(&tmp, path).map_err(|e| format!("cannot rename {} -> {}: {e}", tmp.display(), path.display()))?;
+    fs::rename(&tmp, path)
+        .map_err(|e| format!("cannot rename {} -> {}: {e}", tmp.display(), path.display()))?;
     Ok(bytes.len() as u64)
 }
 

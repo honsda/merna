@@ -144,6 +144,24 @@ impl Value {
             _ => None,
         }
     }
+    pub fn as_int_array(&self) -> Option<&Vec<i32>> {
+        match self {
+            Value::IntArray(v) => Some(v),
+            _ => None,
+        }
+    }
+    pub fn as_byte_array(&self) -> Option<&Vec<u8>> {
+        match self {
+            Value::ByteArray(v) => Some(v),
+            _ => None,
+        }
+    }
+    pub fn as_short(&self) -> Option<i16> {
+        match self {
+            Value::Short(v) => Some(*v),
+            _ => None,
+        }
+    }
     pub fn as_byte(&self) -> Option<i8> {
         match self {
             Value::Byte(v) => Some(*v),
@@ -259,7 +277,12 @@ impl<'a> Reader<'a> {
                 }
                 Value::LongArray(v)
             }
-            other => return Err(format!("nbt: unknown tag type {other} at offset {}", self.p)),
+            other => {
+                return Err(format!(
+                    "nbt: unknown tag type {other} at offset {}",
+                    self.p
+                ))
+            }
         })
     }
 }

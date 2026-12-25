@@ -63,8 +63,8 @@ pub const TREE_BLOCKS: [u16; 6] = [
     B_SPRUCE_LEAVES,
 ];
 /// Upper bound on the resolved block table: the built-ins plus palette entries
-/// (`meta.palette` refuses to grow past 63 blocks).
-pub const MAX_BLOCKS: usize = 64;
+/// (`meta.palette`, trees and structures refuse to grow past 256 blocks).
+pub const MAX_BLOCKS: usize = 256;
 
 /// `(name, properties)` for every global block id. Matches the palette entries WorldPainter
 /// writes for the same blocks (e.g. `grass_block` carries `snowy=false`, `water` carries
@@ -227,10 +227,7 @@ impl FastPerlin {
     #[inline]
     fn grad3(v: i32, x: f32, y: f32, z: f32) -> f32 {
         let v = ((v & 15) * 3) as usize;
-        x.mul_add(
-            GRAD_LUT[v],
-            y.mul_add(GRAD_LUT[v + 1], z * GRAD_LUT[v + 2]),
-        )
+        x.mul_add(GRAD_LUT[v], y.mul_add(GRAD_LUT[v + 1], z * GRAD_LUT[v + 2]))
     }
 
     #[inline]
@@ -484,9 +481,8 @@ pub fn layer_depth(mat: u8, wx: i32, wz: i32, h: i32) -> i32 {
 /// (`topLayerMinDepth = 3`, `topLayerVariation = 4`).
 pub fn top_layer_depth(x: i32, z: i32, h: i32) -> i32 {
     static DEPTH_NOISE: OnceLock<FastPerlin> = OnceLock::new();
-    let noise = DEPTH_NOISE.get_or_init(|| {
-        FastPerlin::new(MESA_SEED + TOP_LAYER_DEPTH_SEED_OFFSET)
-    });
+    let noise =
+        DEPTH_NOISE.get_or_init(|| FastPerlin::new(MESA_SEED + TOP_LAYER_DEPTH_SEED_OFFSET));
     let s = MESA_SMALL_BLOBS;
     let n = (noise.sample3(
         (x as f32 / s) as f64,
@@ -587,10 +583,7 @@ impl BiomeTable {
 
     #[inline]
     pub fn id_at(&self, index: usize) -> u16 {
-        self.entries
-            .get(index)
-            .map(|e| e.id)
-            .unwrap_or(1)
+        self.entries.get(index).map(|e| e.id).unwrap_or(1)
     }
 
     /// Resource name for a numeric biome id (linear scan; tables are tiny).

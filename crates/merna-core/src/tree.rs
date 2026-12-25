@@ -9,8 +9,12 @@
 
 use crate::terrain::*;
 
-/// Overlay height per column: dy = 1..=TREE_DY above the column's `max(height, water)`.
+/// Maximum height of a generated tree above its root column.
 pub const TREE_DY: usize = 9;
+/// Decoration overlay capacity per column (trees and structures): dy = 1..=DECO_DY above the
+/// column's `max(height, water)`. Trees use the first few slots; structures and schematic trees
+/// may use the whole strip.
+pub const DECO_DY: usize = 64;
 /// Canopy radius in blocks (chunks look one margin of this size outside their border).
 pub const TREE_RADIUS: i32 = 2;
 
@@ -23,11 +27,45 @@ pub enum TreeKind {
     Mixed,
 }
 
+/// Brush/scene tuning for the built-in trees. Zero means "automatic" (the classic shape).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TreeStyle {
+    /// Trunk height in blocks (0 = automatic per kind, else 2..=16).
+    #[serde(default)]
+    pub trunk: u8,
+    /// Canopy radius in blocks (0 = automatic, else 1..=3; the top ring is always radius 1).
+    #[serde(default)]
+    pub canopy: u8,
+}
+
+impl TreeStyle {
+    pub fn sanitized(self) -> TreeStyle {
+        TreeStyle {
+            trunk: if self.trunk == 0 {
+                0
+            } else {
+                self.trunk.clamp(2, 16)
+            },
+            canopy: if self.canopy == 0 {
+                0
+            } else {
+                self.canopy.clamp(1, 3)
+            },
+        }
+    }
+
+    pub fn is_auto(&self) -> bool {
+        self.trunk == 0 && self.canopy == 0
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct TreeSpec {
     pub kind: TreeKind,
     /// Percentage (1..=100) of suitable columns that carry a tree.
     pub percent: u8,
+    /// Shape overrides shared with the scene's painted trees (`meta.tree_style`).
+    pub style: TreeStyle,
 }
 
 /// Parse `none`, `oak`, `birch`, `spruce`, `mixed`, each optionally with `:PERCENT`
@@ -60,7 +98,11 @@ pub fn parse(spec: &str) -> Result<Option<TreeSpec>, String> {
     if percent == 0 || percent > 100 {
         return Err("tree percent must be 1..=100".into());
     }
-    Ok(Some(TreeSpec { kind, percent }))
+    Ok(Some(TreeSpec {
+        kind,
+        percent,
+        style: TreeStyle::default(),
+    }))
 }
 
 /// One generated tree (blocks are relative to the root column).
@@ -69,6 +111,7 @@ pub struct Tree {
     log: u16,
     leaves: u16,
     trunk: i32,
+    canopy: i32,
 }
 
 impl TreeSpec {
@@ -112,7 +155,7 @@ impl TreeSpec {
             k => k,
         };
         hs /= 3;
-        Some(Tree::for_kind(kind, hs))
+        Some(Tree::for_kind(kind, hs, self.style))
     }
 }
 
@@ -139,7 +182,7 @@ impl TreeKind {
 }
 
 /// A tree painted at `(x, z)` regardless of the terrain suitability rules.
-pub fn painted(kind: TreeKind, seed: u64, x: i32, z: i32) -> Tree {
+pub fn painted(kind: TreeKind, seed: u64, x: i32, z: i32, style: TreeStyle) -> Tree {
     let mut hs = hash(seed, x, z);
     let kind = match kind {
         TreeKind::Mixed => match hs % 3 {
@@ -150,22 +193,47 @@ pub fn painted(kind: TreeKind, seed: u64, x: i32, z: i32) -> Tree {
         k => k,
     };
     hs /= 3;
-    Tree::for_kind(kind, hs)
+    Tree::for_kind(kind, hs, style)
 }
 
 impl Tree {
-    fn for_kind(kind: TreeKind, hs: u64) -> Tree {
-        let trunk = match kind {
-            TreeKind::Spruce => 5 + (hs % 3) as i32,
-            TreeKind::Birch => 5 + (hs % 2) as i32,
-            _ => 4 + (hs % 3) as i32,
+    fn for_kind(kind: TreeKind, hs: u64, style: TreeStyle) -> Tree {
+        let style = style.sanitized();
+        let trunk = if style.trunk > 0 {
+            style.trunk as i32
+        } else {
+            match kind {
+                TreeKind::Spruce => 5 + (hs % 3) as i32,
+                TreeKind::Birch => 5 + (hs % 2) as i32,
+                _ => 4 + (hs % 3) as i32,
+            }
+        };
+        let canopy = if style.canopy > 0 {
+            style.canopy as i32
+        } else {
+            2
         };
         let (log, leaves) = match kind {
             TreeKind::Birch => (B_BIRCH_LOG, B_BIRCH_LEAVES),
             TreeKind::Spruce => (B_SPRUCE_LOG, B_SPRUCE_LEAVES),
             _ => (B_OAK_LOG, B_OAK_LEAVES),
         };
-        Tree { log, leaves, trunk }
+        Tree {
+            log,
+            leaves,
+            trunk,
+            canopy,
+        }
+    }
+
+    /// Trunk height in blocks (the canopy starts just below the top).
+    pub fn trunk(&self) -> i32 {
+        self.trunk
+    }
+
+    /// Canopy radius in blocks.
+    pub fn canopy(&self) -> i32 {
+        self.canopy
     }
 
     /// Visit every block of the tree (trunk, then canopy).
@@ -174,12 +242,16 @@ impl Tree {
             f(x, y + dy, z, self.log);
         }
         for dy in self.trunk - 2..=self.trunk + 1 {
-            let r: i32 = if dy <= self.trunk - 1 { 2 } else { 1 };
+            let r: i32 = if dy <= self.trunk - 1 {
+                self.canopy
+            } else {
+                1.min(self.canopy)
+            };
             for dx in -r..=r {
                 for dz in -r..=r {
                     // The trunk owns the centre; drop the far corners for a rounder canopy.
                     if (dx == 0 && dz == 0 && dy <= self.trunk)
-                        || (r == 2 && dx.abs() == 2 && dz.abs() == 2)
+                        || (r >= 2 && dx.abs() == r && dz.abs() == r)
                     {
                         continue;
                     }
@@ -233,6 +305,7 @@ mod tests {
         let spec = TreeSpec {
             kind: TreeKind::Oak,
             percent: 100,
+            style: TreeStyle::default(),
         };
         assert!(spec.tree_at(1, 0, 0, 64, 0, false, 0).is_some());
         assert!(spec.tree_at(1, 0, 0, 64, 1, false, 3).is_some());
@@ -247,10 +320,12 @@ mod tests {
         let sparse = TreeSpec {
             kind: TreeKind::Oak,
             percent: 1,
+            style: TreeStyle::default(),
         };
         let dense = TreeSpec {
             kind: TreeKind::Oak,
             percent: 100,
+            style: TreeStyle::default(),
         };
         let count = |spec: &TreeSpec| {
             (0..64)
@@ -269,6 +344,7 @@ mod tests {
         let spec = TreeSpec {
             kind: TreeKind::Spruce,
             percent: 100,
+            style: TreeStyle::default(),
         };
         let tree = spec.tree_at(7, 3, 3, 64, 0, false, 0).unwrap();
         let mut logs = 0;

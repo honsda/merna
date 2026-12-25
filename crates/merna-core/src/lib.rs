@@ -38,6 +38,7 @@ pub mod nbt;
 pub mod palette;
 pub mod png;
 pub mod region;
+pub mod schem;
 pub mod terrain;
 pub mod tree;
 pub mod verify;

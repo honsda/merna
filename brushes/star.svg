@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <!-- Crisp parametric mask: fills stay sharp at any brush size, unlike a scaled PNG. -->
+  <path fill="#ffffff" d="M64 8 L77 47 L118 47 L85 71 L98 111 L64 86 L30 111 L43 71 L10 47 L51 47 Z"/>
+</svg>

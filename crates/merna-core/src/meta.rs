@@ -1,7 +1,8 @@
 //! Scene metadata (`meta.js` / `meta.json`) produced by the scene builder.
 
+use crate::tree::TreeStyle;
 use serde::Serialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct BiomeDef {
@@ -29,6 +30,61 @@ pub struct PaletteDef {
     pub profile: Option<String>,
 }
 
+/// One custom model the scene can plant: a schematic used as a tree or as a structure.
+#[derive(Debug, Clone, Serialize, serde::Deserialize, Default)]
+pub struct SchematicDef {
+    /// Display name (falls back to the file stem).
+    #[serde(default)]
+    pub key: String,
+    /// Path relative to the scene directory, e.g. `schematics/hut.schem`.
+    pub file: String,
+    /// `tree` (painted from `trees.png`) or `structure` (placed from `meta.structures`).
+    #[serde(default)]
+    pub kind: String,
+}
+
+impl SchematicDef {
+    /// Resolve `file` inside `dir`, refusing absolute paths and `..` escapes.
+    pub fn resolve(&self, dir: &Path) -> Result<PathBuf, String> {
+        let p = Path::new(&self.file);
+        if p.is_absolute() {
+            return Err(format!(
+                "schematic {:?}: absolute paths are not allowed",
+                self.file
+            ));
+        }
+        if p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(format!("schematic {:?}: '..' is not allowed", self.file));
+        }
+        Ok(dir.join(p))
+    }
+
+    pub fn label(&self) -> String {
+        if !self.key.trim().is_empty() {
+            self.key.clone()
+        } else {
+            Path::new(&self.file)
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| self.file.clone())
+        }
+    }
+}
+
+/// One stamped structure placement (bottom-centre at `x, z` on the surface).
+#[derive(Debug, Clone, Serialize, serde::Deserialize, Default)]
+pub struct StructureDef {
+    /// References [`SchematicDef::key`].
+    pub key: String,
+    pub x: i32,
+    pub z: i32,
+    /// Extra vertical offset in blocks (negative sinks the model into the ground).
+    #[serde(default)]
+    pub offset: i32,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SceneMeta {
     pub id: String,
@@ -51,6 +107,15 @@ pub struct SceneMeta {
     /// Optional material/block overrides (gap 7): resolved by `palette::Palette`.
     #[serde(default)]
     pub palette: Vec<PaletteDef>,
+    /// Trunk/canopy overrides for the built-in trees (0 = automatic).
+    #[serde(default)]
+    pub tree_style: TreeStyle,
+    /// Custom schematic models usable as trees and structures.
+    #[serde(default)]
+    pub schematics: Vec<SchematicDef>,
+    /// Stamped structure placements.
+    #[serde(default)]
+    pub structures: Vec<StructureDef>,
     /// `waterCells` etc. are kept out of the struct on purpose.
     #[serde(skip)]
     pub extra: serde_json::Value,
@@ -113,6 +178,18 @@ impl SceneMeta {
             .get("palette")
             .and_then(|v| serde_json::from_value::<Vec<PaletteDef>>(v.clone()).ok())
             .unwrap_or_default();
+        let tree_style = value
+            .get("tree_style")
+            .and_then(|v| serde_json::from_value::<TreeStyle>(v.clone()).ok())
+            .unwrap_or_default();
+        let schematics = value
+            .get("schematics")
+            .and_then(|v| serde_json::from_value::<Vec<SchematicDef>>(v.clone()).ok())
+            .unwrap_or_default();
+        let structures = value
+            .get("structures")
+            .and_then(|v| serde_json::from_value::<Vec<StructureDef>>(v.clone()).ok())
+            .unwrap_or_default();
         Ok(SceneMeta {
             id,
             title,
@@ -124,6 +201,9 @@ impl SceneMeta {
             terrain,
             biomes,
             palette,
+            tree_style,
+            schematics,
+            structures,
             extra: value,
         })
     }

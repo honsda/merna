@@ -70,12 +70,12 @@ fn norm(s: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn parse_block(raw: &str) -> Result<BlockDef, String> {
+pub fn parse_block(raw: &str) -> Result<BlockDef, String> {
     let raw = raw.trim();
     if raw.is_empty() {
         return Err("palette: empty block name".into());
     }
-    let (name, props) = match raw.split_once('[') {
+    let (name, mut props) = match raw.split_once('[') {
         Some((n, rest)) => {
             let rest = rest
                 .strip_suffix(']')
@@ -100,6 +100,7 @@ fn parse_block(raw: &str) -> Result<BlockDef, String> {
     } else {
         format!("minecraft:{name}")
     };
+    props.sort();
     Ok(BlockDef { name, props })
 }
 
@@ -223,13 +224,18 @@ impl Palette {
     }
 
     fn intern(&mut self, raw: &str) -> Result<u16, String> {
-        let def = parse_block(raw)?;
+        self.add(parse_block(raw)?)
+    }
+
+    /// Add a block state to the table (or return its existing id). The table may hold
+    /// [`MAX_BLOCKS`] entries; trees and structures intern their blocks through this.
+    pub fn add(&mut self, def: BlockDef) -> Result<u16, String> {
         if let Some(i) = self.blocks.iter().position(|b| *b == def) {
             return Ok(i as u16);
         }
-        if self.blocks.len() >= 63 {
+        if self.blocks.len() >= MAX_BLOCKS {
             return Err(format!(
-                "meta.palette: cannot add {}; the block table is full (63 entries)",
+                "cannot add {}; the block table is full ({MAX_BLOCKS} entries)",
                 def.name
             ));
         }

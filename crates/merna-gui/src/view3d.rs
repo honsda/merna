@@ -1,11 +1,15 @@
 //! Read-only 3D preview of the edited world.
 //!
-//! The four editable rasters are decimated to a grid of at most [`MAX_SAMPLES`] cells per side and
-//! drawn as flat-shaded blocks: one top face per cell, plus only the side faces where the neighbour
-//! column is lower (hidden-face culling) and whose outward normal points at the camera (backface
-//! culling). Painted trees become a trunk and a canopy cube. No GPU buffers, shaders or extra
-//! dependencies: the whole view is one `egui::Mesh`, rebuilt from the live rasters each frame, so
-//! an edit is visible as soon as the camera moves (painting stays in the 2D viewport).
+//! Blocks are drawn at true 1:1:1 proportions: one Minecraft block is one unit on every axis, so a
+//! one-block step is as tall as it is wide and a tree's trunk is one block across. The rasters are
+//! sampled at up to [`MAX_SAMPLES`] cells per side (one cell per block on worlds up to that size);
+//! bigger worlds use wider cells rather than stretching the vertical axis.
+//!
+//! Each cell emits a top face, the side walls where the neighbour is lower (hidden-face culling)
+//! and only faces whose outward normal points at the camera (backface culling). Painted trees,
+//! schematic trees and stamped structures are drawn as block-sized boxes on top. No GPU buffers,
+//! shaders or extra dependencies: the whole view is one `egui::Mesh`, rebuilt from the live rasters
+//! each frame.
 //!
 //! The camera orbits the world centre: drag to rotate, wheel/pinch to zoom, double-click or `R`
 //! to return to the default three-quarter view.
@@ -14,11 +18,16 @@ use crate::editor::Editor;
 use crate::world::{self, WorldMap};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Vec2};
 use egui::epaint::{Mesh, Vertex, WHITE_UV};
+use merna_core::schem::{self, Blueprint};
+use merna_core::tree::{self, TreeKind};
+use std::collections::HashMap;
 
-/// Heightfield resolution cap (cells per side). A 512x512 world becomes 128x128 cells.
-const MAX_SAMPLES: usize = 128;
+/// Heightfield resolution cap (cells per side). Worlds up to this size render one cell per block.
+const MAX_SAMPLES: usize = 256;
 /// Upper bound on quads per frame, so a fully tree-painted map cannot stall the preview.
-const MAX_QUADS: usize = 200_000;
+const MAX_QUADS: usize = 400_000;
+/// Upper bound on schematic blocks stamped into the decoration map.
+const MAX_DECO_BLOCKS: usize = 80_000;
 /// Vertical field of view of the perspective projection.
 const FOV: f32 = 52.0 * std::f32::consts::PI / 180.0;
 
@@ -262,6 +271,105 @@ fn tree_colors(kind: u8) -> ([f32; 3], [f32; 3]) {
     }
 }
 
+/// Blocks of a stamped model, coloured by their block state.
+type Voxels = HashMap<(i32, i32, i32), [f32; 3]>;
+
+/// Stamp a blueprint's blocks into the decoration map, bottom-centre at `(x, base, z)`.
+fn stamp(vox: &mut Voxels, bp: &Blueprint, x: i32, base: i32, z: i32) {
+    if vox.len() >= MAX_DECO_BLOCKS {
+        return;
+    }
+    schem::place(bp, x, base, z, |bx, by, bz, local| {
+        if vox.len() >= MAX_DECO_BLOCKS {
+            return;
+        }
+        let col = bp
+            .palette
+            .get(local as usize)
+            .map(|d| world::block_color(&d.name))
+            .unwrap_or([0.55, 0.55, 0.57]);
+        vox.entry((bx, by, bz)).or_insert(col);
+    });
+}
+
+/// Emit only the faces of each voxel that are not covered by another voxel.
+fn push_voxels(
+    quads: &mut Vec<Quad>,
+    basis: &Basis,
+    rect: Rect,
+    nrm: &dyn Fn(f32, f32, f32) -> V3,
+    vox: &Voxels,
+) {
+    for (&(x, y, z), &base) in vox {
+        if quads.len() >= MAX_QUADS {
+            return;
+        }
+        let (x0, x1) = (x as f32, x as f32 + 1.0);
+        let (y0, y1) = (y as f32, y as f32 + 1.0);
+        let (z0, z1) = (z as f32, z as f32 + 1.0);
+        let solid = |dx: i32, dy: i32, dz: i32| vox.contains_key(&(x + dx, y + dy, z + dz));
+        if !solid(0, 1, 0) {
+            let up = V3::new(0.0, 1.0, 0.0);
+            push_face(
+                quads,
+                basis,
+                rect,
+                [
+                    nrm(x0, y1, z0),
+                    nrm(x1, y1, z0),
+                    nrm(x1, y1, z1),
+                    nrm(x0, y1, z1),
+                ],
+                up,
+                shade(base, up),
+            );
+        }
+        for (n, corners) in [
+            (
+                V3::new(1.0, 0.0, 0.0),
+                [
+                    nrm(x1, y0, z0),
+                    nrm(x1, y0, z1),
+                    nrm(x1, y1, z1),
+                    nrm(x1, y1, z0),
+                ],
+            ),
+            (
+                V3::new(-1.0, 0.0, 0.0),
+                [
+                    nrm(x0, y0, z1),
+                    nrm(x0, y0, z0),
+                    nrm(x0, y1, z0),
+                    nrm(x0, y1, z1),
+                ],
+            ),
+            (
+                V3::new(0.0, 0.0, 1.0),
+                [
+                    nrm(x1, y0, z1),
+                    nrm(x0, y0, z1),
+                    nrm(x0, y1, z1),
+                    nrm(x1, y1, z1),
+                ],
+            ),
+            (
+                V3::new(0.0, 0.0, -1.0),
+                [
+                    nrm(x0, y0, z0),
+                    nrm(x1, y0, z0),
+                    nrm(x1, y1, z0),
+                    nrm(x0, y1, z0),
+                ],
+            ),
+        ] {
+            if solid(n.x as i32, n.y as i32, n.z as i32) {
+                continue;
+            }
+            push_face(quads, basis, rect, corners, n, shade(base, n));
+        }
+    }
+}
+
 /// Decimate the rasters into block columns and project the visible faces into screen-space quads.
 fn build_quads(w: &WorldMap, cam: &Camera3d, rect: Rect) -> Vec<Quad> {
     let width = w.width as usize;
@@ -280,16 +388,14 @@ fn build_quads(w: &WorldMap, cam: &Camera3d, rect: Rect) -> Vec<Quad> {
     let inv = 1.0 / ext;
     let (cx, cz) = (width as f32 * 0.5, height as f32 * 0.5);
     let cy = (w.min_y() + w.max_y()) as f32 * 0.5;
-    // Normalised world position; slight vertical exaggeration reads better at this scale.
-    let nrm =
-        |x: f32, y: f32, z: f32| V3::new((x - cx) * inv, (y - cy) * inv * 1.15, (z - cz) * inv);
+    // True 1:1:1 blocks: the same scale on every axis, so a one-block step is square.
+    let nrm = |x: f32, y: f32, z: f32| V3::new((x - cx) * inv, (y - cy) * inv, (z - cz) * inv);
 
-    // One sample per cell: the surface height (rounded to whole blocks so the top sits on a block
-    // boundary), the water level for wet columns, the surface material and any painted tree.
+    // One sample per cell: the top solid block (`h`), water level, material and painted tree.
     let mut top = vec![0f32; n];
     let mut wet = vec![f32::NEG_INFINITY; n];
     let mut mat = vec![0u8; n];
-    let mut tree = vec![0u8; n];
+    let mut tree_code = vec![0u8; n];
     let mut lowest = f32::MAX;
     for j in 0..rows {
         let z = (j * step + step / 2).min(height - 1);
@@ -304,7 +410,7 @@ fn build_quads(w: &WorldMap, cam: &Camera3d, rect: Rect) -> Vec<Quad> {
                 wet[k] = w.water[s].round().max(h + 1.0);
             }
             mat[k] = w.mat[s];
-            tree[k] = w.tree.get(s).copied().unwrap_or(0);
+            tree_code[k] = w.tree.get(s).copied().unwrap_or(0);
         }
     }
     if lowest == f32::MAX {
@@ -317,8 +423,12 @@ fn build_quads(w: &WorldMap, cam: &Camera3d, rect: Rect) -> Vec<Quad> {
         for i in 0..cols {
             let (x0, x1) = (i * step, ((i + 1) * step).min(width));
             let k = j * cols + i;
-            let h = top[k];
-            let base = world::material_color(mat[k], h as i32);
+            // `h` is the top solid block's Y; its top surface is the block boundary at h + 1.
+            let top_y = top[k] + 1.0;
+            let base = world::material_color(mat[k], top[k] as i32);
+            // A faint checker makes individual blocks readable on flat terrain.
+            let checker = if (x0 + z0) % 2 == 0 { 1.0 } else { 0.96 };
+            let tinted = [base[0] * checker, base[1] * checker, base[2] * checker];
             let (x0f, x1f, z0f, z1f) = (x0 as f32, x1 as f32, z0 as f32, z1 as f32);
 
             let up = V3::new(0.0, 1.0, 0.0);
@@ -327,57 +437,52 @@ fn build_quads(w: &WorldMap, cam: &Camera3d, rect: Rect) -> Vec<Quad> {
                 &basis,
                 rect,
                 [
-                    nrm(x0f, h, z0f),
-                    nrm(x1f, h, z0f),
-                    nrm(x1f, h, z1f),
-                    nrm(x0f, h, z1f),
+                    nrm(x0f, top_y, z0f),
+                    nrm(x1f, top_y, z0f),
+                    nrm(x1f, top_y, z1f),
+                    nrm(x0f, top_y, z1f),
                 ],
                 up,
-                shade(base, up),
+                shade(tinted, up),
             );
 
-            // Exposed sides only: the wall between this top and a lower neighbour, or the slab
-            // edge at the map border (drawn down to the lowest surface so the world reads solid).
+            // Exposed sides only: the wall between this top and a lower neighbour, or the map
+            // border (drawn down to the lowest surface so the world reads solid).
             for (nh, dx, dz) in [
                 (if i + 1 < cols { top[k + 1] } else { lowest }, 1i32, 0i32),
                 (if i > 0 { top[k - 1] } else { lowest }, -1, 0),
                 (if j + 1 < rows { top[k + cols] } else { lowest }, 0, 1i32),
                 (if j > 0 { top[k - cols] } else { lowest }, 0, -1),
             ] {
-                if nh >= h {
+                let nh_top = nh + 1.0;
+                if nh_top >= top_y {
                     continue;
                 }
                 let corners = if dx != 0 {
                     let xf = if dx > 0 { x1f } else { x0f };
                     [
-                        nrm(xf, nh, z0f),
-                        nrm(xf, nh, z1f),
-                        nrm(xf, h, z1f),
-                        nrm(xf, h, z0f),
+                        nrm(xf, nh_top, z0f),
+                        nrm(xf, nh_top, z1f),
+                        nrm(xf, top_y, z1f),
+                        nrm(xf, top_y, z0f),
                     ]
                 } else {
                     let zf = if dz > 0 { z1f } else { z0f };
                     [
-                        nrm(x0f, nh, zf),
-                        nrm(x1f, nh, zf),
-                        nrm(x1f, h, zf),
-                        nrm(x0f, h, zf),
+                        nrm(x0f, nh_top, zf),
+                        nrm(x1f, nh_top, zf),
+                        nrm(x1f, top_y, zf),
+                        nrm(x0f, top_y, zf),
                     ]
                 };
-                let normal = V3::new(dx as f32, 0.0, dz as f32);
-                push_face(
-                    &mut quads,
-                    &basis,
-                    rect,
-                    corners,
-                    normal,
-                    shade(base, normal),
-                );
+                let n = V3::new(dx as f32, 0.0, dz as f32);
+                push_face(&mut quads, &basis, rect, corners, n, shade(base, n));
             }
 
-            // Water: a translucent sheet at the surface level of a wet column.
+            // Water: a translucent sheet at the water surface (the top of block `wet`).
             let level = wet[k];
-            if level > h {
+            if level.is_finite() {
+                let level = level + 1.0;
                 push_face(
                     &mut quads,
                     &basis,
@@ -395,46 +500,113 @@ fn build_quads(w: &WorldMap, cam: &Camera3d, rect: Rect) -> Vec<Quad> {
         }
     }
 
-    // Painted trees: a trunk column plus a canopy cube, sized in cells so they stay readable when
-    // the preview is decimated (a one-block trunk would be sub-pixel on a large world).
-    let sw = step as f32;
+    // -- decorations -------------------------------------------------------
+    let mut vox: Voxels = HashMap::new();
+
+    // Built-in painted trees: one-block trunk plus a layered canopy, sized in block units.
     'trees: for j in 0..rows {
         for i in 0..cols {
             let k = j * cols + i;
-            let kind = tree[k];
-            if kind == 0 {
+            let code = tree_code[k];
+            if code == 0 {
                 continue;
             }
             if quads.len() >= MAX_QUADS {
                 break 'trees;
             }
-            let h = top[k];
-            let (tx, tz) = (i as f32 * sw + sw * 0.5, j as f32 * sw + sw * 0.5);
-            let (log, leaf) = tree_colors(kind);
-            let trunk_top = h + (2.0 + sw * 0.35).min(6.0);
-            let canopy_top = trunk_top + (1.6 + sw * 0.25).min(3.0);
-            let trunk_half = (sw * 0.16).max(0.35);
-            let canopy_half = (sw * 0.44).max(0.6);
-            push_box(
-                &mut quads, &basis, rect, &nrm, tx, tz, trunk_half, h, trunk_top, log, None,
-            );
-            push_box(
-                &mut quads,
-                &basis,
-                rect,
-                &nrm,
-                tx,
-                tz,
-                canopy_half,
-                trunk_top,
-                canopy_top,
-                leaf,
-                Some(leaf),
-            );
+            let (x, z) = (i * step, j * step);
+            let surface = top[k].max(if wet[k].is_finite() { wet[k] } else { top[k] });
+            if code <= 4 {
+                let kind = TreeKind::from_code(code).unwrap_or(TreeKind::Oak);
+                let shape = tree::painted(kind, 0, x as i32, z as i32, w.tree_style);
+                let (log, leaf) = tree_colors(code);
+                let trunk = shape.trunk() as f32;
+                let r = shape.canopy() as f32 + 0.5;
+                let tcx = x as f32 + step as f32 * 0.5;
+                let tcz = z as f32 + step as f32 * 0.5;
+                let y = surface + 1.0;
+                push_box(
+                    &mut quads,
+                    &basis,
+                    rect,
+                    &nrm,
+                    tcx,
+                    tcz,
+                    0.5,
+                    y,
+                    y + trunk,
+                    log,
+                    None,
+                );
+                let (lower0, lower1) = (y + trunk - 2.0, y + trunk);
+                push_box(
+                    &mut quads,
+                    &basis,
+                    rect,
+                    &nrm,
+                    tcx,
+                    tcz,
+                    r,
+                    lower0,
+                    lower1,
+                    leaf,
+                    Some(leaf),
+                );
+                push_box(
+                    &mut quads,
+                    &basis,
+                    rect,
+                    &nrm,
+                    tcx,
+                    tcz,
+                    1.5,
+                    lower1,
+                    lower1 + 1.0,
+                    leaf,
+                    Some(leaf),
+                );
+            } else if let Some(model) = w
+                .schematics
+                .get((code - 5) as usize)
+                .filter(|e| e.is_tree())
+            {
+                stamp(
+                    &mut vox,
+                    &model.bp,
+                    x as i32,
+                    (surface + 1.0) as i32,
+                    z as i32,
+                );
+            }
         }
+    }
+
+    // Stamped structures.
+    for p in &w.structures {
+        if quads.len() >= MAX_QUADS || vox.len() >= MAX_DECO_BLOCKS {
+            break;
+        }
+        let Some(model) = w
+            .schematics
+            .iter()
+            .find(|e| e.def.key == p.key || e.def.label() == p.key)
+            .filter(|e| !e.is_tree())
+        else {
+            continue;
+        };
+        let x = p.x.clamp(0, width as i32 - 1);
+        let z = p.z.clamp(0, height as i32 - 1);
+        let s = z as usize * width + x as usize;
+        let surface = w.heights[s].round().max(w.water[s].round());
+        stamp(&mut vox, &model.bp, x, surface as i32 + 1 + p.offset, z);
+    }
+
+    if !vox.is_empty() {
+        push_voxels(&mut quads, &basis, rect, &nrm, &vox);
     }
     quads
 }
+
 /// Sort far to near (painter's algorithm) and pack the quads into one mesh.
 fn quads_to_mesh(quads: &mut [Quad]) -> Mesh {
     quads.sort_by(|a, b| {
@@ -507,7 +679,7 @@ pub fn ui_viewport(ui: &mut egui::Ui, ctx: &egui::Context, ed: &mut Editor) {
         rect.left_top() + Vec2::new(10.0, 26.0),
         Align2::LEFT_TOP,
         format!(
-            "{} x {} blocks - drag to orbit - wheel zooms - double-click or R resets",
+            "{} x {} blocks - 1:1:1 - drag to orbit - wheel zooms - double-click or R resets",
             ed.world.width, ed.world.height
         ),
         FontId::proportional(11.0),
@@ -529,7 +701,7 @@ mod tests {
         let mut quads = build_quads(&w, &Camera3d::default(), view_rect());
         assert!(!quads.is_empty(), "expected a non-empty terrain mesh");
         assert!(quads.iter().all(|q| q.depth > 0.0));
-        // A flat 64x48 world decimates to 64x48 cells, one top quad each, no walls or water.
+        // A flat 64x48 world keeps one cell per block: one top quad each, no walls or water.
         assert_eq!(quads.len(), 64 * 48);
         let n = quads.len();
         let mesh = quads_to_mesh(&mut quads);
@@ -549,9 +721,9 @@ mod tests {
             }
         }
         let quads = build_quads(&w, &Camera3d::default(), view_rect());
-        // 1024 blocks / 128 samples = 8-block cells -> 128x128 ground quads, plus water.
-        assert!(quads.len() > 128 * 128);
-        assert!(quads.len() <= 2 * 128 * 128);
+        // 1024 blocks / 256 samples = 4-block cells -> 256x256 ground quads, plus water.
+        assert!(quads.len() > 256 * 256);
+        assert!(quads.len() <= 2 * 256 * 256);
     }
 
     #[test]
@@ -585,7 +757,104 @@ mod tests {
         let i = w.index(20, 20);
         w.tree[i] = 1; // oak
         let quads = build_quads(&w, &Camera3d::default(), view_rect());
-        // Two visible trunk sides, two visible canopy sides and the canopy top.
+        // Trunk: two visible sides. Lower canopy: two sides and a top. Upper canopy: two sides
+        // and a top. (Faces turned away from the camera are culled.)
+        assert_eq!(quads.len(), 64 * 48 + 8);
+    }
+
+    /// A one-block model in the given kind (`tree` or `structure`).
+    fn block_model(key: &str, kind: &str) -> world::SchematicEntry {
+        world::SchematicEntry {
+            def: merna_core::meta::SchematicDef {
+                key: key.into(),
+                file: format!("schematics/{key}.schem"),
+                kind: kind.into(),
+            },
+            bp: Blueprint {
+                name: key.into(),
+                size: [1, 1, 1],
+                palette: vec![merna_core::palette::parse_block("minecraft:oak_planks").unwrap()],
+                blocks: vec![schem::SchemBlock {
+                    x: 0,
+                    y: 0,
+                    z: 0,
+                    block: 0,
+                }],
+            },
+        }
+    }
+
+    #[test]
+    fn structures_and_schematic_trees_render_as_voxels() {
+        // A stamped structure: one cube resting on the surface at (10, 10).
+        let mut w = WorldMap::new_flat("t", "Test", 64, 48, 64, 0, 0);
+        w.schematics.push(block_model("hut", "structure"));
+        w.structures.push(merna_core::meta::StructureDef {
+            key: "hut".into(),
+            x: 10,
+            z: 10,
+            offset: 0,
+        });
+        let quads = build_quads(&w, &Camera3d::default(), view_rect());
+        // Top plus the two sides facing the default camera; the back sides are culled.
+        assert_eq!(quads.len(), 64 * 48 + 3);
+
+        // A painted schematic tree (`5 + 0`) stamps the same model on its column.
+        let mut w = WorldMap::new_flat("t", "Test", 64, 48, 64, 0, 0);
+        w.schematics.push(block_model("pine", "tree"));
+        let i = w.index(20, 20);
+        w.tree[i] = 5;
+        let quads = build_quads(&w, &Camera3d::default(), view_rect());
+        assert_eq!(quads.len(), 64 * 48 + 3);
+
+        // The same code pointing at a structure model is ignored: only `kind = "tree"` models
+        // are painted from `trees.png`.
+        let mut w = WorldMap::new_flat("t", "Test", 64, 48, 64, 0, 0);
+        w.schematics.push(block_model("hut", "structure"));
+        let i = w.index(20, 20);
+        w.tree[i] = 5;
+        let quads = build_quads(&w, &Camera3d::default(), view_rect());
+        assert_eq!(quads.len(), 64 * 48);
+    }
+
+    #[test]
+    fn hidden_voxel_faces_are_culled() {
+        // A 1x2x1 column has 6 + 4 = 10 faces, minus the shared pair, and only the faces turned
+        // towards the camera survive: top, +x, -z on the upper block and +x, -z on the lower.
+        let mut w = WorldMap::new_flat("t", "Test", 64, 48, 64, 0, 0);
+        w.schematics.push(world::SchematicEntry {
+            def: merna_core::meta::SchematicDef {
+                key: "post".into(),
+                file: "schematics/post.schem".into(),
+                kind: "structure".into(),
+            },
+            bp: Blueprint {
+                name: "post".into(),
+                size: [1, 2, 1],
+                palette: vec![merna_core::palette::parse_block("minecraft:oak_log").unwrap()],
+                blocks: vec![
+                    schem::SchemBlock {
+                        x: 0,
+                        y: 0,
+                        z: 0,
+                        block: 0,
+                    },
+                    schem::SchemBlock {
+                        x: 0,
+                        y: 1,
+                        z: 0,
+                        block: 0,
+                    },
+                ],
+            },
+        });
+        w.structures.push(merna_core::meta::StructureDef {
+            key: "post".into(),
+            x: 10,
+            z: 10,
+            offset: 0,
+        });
+        let quads = build_quads(&w, &Camera3d::default(), view_rect());
         assert_eq!(quads.len(), 64 * 48 + 5);
     }
 
