@@ -119,26 +119,50 @@ fn base_name(name: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// Ordered `(side, top)` texture-name pairs to try for a block. The first side texture present in
-/// the pack wins; the top falls back to the side when absent.
+/// Ordered `(side, top)` texture-name pairs to try for a block. The first pair whose side texture
+/// is present in the pack wins; the top falls back to the side when the top texture is absent.
 fn texture_candidates(base: &str) -> Vec<(String, String)> {
-    // Blocks whose top and side need different textures.
-    let grass: &[(&str, &str, &str)] = &[
+    // Blocks whose top and side need different textures (grass-like tops, pillars, oriented
+    // blocks). Minecraft has no single texture for these, so spell the pair out.
+    const SPECIAL: &[(&str, &str, &str)] = &[
         ("grass_block", "grass_block_side", "grass_block_top"),
         ("podzol", "podzol_side", "podzol_top"),
         ("mycelium", "mycelium_side", "mycelium_top"),
         ("dirt_path", "dirt_path_side", "dirt_path_top"),
-        ("grass_path", "dirt_path_side", "dirt_path_top"),
         ("farmland", "dirt", "farmland"),
         ("crimson_nylium", "crimson_nylium_side", "crimson_nylium"),
         ("warped_nylium", "warped_nylium_side", "warped_nylium"),
+        ("quartz_block", "quartz_block_side", "quartz_block_top"),
+        ("quartz_pillar", "quartz_pillar_side", "quartz_pillar_top"),
+        (
+            "chiseled_quartz_block",
+            "chiseled_quartz_block",
+            "chiseled_quartz_block_top",
+        ),
+        (
+            "smooth_quartz",
+            "quartz_block_bottom",
+            "quartz_block_bottom",
+        ),
+        ("moss_carpet", "moss_block", "moss_block"),
+        ("water", "water_still", "water_still"),
+        ("lava", "lava_still", "lava_still"),
+        ("purpur_pillar", "purpur_pillar", "purpur_pillar_top"),
+        ("bone_block", "bone_block_side", "bone_block_top"),
+        ("basalt", "basalt_side", "basalt_top"),
+        ("hay_block", "hay_block_side", "hay_block_top"),
+        (
+            "muddy_mangrove_roots",
+            "muddy_mangrove_roots_side",
+            "muddy_mangrove_roots_top",
+        ),
     ];
-    for &(block, side, top) in grass {
+    for &(block, side, top) in SPECIAL {
         if base == block {
             return vec![(side.to_string(), top.to_string())];
         }
     }
-    // Logs / woods / stems: `_top` on the top face.
+    // Logs / woods / stems: the `_top` texture goes on the top face.
     for suffix in ["_log", "_wood", "_stem", "_hyphae"] {
         if base.ends_with(suffix) {
             let (s, t) = if suffix == "_wood" || suffix == "_hyphae" {
@@ -149,8 +173,7 @@ fn texture_candidates(base: &str) -> Vec<(String, String)> {
             return vec![(s, t)];
         }
     }
-    // Shape blocks: try to fall back to the base material's texture.
-    let mut out: Vec<(String, String)> = vec![(base.to_string(), base.to_string())];
+    // Shape blocks: fall back to the base material's texture.
     const SHAPES: &[&str] = &[
         "_stairs",
         "_slab",
@@ -168,44 +191,110 @@ fn texture_candidates(base: &str) -> Vec<(String, String)> {
         "_bars",
     ];
     for &shape in SHAPES {
-        if let Some(stem) = base.strip_suffix(shape) {
-            let stem = stem.to_string();
-            let wood = matches!(
-                stem.as_str(),
-                "oak"
-                    | "spruce"
-                    | "birch"
-                    | "jungle"
-                    | "acacia"
-                    | "dark_oak"
-                    | "mangrove"
-                    | "cherry"
-                    | "bamboo"
-                    | "crimson"
-                    | "warped"
-            );
-            let mut push = |s: String| {
-                let t = s.clone();
-                let pair = (s, t);
-                if !out.contains(&pair) {
-                    out.push(pair);
-                }
-            };
-            // Trapdoors, doors, signs and banners have their own texture.
-            if shape == "_trapdoor" || shape == "_door" || shape == "_sign" || shape == "_banner" {
-                push(base.to_string());
-            }
-            push(stem.clone());
-            if stem.contains("brick") {
-                push(format!("{stem}s"));
-            }
-            if wood {
-                push(format!("{stem}_planks"));
-            }
-            break;
+        let Some(stem) = base.strip_suffix(shape) else {
+            continue;
+        };
+        // `smooth_quartz` shapes use the plain quartz bottom texture.
+        let stem = if stem == "smooth_quartz" {
+            "quartz_block_bottom"
+        } else {
+            stem
+        };
+        let mut out: Vec<(String, String)> = Vec::new();
+        // Shapes with a texture of their own (glass panes, iron bars, trapdoors, doors, signs).
+        if matches!(
+            shape,
+            "_trapdoor" | "_door" | "_sign" | "_banner" | "_pane" | "_bars" | "_carpet"
+        ) {
+            out.push((base.to_string(), base.to_string()));
+        }
+        // Carpets reuse the matching wool texture (there is no `white_carpet` texture).
+        if shape == "_carpet" {
+            out.push((format!("{stem}_wool"), format!("{stem}_wool")));
+            return out;
+        }
+        // The material, best first: an exact name, a distinct top, a `_block` variant (quartz,
+        // bone, hay, ...), plural brick/tile names, then planks for wood shapes.
+        out.push((stem.to_string(), format!("{stem}_top")));
+        out.push((stem.to_string(), stem.to_string()));
+        out.push((format!("{stem}_block_side"), format!("{stem}_block_top")));
+        out.push((format!("{stem}_block"), format!("{stem}_block")));
+        if stem.ends_with("brick") || stem.ends_with("tile") {
+            out.push((format!("{stem}s"), format!("{stem}s")));
+        }
+        if is_wood(stem) {
+            out.push((format!("{stem}_planks"), format!("{stem}_planks")));
+        }
+        return out;
+    }
+    vec![(base.to_string(), base.to_string())]
+}
+
+/// True for the wood species whose shapes name their planks `<stem>_planks`.
+fn is_wood(stem: &str) -> bool {
+    matches!(
+        stem,
+        "oak"
+            | "spruce"
+            | "birch"
+            | "jungle"
+            | "acacia"
+            | "dark_oak"
+            | "mangrove"
+            | "cherry"
+            | "pale_oak"
+            | "bamboo"
+            | "crimson"
+            | "warped"
+    )
+}
+
+/// The default vanilla tint baked into a greyscale block texture (the plains-biome grass, foliage
+/// and water colours). Minecraft multiplies these at runtime; we bake them into the atlas so the
+/// preview looks right. `None` for textures vanilla leaves untinted.
+fn tint_for(stem: &str) -> Option<[u8; 3]> {
+    const GRASS: [u8; 3] = [0x91, 0xBD, 0x59];
+    const FOLIAGE: [u8; 3] = [0x77, 0xAB, 0x2F];
+    const SPRUCE: [u8; 3] = [0x61, 0x99, 0x61];
+    const BIRCH: [u8; 3] = [0x80, 0xA7, 0x55];
+    const WATER: [u8; 3] = [0x3F, 0x76, 0xE4];
+    Some(match stem {
+        "grass_block_top" | "short_grass" | "tall_grass_top" | "tall_grass_bottom" | "fern"
+        | "large_fern_top" | "large_fern_bottom" | "lily_pad" => GRASS,
+        "spruce_leaves" => SPRUCE,
+        "birch_leaves" => BIRCH,
+        "oak_leaves" | "jungle_leaves" | "acacia_leaves" | "dark_oak_leaves"
+        | "mangrove_leaves" | "vine" => FOLIAGE,
+        "water_still" | "water_flow" => WATER,
+        _ => return None,
+    })
+}
+
+/// True when a colour is (nearly) greyscale, so a vanilla tint should be applied to it.
+fn greyscale(c: [u8; 3]) -> bool {
+    let mx = c[0].max(c[1]).max(c[2]);
+    let mn = c[0].min(c[1]).min(c[2]);
+    mx - mn <= 12
+}
+
+/// Average RGB over the opaque pixels of a texture's first frame.
+fn frame_avg(rgba: &[u8], w: usize, h: usize) -> [u8; 3] {
+    let frame_h = if h > w && h % w == 0 { w } else { h };
+    let mut sum = [0u64; 3];
+    let mut n = 0u64;
+    for i in 0..w * frame_h {
+        if rgba[i * 4 + 3] > 8 {
+            sum[0] += rgba[i * 4] as u64;
+            sum[1] += rgba[i * 4 + 1] as u64;
+            sum[2] += rgba[i * 4 + 2] as u64;
+            n += 1;
         }
     }
-    out
+    if n == 0 {
+        [140, 140, 140]
+    } else {
+        [(sum[0] / n) as u8, (sum[1] / n) as u8, (sum[2] / n) as u8]
+    }
 }
 
 /// Load a resource pack from a folder or a `.zip`.
@@ -216,8 +305,8 @@ pub fn load_pack(path: &Path) -> Result<TexturePack, String> {
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "resource pack".into());
 
-    // texture-name (file stem) -> PNG bytes
-    let mut files: HashMap<String, Vec<u8>> = HashMap::new();
+    // texture-name (file stem) -> (is it the minecraft namespace, PNG bytes)
+    let mut files: HashMap<String, (bool, Vec<u8>)> = HashMap::new();
     let is_zip = path
         .extension()
         .map(|e| e.eq_ignore_ascii_case("zip") || e.eq_ignore_ascii_case("jar"))
@@ -234,9 +323,20 @@ pub fn load_pack(path: &Path) -> Result<TexturePack, String> {
             };
             let entry_name = entry.name().to_string();
             if let Some(stem) = block_texture_stem(&entry_name) {
+                let is_mc = entry_name
+                    .replace('\\', "/")
+                    .to_ascii_lowercase()
+                    .starts_with("assets/minecraft/");
                 let mut bytes = Vec::new();
                 if entry.read_to_end(&mut bytes).is_ok() {
-                    files.insert(stem, bytes);
+                    // Prefer the minecraft namespace over any mod's same-named texture.
+                    let keep = files
+                        .get(&stem)
+                        .map(|(prev_mc, _)| is_mc || !*prev_mc)
+                        .unwrap_or(true);
+                    if keep {
+                        files.insert(stem, (is_mc, bytes));
+                    }
                 }
             }
         }
@@ -255,7 +355,7 @@ pub fn load_pack(path: &Path) -> Result<TexturePack, String> {
                     p.file_stem().map(|s| s.to_string_lossy().to_string()),
                     std::fs::read(&p),
                 ) {
-                    files.insert(stem.to_ascii_lowercase(), bytes);
+                    files.insert(stem.to_ascii_lowercase(), (true, bytes));
                 }
             }
         }
@@ -270,7 +370,7 @@ pub fn load_pack(path: &Path) -> Result<TexturePack, String> {
     // Decode every PNG, note its pixel size, and keep the RGBA buffer.
     let mut decoded: Vec<(String, usize, usize, Vec<u8>)> = Vec::new();
     let mut max_dim = 16usize;
-    for (stem, bytes) in files {
+    for (stem, (_is_mc, bytes)) in files {
         if let Some((w, h, rgba)) = decode_png_rgba(&bytes) {
             // Size tiles from the frame width, so an animated vertical strip (e.g. water,
             // 16x512) does not blow the atlas up to 64 px tiles.
@@ -295,6 +395,9 @@ pub fn load_pack(path: &Path) -> Result<TexturePack, String> {
         let (cx, cy) = (slot % per_row, slot / per_row);
         let ox = cx * tile;
         let oy = cy * tile;
+        // Bake the vanilla tint into greyscale textures (leaves, grass, water) so the preview
+        // matches the game instead of showing grey.
+        let tint = tint_for(stem).filter(|_| greyscale(frame_avg(rgba, w, h)));
         let mut sum = [0u64; 3];
         let mut n = 0u64;
         for ty in 0..tile {
@@ -305,6 +408,15 @@ pub fn load_pack(path: &Path) -> Result<TexturePack, String> {
                 let sy = if h > w && h % w == 0 { sy % w } else { sy };
                 let si = (sy * w + sx) * 4;
                 let px = [rgba[si], rgba[si + 1], rgba[si + 2], rgba[si + 3]];
+                let px = match tint {
+                    Some(t) => [
+                        (px[0] as u16 * t[0] as u16 / 255) as u8,
+                        (px[1] as u16 * t[1] as u16 / 255) as u8,
+                        (px[2] as u16 * t[2] as u16 / 255) as u8,
+                        px[3],
+                    ],
+                    None => px,
+                };
                 let oi = ((oy + ty) * atlas_side + (ox + tx)) * 4;
                 atlas[oi..oi + 4].copy_from_slice(&px);
                 if px[3] > 8 {
@@ -591,6 +703,45 @@ mod tests {
     }
 
     #[test]
+    fn heuristics_prefer_distinct_tops_and_shape_fallbacks() {
+        // Sandstone-family shapes use `sandstone` on the sides and `sandstone_top` on top.
+        let s = texture_candidates("sandstone_stairs");
+        assert_eq!(
+            (s[0].0.as_str(), s[0].1.as_str()),
+            ("sandstone", "sandstone_top")
+        );
+        // Quartz shapes fall back to the `_block` textures.
+        assert!(texture_candidates("quartz_stairs")
+            .iter()
+            .any(|(side, top)| side == "quartz_block_side" && top == "quartz_block_top"));
+        // Carpets fall back to wool (there is no `white_carpet` texture).
+        assert!(texture_candidates("white_carpet")
+            .iter()
+            .any(|(side, _)| side == "white_wool"));
+        // Deepslate tile shapes fall back to `deepslate_tiles`.
+        assert!(texture_candidates("deepslate_tile_stairs")
+            .iter()
+            .any(|(side, _)| side == "deepslate_tiles"));
+        // Logs keep a distinct top.
+        let log = texture_candidates("spruce_log");
+        assert_eq!(
+            (log[0].0.as_str(), log[0].1.as_str()),
+            ("spruce_log", "spruce_log_top")
+        );
+    }
+
+    #[test]
+    fn greyscale_vanilla_textures_get_the_right_tint() {
+        assert_eq!(tint_for("oak_leaves"), Some([0x77, 0xAB, 0x2F]));
+        assert_eq!(tint_for("spruce_leaves"), Some([0x61, 0x99, 0x61]));
+        assert_eq!(tint_for("water_still"), Some([0x3F, 0x76, 0xE4]));
+        assert_eq!(tint_for("grass_block_top"), Some([0x91, 0xBD, 0x59]));
+        assert_eq!(tint_for("stone"), None);
+        assert!(greyscale([140, 140, 140]));
+        assert!(!greyscale([148, 192, 101]));
+    }
+
+    #[test]
     fn loads_a_pack_folder_and_resolves_blocks() {
         let dir = std::env::temp_dir().join(format!("merna_pack_{}", std::process::id()));
         let block = dir.join("assets/minecraft/textures/block");
@@ -634,6 +785,35 @@ mod tests {
         assert_ne!(stone.side, u32::MAX);
         assert_eq!(stone.avg, [120, 120, 120]);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn loads_a_pack_tints_greyscale_leaves_only() {
+        let dir = std::env::temp_dir().join(format!("merna_tint_{}", std::process::id()));
+        let block = dir.join("assets/minecraft/textures/block");
+        std::fs::create_dir_all(&block).unwrap();
+        // A greyscale leaves texture (like vanilla) must be tinted green.
+        std::fs::write(
+            block.join("oak_leaves.png"),
+            png_bytes([144, 144, 144, 255]),
+        )
+        .unwrap();
+        // An already-coloured leaves texture must be left alone.
+        std::fs::write(
+            block.join("spruce_leaves.png"),
+            png_bytes([100, 160, 90, 255]),
+        )
+        .unwrap();
+
+        let pack = load_pack(&dir).unwrap();
+        let oak = pack.face("minecraft:oak_leaves").avg;
+        assert!(
+            oak[1] > oak[0] && oak[0] > oak[2],
+            "greyscale leaves should be tinted: {oak:?}"
+        );
+        let spruce = pack.face("minecraft:spruce_leaves").avg;
+        assert_eq!(spruce, [100, 160, 90], "coloured leaves must stay untinted");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn version_jar(root: &Path, version: &str, rgba: [u8; 4]) {
