@@ -283,6 +283,64 @@ fn hash(seed: u64, x: i32, z: i32) -> u64 {
     h ^ (h >> 31)
 }
 
+/// Deterministic per-cell noise for the painted-tree scatter. There is no RNG state, so the same
+/// cell always proposes the same tree: repeated strokes, undo/redo and reloaded scenes agree.
+fn cell_noise(x: i32, z: i32) -> u32 {
+    let mut h = (x as u32)
+        .wrapping_mul(0x9E37_79B1)
+        .wrapping_add((z as u32).wrapping_mul(0x85EB_CA77));
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2C1B_3C6D);
+    h ^= h >> 12;
+    h = h.wrapping_mul(0x297A_2D39);
+    h ^ (h >> 15)
+}
+
+/// Scatter painted-tree candidates over the inclusive rectangle `(x0, z0, x1, z1)`.
+///
+/// One candidate lands in each `spacing` x `spacing` cell, jittered inside the cell so trunks do
+/// not line up. `weight` says how much of the brush covers a point (`0..1`, `None` = outside); a
+/// candidate is accepted with probability `weight * density / 100`. With `spacing = 1` every column
+/// is a candidate, which reproduces an exact raster when `density = 100`.
+pub fn scatter(
+    (x0, z0, x1, z1): (i32, i32, i32, i32),
+    spacing: u8,
+    density: u8,
+    weight: impl Fn(i32, i32) -> Option<f32>,
+    mut put: impl FnMut(i32, i32),
+) {
+    let step = spacing.max(1) as i32;
+    let density = density.clamp(1, 100) as f32 / 100.0;
+    let accept = |h: u32, k: f32| ((h >> 16) & 0xff) as f32 / 255.0 <= k * density;
+    if step == 1 {
+        for z in z0..=z1 {
+            for x in x0..=x1 {
+                let Some(k) = weight(x, z) else { continue };
+                if accept(cell_noise(x, z), k) {
+                    put(x, z);
+                }
+            }
+        }
+        return;
+    }
+    let jitter = (step / 3).max(1);
+    let span = (2 * jitter + 1) as u32;
+    for gz in z0.div_euclid(step)..=z1.div_euclid(step) {
+        for gx in x0.div_euclid(step)..=x1.div_euclid(step) {
+            let h = cell_noise(gx, gz);
+            let x = gx * step + step / 2 + (h % span) as i32 - jitter;
+            let z = gz * step + step / 2 + ((h >> 8) % span) as i32 - jitter;
+            if x < x0 || x > x1 || z < z0 || z > z1 {
+                continue;
+            }
+            let Some(k) = weight(x, z) else { continue };
+            if accept(h, k) {
+                put(x, z);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,5 +422,33 @@ mod tests {
         assert!((1..TREE_DY as i32).contains(&max_dy));
         assert!(is_tree_block("minecraft:oak_leaves"));
         assert!(!is_tree_block("minecraft:grass_block"));
+    }
+    #[test]
+    fn scatter_leaves_gaps_and_fills_exact_at_spacing_one() {
+        let mut cells = Vec::new();
+        scatter(
+            (0, 0, 63, 63),
+            4,
+            100,
+            |_, _| Some(1.0),
+            |x, z| cells.push((x, z)),
+        );
+        assert!(cells.len() > 100, "only {} cells", cells.len());
+        for (i, a) in cells.iter().enumerate() {
+            for b in &cells[i + 1..] {
+                let d = (a.0 - b.0).abs().max((a.1 - b.1).abs());
+                assert!(d >= 2, "{a:?} and {b:?} are adjacent");
+            }
+        }
+
+        let mut all = Vec::new();
+        scatter(
+            (0, 0, 7, 7),
+            1,
+            100,
+            |_, _| Some(1.0),
+            |x, z| all.push((x, z)),
+        );
+        assert_eq!(all.len(), 64);
     }
 }

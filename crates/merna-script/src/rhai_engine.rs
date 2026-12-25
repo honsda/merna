@@ -167,7 +167,17 @@ pub fn run_source(src: &str, base: &Path, name: &str) -> Result<Run, String> {
         |s: SceneHandle, opts: Map| -> Result<(), Box<EvalAltResult>> {
             let rect = rect_of(&opts)?;
             let kind = need_int(&opts, "kind")?.clamp(0, 255) as u8;
-            push(&s, Step::Tree { rect, kind })
+            let spacing = int(&opts, "spacing").unwrap_or(1).clamp(1, 64) as u8;
+            let density = int(&opts, "density").unwrap_or(100).clamp(1, 100) as u8;
+            push(
+                &s,
+                Step::Tree {
+                    rect,
+                    kind,
+                    spacing,
+                    density,
+                },
+            )
         },
     );
     engine.register_fn(

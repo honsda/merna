@@ -71,6 +71,8 @@ fn rhai_script_builds_the_same_steps_as_the_rust_builder() {
     want.push(Step::Tree {
         rect: Rect::new(1, 1, 2, 2),
         kind: 1,
+        spacing: 1,
+        density: 100,
     });
     assert_eq!(&got[..6], steps(&want));
 }
@@ -250,5 +252,50 @@ fn a_script_exports_and_verifies_a_world() {
     assert!(verify.ok, "{verify:?}");
     assert_eq!(verify.block_mismatches, 0);
     assert!(dir.join("world/region/r.0.0.mca").is_file());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tree_spacing_scatters_instead_of_filling_every_column() {
+    let dir = scratch("tree-spacing");
+    let src = r#"
+        let s = scene_new(#{ id: "t", width: 64, height: 64 });
+        s.tree(#{ rect: [0, 0, 64, 64], kind: 1, spacing: 4, density: 100 });
+        s.save("maps");
+    "#;
+    let run = run_source(src, &dir, "test").unwrap();
+    assert_eq!(
+        run.pipelines[0].steps[0],
+        Step::Tree {
+            rect: Rect::new(0, 0, 64, 64),
+            kind: 1,
+            spacing: 4,
+            density: 100,
+        }
+    );
+    run.pipelines[0].run(&dir).unwrap();
+    let scene = Scene::load(&dir.join("maps")).unwrap();
+    let trees: Vec<(i32, i32)> = (0..64i32)
+        .flat_map(|z| (0..64i32).map(move |x| (x, z)))
+        .filter(|&(x, z)| scene.trees[scene.index(x, z)] != 0)
+        .collect();
+    assert!(trees.len() > 100, "only {} trees", trees.len());
+    for (i, a) in trees.iter().enumerate() {
+        for b in &trees[i + 1..] {
+            let d = (a.0 - b.0).abs().max((a.1 - b.1).abs());
+            assert!(d >= 2, "trunks at {a:?} and {b:?} are adjacent");
+        }
+    }
+
+    // The default (spacing 1, density 100) still paints exactly, column by column.
+    let src = r#"
+        let s = scene_new(#{ id: "t", width: 16, height: 16 });
+        s.tree(#{ rect: [0, 0, 16, 16], kind: 2 });
+        s.save("flat");
+    "#;
+    let run = run_source(src, &dir, "test").unwrap();
+    run.pipelines[0].run(&dir).unwrap();
+    let scene = Scene::load(&dir.join("flat")).unwrap();
+    assert!(scene.trees.iter().all(|&t| t == 2));
     let _ = fs::remove_dir_all(&dir);
 }

@@ -259,6 +259,14 @@ Trees can be painted or scattered. A painted `trees.png` (8-bit grey, 1 px per b
 hand; the exporter plants one tree on every nonzero column, on any material, regardless of the
 terrain rules below.
 
+The brush does the spacing, not the exporter. Painted trees are placed exactly where the raster says,
+so a stroke that marked every column would produce a solid carpet — the **Spacing** control (one tree
+per N × N cell, default 4) and **Density** (share of cells that get a tree) keep gaps between trunks
+while you paint. A spaced stroke replaces the trees it covers, so raising the spacing or lowering the
+density thins an existing clump as you repaint; Spacing `off` paints exactly per column and the
+eraser always clears. A hand-written or scripted `trees.png` is taken literally: if you fill a
+rectangle with `1`, you get a tree on every block.
+
 Unpainted columns can be filled by a deterministic scatter: with `--trees oak` (or `birch`, `spruce`,
 `mixed`) the exporter derives trees from the world seed over dry, flat grass/podzol columns, so the
 same scene and seed always give the same forest and no extra raster is needed. A density such as
@@ -510,10 +518,11 @@ Terrain profile (a clean deterministic version of WorldPainter's, not a copy of 
   `java.util.Random(0)`, 4-octave `FastPerlin` noise with seed offset 110335839, float-height top
   block), unit-tested against a Java oracle built from the WorldPainter jars.
 
-Deliberately **not** reimplemented: `.world` format, resource packs/painting tools beyond the four
-rasters, layers, custom objects/schematics, caves, tunnels, ores, biome schemes, pre-1.18 platforms,
-plugins/scripts, lighting. See [`docs/worldpainter-analysis.md`](docs/worldpainter-analysis.md) for
-the full feature comparison.
+Deliberately **not** reimplemented: the `.world` format and its object model, resource packs/painting
+tools beyond the four rasters, layers, custom object layers (`.bo2/.bo3`), caves, tunnels, ores,
+biome schemes, pre-1.18 platforms, plugins/scripts, lighting. Imported `.schem`/`.nbt`/`.schematic`/
+`.litematic` models are supported as painted trees and stamped structures. See
+[`docs/worldpainter-analysis.md`](docs/worldpainter-analysis.md) for the full feature comparison.
 
 ## Verification
 
@@ -671,8 +680,10 @@ or drop a folder containing `height.png` on the window) and paint it:
 - **Material** and **Biome** tools — paint any of the 10 surface materials or any biome in the
   scene's biome table.
 - **Trees** tool — paint trees (oak, birch, spruce or the eraser) straight onto the terrain with the
-  brush; the painted layer is saved as `trees.png` next to the other rasters. Painted trees are
-  planted on any material and take precedence over the exporter's `--trees` scatter.
+  brush; the painted layer is saved as `trees.png` next to the other rasters. **Spacing** (blocks
+  between trunks) and **Density** (%) scatter the brush instead of filling every column, so a forest
+  keeps gaps; imported `.schem`/`.nbt`/`.litematic` models can be painted as trees too. Painted trees
+  are planted on any material and take precedence over the exporter's `--trees` scatter.
 - **Viewport** — left button paints, right/middle drag pans, wheel or pinch zooms around the cursor,
   **Fit view** resets. The live preview is shaded (hillshade, material colour, water depth, biome
   tint); the readout in the bottom-left shows zoom, x/z, height, water, material and biome under the

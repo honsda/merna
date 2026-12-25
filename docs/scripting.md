@@ -54,7 +54,7 @@ copied anywhere.
 | `water` | `rect`, `level` (omit to drain) | set the water level |
 | `biome` | `rect`, `biome` | paint a biome key from `meta.biomes` |
 | `filter` | `above`, `below`, `only_on`, `set_terrain`, `add_height` | select columns, then change them |
-| `tree` | `rect`, `kind` | paint the tree layer: 1 oak, 2 birch, 3 spruce, 4 mixed, `5 + i` the `i`-th schematic |
+| `tree` | `rect`, `kind`, `spacing`, `density` | paint the tree layer: 1 oak, 2 birch, 3 spruce, 4 mixed, `5 + i` the `i`-th schematic. `spacing` (default 1 = every column) scatters one tree per `spacing` x `spacing` cell; `density` (default 100) thins the cells |
 | `stamp` | `key`, `x`, `z`, `offset` | place a schematic from `meta.schematics` |
 | `log` | message | a line in the run report |
 | `save` | path or `#{ dir: … }` | write the maps and `meta.json` |

@@ -283,9 +283,13 @@ extend a scene; the GUI writes them, and a hand-built scene can too.
 * `tree_style` overrides the built-in tree shape (`0` = automatic per kind; trunk `2..16`,
   canopy radius `1..3`). It applies to painted trees and to the `--trees` scatter.
 * `schematics` lists models relative to the scene folder. Supported formats are Sponge `.schem`
-  v2/v3, Minecraft structure `.nbt` and MCEdit `.schematic`; the GUI normalises imports to
-  Sponge v3 when it saves, so a scene folder is self-contained. `kind: "tree"` models are planted
-  from `trees.png` (`5 + i`, where `i` is the index in this array); any other kind is a structure.
+  v2/v3 (WorldEdit, WorldPainter), Minecraft structure `.nbt` (structure block), MCEdit
+  `.schematic` and Litematica `.litematic`; the GUI normalises imports to Sponge v3 when it saves,
+  so a scene folder is self-contained. `.litematic` files are merged across regions, palette
+  indices are unpacked from their bit array, and the model is trimmed to the bounding box. Block
+  entities, entities and pending ticks are dropped; only block states are kept. `kind: "tree"`
+  models are planted from `trees.png` (`5 + i`, where `i` is the index in this array); any other
+  kind is a structure.
 * `structures` is a placement list, not a raster: each entry stamps its model with the bottom
   centre on the surface at `(x, z)`, plus `offset` blocks vertically. Stamping respects the
   chunk border, so a model can cross regions.

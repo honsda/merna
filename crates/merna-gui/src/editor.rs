@@ -99,6 +99,10 @@ pub struct Editor {
     biome: usize,
     /// Tree brush value: 0 erases, 1..=4 built-in kinds, `5 + i` = `world.schematics[i]`.
     tree_kind: u8,
+    /// Minimum spacing between painted trees, in blocks (1 = paint every column).
+    tree_spacing: u8,
+    /// Share of eligible tree slots that get a tree, in percent.
+    tree_density: u8,
     /// Brush pattern (built-in shape or a custom mask).
     pattern: Pattern,
     /// Custom masks loaded from `brushes/` folders.
@@ -171,6 +175,8 @@ impl Editor {
             material: 0,
             biome: 0,
             tree_kind: 1,
+            tree_spacing: 4,
+            tree_density: 70,
             pattern: Pattern::Round,
             brushes,
             structure_sel,
@@ -285,6 +291,8 @@ impl Editor {
         let material = self.material;
         let biome = self.biome;
         let tree_kind = self.tree_kind;
+        let tree_spacing = self.tree_spacing.max(1) as i32;
+        let tree_density = self.tree_density.clamp(1, 100) as u32;
         let pattern = self.pattern;
         let custom: Option<(usize, usize, Vec<u8>)> = match pattern {
             Pattern::Custom(i) => self
@@ -451,13 +459,36 @@ impl Editor {
                 }
             }
             Tool::Tree => {
-                for z in z0..=z1 {
-                    for x in x0..=x1 {
-                        if falloff(x, z).is_none() {
-                            continue;
+                // Spacing 1 and the eraser paint per column; anything else scatters one
+                // candidate per `spacing` x `spacing` cell so a stroke leaves gaps between
+                // trunks instead of a solid carpet.
+                if tree_spacing <= 1 || tree_kind == 0 {
+                    for z in z0..=z1 {
+                        for x in x0..=x1 {
+                            if falloff(x, z).is_none() {
+                                continue;
+                            }
+                            w.tree[idx(x, z)] = tree_kind;
                         }
-                        w.tree[idx(x, z)] = tree_kind;
                     }
+                } else {
+                    // A spaced brush replaces the trees under it: clear the footprint, then
+                    // scatter one candidate per cell. Without the clear, repainting an old
+                    // dense stroke (or lowering the density) would leave the clump behind.
+                    for z in z0..=z1 {
+                        for x in x0..=x1 {
+                            if falloff(x, z).is_some() {
+                                w.tree[idx(x, z)] = 0;
+                            }
+                        }
+                    }
+                    merna_core::tree::scatter(
+                        (x0, z0, x1, z1),
+                        tree_spacing as u8,
+                        tree_density as u8,
+                        |x, z| falloff(x, z),
+                        |x, z| w.tree[idx(x, z)] = tree_kind,
+                    );
                 }
             }
             // Structures are placed once per click (see `stroke_to`), not painted per dab.
@@ -1961,14 +1992,43 @@ fn editor_tools_ui(ui: &mut egui::Ui, ed: &mut Editor, _actions: &mut Vec<Act>) 
                         }),
                 );
             });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Spacing").small().color(MUTED));
+                ui.add(
+                    egui::DragValue::new(&mut ed.tree_spacing)
+                        .range(1..=16)
+                        .speed(1.0)
+                        .custom_formatter(|n, _| {
+                            if n <= 1.0 {
+                                "off".into()
+                            } else {
+                                format!("{n:.0} blocks")
+                            }
+                        }),
+                )
+                .on_hover_text(
+                    "Grid cell in blocks: one tree per cell, so 4 leaves gaps between trunks. \
+                     1 paints every column. A spaced stroke replaces the trees under the brush.",
+                );
+                ui.label(RichText::new("Density").small().color(MUTED));
+                ui.add(
+                    egui::DragValue::new(&mut ed.tree_density)
+                        .range(5..=100)
+                        .speed(1.0)
+                        .suffix("%"),
+                )
+                .on_hover_text("Share of the cells in the brush that receive a tree.");
+            });
             if ui
                 .button("Import tree model…")
-                .on_hover_text("Schematic (.schem, .nbt, .schematic) painted like a tree")
+                .on_hover_text(
+                    "Schematic (.schem, .nbt, .schematic, .litematic) painted like a tree",
+                )
                 .clicked()
             {
                 if let Some(path) = rfd::FileDialog::new()
                     .set_title("Import a schematic as a tree")
-                    .add_filter("Schematic", &["schem", "nbt", "schematic"])
+                    .add_filter("Schematic", &["schem", "nbt", "schematic", "litematic"])
                     .pick_file()
                 {
                     match ed.import_schematic(&path, "tree") {
@@ -2059,12 +2119,14 @@ fn editor_tools_ui(ui: &mut egui::Ui, ed: &mut Editor, _actions: &mut Vec<Act>) 
             }
             if ui
                 .button("Import structure model…")
-                .on_hover_text("Schematic (.schem, .nbt, .schematic) stamped as a building")
+                .on_hover_text(
+                    "Schematic (.schem, .nbt, .schematic, .litematic) stamped as a building",
+                )
                 .clicked()
             {
                 if let Some(path) = rfd::FileDialog::new()
                     .set_title("Import a schematic as a structure")
-                    .add_filter("Schematic", &["schem", "nbt", "schematic"])
+                    .add_filter("Schematic", &["schem", "nbt", "schematic", "litematic"])
                     .pick_file()
                 {
                     match ed.import_schematic(&path, "structure") {
@@ -2372,4 +2434,89 @@ pub fn spawn_export_job(
         let _ = tx.send(crate::JobMsg::Done(outcome));
         ctx_d.request_repaint();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn editor(tool: Tool) -> Editor {
+        let w = WorldMap::new_flat("t", "T", 64, 64, 70, 0, 0);
+        let mut ed = Editor::from_world(w, None);
+        ed.tool = tool;
+        ed.radius = 12.0;
+        ed.strength_pct = 100.0;
+        ed.pattern = Pattern::Round;
+        ed
+    }
+
+    /// The tree brush scatters one candidate per cell, so a stroke leaves gaps instead of
+    /// painting every column under the brush.
+    #[test]
+    fn tree_brush_leaves_gaps_between_trunks() {
+        let mut ed = editor(Tool::Tree);
+        ed.tree_kind = 1;
+        ed.tree_spacing = 4;
+        ed.tree_density = 100;
+        ed.apply_dab(32.0, 32.0, 0.0);
+
+        let trees: Vec<(i32, i32)> = (0..64)
+            .flat_map(|z| (0..64).map(move |x| (x, z)))
+            .filter(|&(x, z)| ed.world.tree[z as usize * 64 + x as usize] != 0)
+            .collect();
+        // A 12-block brush covers ~28 cells of 4x4; the falloff thins most rim cells.
+        assert!(trees.len() > 5, "only {} trees", trees.len());
+        assert!(trees.len() < 60, "{} trees is a carpet", trees.len());
+        for (i, a) in trees.iter().enumerate() {
+            for b in &trees[i + 1..] {
+                let d = (a.0 - b.0).abs().max((a.1 - b.1).abs());
+                assert!(d >= 2, "trunks at {a:?} and {b:?} are adjacent");
+            }
+        }
+    }
+
+    /// Repainting an existing dense clump with a spaced brush thins it instead of layering on top.
+    #[test]
+    fn spaced_repaint_thins_an_existing_clump() {
+        let mut ed = editor(Tool::Tree);
+        ed.tree_kind = 1;
+        ed.tree_spacing = 1;
+        ed.apply_dab(32.0, 32.0, 0.0);
+        let dense = ed.world.tree.iter().filter(|&&t| t != 0).count();
+        assert!(dense > 300, "{dense}");
+
+        ed.tree_spacing = 4;
+        ed.tree_density = 100;
+        ed.apply_dab(32.0, 32.0, 0.0);
+        let thin = ed.world.tree.iter().filter(|&&t| t != 0).count();
+        assert!(thin * 2 < dense, "{thin} vs {dense}");
+        let trees: Vec<(i32, i32)> = (0..64)
+            .flat_map(|z| (0..64).map(move |x| (x, z)))
+            .filter(|&(x, z)| ed.world.tree[z as usize * 64 + x as usize] != 0)
+            .collect();
+        for (i, a) in trees.iter().enumerate() {
+            for b in &trees[i + 1..] {
+                assert!((a.0 - b.0).abs().max((a.1 - b.1).abs()) >= 2, "{a:?} {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn tree_density_and_eraser() {
+        let mut ed = editor(Tool::Tree);
+        ed.tree_kind = 1;
+        ed.tree_spacing = 4;
+        ed.tree_density = 20;
+        ed.apply_dab(32.0, 32.0, 0.0);
+        let sparse = ed.world.tree.iter().filter(|&&t| t != 0).count();
+
+        ed.tree_density = 100;
+        ed.apply_dab(32.0, 32.0, 0.0);
+        let dense = ed.world.tree.iter().filter(|&&t| t != 0).count();
+        assert!(sparse > 0 && sparse < dense, "{sparse} vs {dense}");
+
+        ed.tree_kind = 0;
+        ed.apply_dab(32.0, 32.0, 0.0);
+        assert!(ed.world.tree.iter().all(|&t| t == 0));
+    }
 }

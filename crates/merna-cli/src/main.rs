@@ -1474,7 +1474,21 @@ fn step_line(step: &merna_script::Step) -> String {
             }
             format!("filter {}", parts.join(", "))
         }
-        Step::Tree { rect, kind } => format!("tree {:?} kind {kind}", rect_array(*rect)),
+        Step::Tree {
+            rect,
+            kind,
+            spacing,
+            density,
+        } => {
+            let mut line = format!("tree {:?} kind {kind}", rect_array(*rect));
+            if *spacing > 1 {
+                line += &format!(" spacing {spacing}");
+            }
+            if *density < 100 {
+                line += &format!(" density {density}%");
+            }
+            line
+        }
         Step::Stamp {
             key, x, z, offset, ..
         } => format!("stamp {key} at ({x}, {z}) {offset:+}"),

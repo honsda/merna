@@ -7,7 +7,8 @@
 //! Supported on disk:
 //! * Sponge `.schem` v2 and v3 (the format WorldEdit/WorldPainter write);
 //! * Minecraft structure files (`.nbt` from a structure block);
-//! * MCEdit `.schematic` (legacy numeric block ids, mapped to the modern blocks we know).
+//! * MCEdit `.schematic` (legacy numeric block ids, mapped to the modern blocks we know);
+//! * Litematica `.litematic` (regions of palette + bit-packed long arrays).
 
 use crate::nbt::{self, Value};
 use crate::palette::parse_block;
@@ -98,6 +99,10 @@ fn parse_nbt(root: &Value, name: &str) -> Result<Blueprint, String> {
         let table = palette_from_list(palette)?;
         return decode_blocks(size, blocks, &table, name);
     }
+    // Litematica `.litematic`: named regions of a palette and bit-packed long arrays.
+    if let Some(regions) = root.get("Regions").and_then(|v| v.as_compound()) {
+        return decode_litematic(regions, name);
+    }
     // MCEdit .schematic: legacy numeric ids.
     if let Some(blocks) = root.get("Blocks").and_then(|v| v.as_byte_array()) {
         let size = size_of(root)?;
@@ -105,7 +110,8 @@ fn parse_nbt(root: &Value, name: &str) -> Result<Blueprint, String> {
         return decode_legacy(size, blocks, add, name);
     }
     Err(
-        "schematic: unknown format (expected Sponge .schem, structure .nbt or MCEdit .schematic)"
+        "schematic: unknown format (expected Sponge .schem, structure .nbt, MCEdit .schematic or \
+         Litematica .litematic)"
             .into(),
     )
 }
@@ -205,6 +211,158 @@ fn palette_from_list(palette: &[Value]) -> Result<Vec<Option<BlockDef>>, String>
         }
     }
     Ok(out)
+}
+
+/// A 3-vector as Litematica stores it: an int array, a list, or a compound with x/y/z or X/Y/Z.
+fn vec3i(v: &Value) -> Option<[i32; 3]> {
+    if let Some(a) = v.as_int_array() {
+        if a.len() == 3 {
+            return Some([a[0], a[1], a[2]]);
+        }
+    }
+    if let Some(l) = v.as_list() {
+        if l.len() == 3 {
+            return Some([l[0].as_i32()?, l[1].as_i32()?, l[2].as_i32()?]);
+        }
+    }
+    let get = |k: &str| v.get(k).and_then(|x| x.as_i32());
+    Some([
+        get("x").or_else(|| get("X"))?,
+        get("y").or_else(|| get("Y"))?,
+        get("z").or_else(|| get("Z"))?,
+    ])
+}
+
+/// Decode a Litematica schematic: each region has a `BlockStatePalette` and a `BlockStates` long
+/// array with palette indices packed continuously (values cross long boundaries). Regions are
+/// merged into one blueprint in the bounding box of all of them.
+fn decode_litematic(regions: &[(String, Value)], name: &str) -> Result<Blueprint, String> {
+    struct Region<'a> {
+        min: [i32; 3],
+        dim: [i32; 3],
+        bits: u32,
+        palette: Vec<Option<BlockDef>>,
+        states: &'a [i64],
+    }
+
+    let mut parsed = Vec::new();
+    for (key, region) in regions {
+        let pos = region
+            .get("Position")
+            .and_then(vec3i)
+            .ok_or_else(|| format!("schematic: litematic region {key:?} has no Position"))?;
+        let size = region
+            .get("Size")
+            .and_then(vec3i)
+            .ok_or_else(|| format!("schematic: litematic region {key:?} has no Size"))?;
+        let palette = region
+            .get("BlockStatePalette")
+            .and_then(|v| v.as_list())
+            .ok_or_else(|| format!("schematic: litematic region {key:?} has no palette"))?;
+        let states = region
+            .get("BlockStates")
+            .and_then(|v| v.as_long_array())
+            .ok_or_else(|| format!("schematic: litematic region {key:?} has no BlockStates"))?;
+        // Litematica stores negative sizes for regions that extend towards the origin.
+        let mut min = [0i32; 3];
+        let mut dim = [0i32; 3];
+        for k in 0..3 {
+            if size[k] >= 0 {
+                min[k] = pos[k];
+                dim[k] = size[k];
+            } else {
+                min[k] = pos[k] + size[k] + 1;
+                dim[k] = -size[k];
+            }
+        }
+        if dim.iter().any(|&d| d == 0) {
+            continue;
+        }
+        let table = palette_from_list(palette)?;
+        let n = table.len().max(1) as u32;
+        let bits = (32 - (n - 1).leading_zeros()).max(2);
+        parsed.push(Region {
+            min,
+            dim,
+            bits,
+            palette: table,
+            states,
+        });
+    }
+    if parsed.is_empty() {
+        return Err("schematic: litematic has no regions with blocks".into());
+    }
+
+    let mut gmin = [i32::MAX; 3];
+    let mut gmax = [i32::MIN; 3];
+    for r in &parsed {
+        for k in 0..3 {
+            gmin[k] = gmin[k].min(r.min[k]);
+            gmax[k] = gmax[k].max(r.min[k] + r.dim[k]);
+        }
+    }
+    let size = [gmax[0] - gmin[0], gmax[1] - gmin[1], gmax[2] - gmin[2]];
+    check_size(size)?;
+
+    let mut blocks = Vec::new();
+    let mut used = Vec::new();
+    let mut index = std::collections::HashMap::new();
+    for r in &parsed {
+        let volume = r.dim[0] as usize * r.dim[1] as usize * r.dim[2] as usize;
+        let needed = (volume as u64 * r.bits as u64).div_ceil(64) as usize;
+        if r.states.len() < needed {
+            return Err(format!(
+                "schematic: litematic BlockStates has {} longs, {} needed",
+                r.states.len(),
+                needed
+            ));
+        }
+        for y in 0..r.dim[1] {
+            for z in 0..r.dim[2] {
+                for x in 0..r.dim[0] {
+                    let i = ((y as usize * r.dim[2] as usize) + z as usize) * r.dim[0] as usize
+                        + x as usize;
+                    let state = packed_at(r.states, r.bits, i) as u16;
+                    let pos = [
+                        (r.min[0] + x - gmin[0]) as i16,
+                        (r.min[1] + y - gmin[1]) as i16,
+                        (r.min[2] + z - gmin[2]) as i16,
+                    ];
+                    intern(
+                        &r.palette,
+                        &mut blocks,
+                        &mut used,
+                        &mut index,
+                        state,
+                        pos,
+                        "litematic",
+                    )?;
+                }
+            }
+        }
+    }
+
+    Ok(Blueprint {
+        name: name.to_string(),
+        size,
+        palette: used,
+        blocks,
+    })
+}
+
+/// Read palette index `index` from a Litematica bit array: little-endian, packed contiguously
+/// with values allowed to straddle a long boundary.
+fn packed_at(longs: &[i64], bits: u32, index: usize) -> u32 {
+    let mask = (1u64 << bits) - 1;
+    let start = index as u64 * bits as u64;
+    let first = (start >> 6) as usize;
+    let last = ((start + bits as u64 - 1) >> 6) as usize;
+    let shift = (start & 63) as u32;
+    let mut value = (longs[first] as u64) >> shift;
+    if last != first {
+        value |= (longs[last] as u64) << (64 - shift);
+    }
+    (value & mask) as u32
 }
 
 fn is_air(raw: &str) -> bool {
@@ -704,5 +862,140 @@ mod tests {
                 bp.palette[at.block as usize].name
             );
         }
+    }
+    /// Write one Litematica region into `out` (a compound named `key`).
+    fn litematic_region(
+        out: &mut Vec<u8>,
+        key: &str,
+        pos: [i32; 3],
+        size: [i32; 3],
+        palette: &[&str],
+        word: i64,
+    ) {
+        nbt::w_tag(out, nbt::TAG_COMPOUND, key);
+        nbt::w_tag(out, nbt::TAG_INT_ARRAY, "Position");
+        nbt::w_i32(out, 3);
+        for v in pos {
+            nbt::w_i32(out, v);
+        }
+        nbt::w_tag(out, nbt::TAG_INT_ARRAY, "Size");
+        nbt::w_i32(out, 3);
+        for v in size {
+            nbt::w_i32(out, v);
+        }
+        nbt::w_tag(out, nbt::TAG_LIST, "BlockStatePalette");
+        out.push(nbt::TAG_COMPOUND);
+        nbt::w_i32(out, palette.len() as i32);
+        for name in palette {
+            nbt::w_tag(out, nbt::TAG_STRING, "Name");
+            nbt::w_str(out, name);
+            out.push(nbt::TAG_END);
+        }
+        nbt::w_tag(out, nbt::TAG_LONG_ARRAY, "BlockStates");
+        nbt::w_i32(out, 1);
+        nbt::w_i64(out, word);
+        out.push(nbt::TAG_END);
+    }
+
+    /// Pack `values` as a Litematica bit array (little-endian, straddling long boundaries).
+    fn pack(values: &[u32], bits: u32) -> Vec<i64> {
+        let mut longs = vec![0u64; (values.len() * bits as usize).div_ceil(64)];
+        for (i, &v) in values.iter().enumerate() {
+            let bit = i * bits as usize;
+            let first = bit / 64;
+            let shift = bit % 64;
+            longs[first] |= (v as u64) << shift;
+            if shift + bits as usize > 64 {
+                longs[first + 1] |= (v as u64) >> (64 - shift);
+            }
+        }
+        longs.into_iter().map(|v| v as i64).collect()
+    }
+
+    #[test]
+    fn packed_indices_cross_long_boundaries() {
+        let values: Vec<u32> = (0..20).map(|i| (i * 7 % 32) as u32).collect();
+        let longs = pack(&values, 5);
+        for (i, &v) in values.iter().enumerate() {
+            assert_eq!(packed_at(&longs, 5, i), v, "index {i}");
+        }
+    }
+
+    /// A 2x2x2 Litematica region, 2 bits per index, x fastest then z then y.
+    #[test]
+    fn parses_litematic_and_places_bottom_centred() {
+        let mut regions = Vec::new();
+        nbt::w_tag(&mut regions, nbt::TAG_COMPOUND, "Regions");
+        // palette: 0 = air, 1 = stone, 2 = oak_log; values in index order.
+        let values = [1u32, 1, 1, 2, 2, 2, 0, 1];
+        let longs = pack(&values, 2);
+        litematic_region(
+            &mut regions,
+            "main",
+            [10, 0, 20],
+            [2, 2, 2],
+            &[
+                "minecraft:air",
+                "minecraft:stone",
+                "minecraft:oak_log[axis=y]",
+            ],
+            longs[0],
+        );
+        regions.push(nbt::TAG_END);
+
+        let mut root = Vec::new();
+        nbt::w_tag(&mut root, nbt::TAG_COMPOUND, "Litematic");
+        nbt::w_tag(&mut root, nbt::TAG_INT, "Version");
+        nbt::w_i32(&mut root, 6);
+        nbt::w_tag(&mut root, nbt::TAG_INT, "MinecraftDataVersion");
+        nbt::w_i32(&mut root, 3955);
+        root.extend_from_slice(&regions);
+        root.push(nbt::TAG_END);
+
+        let bp = parse(&root, "litematic").unwrap();
+        assert_eq!(bp.size, [2, 2, 2]);
+        assert_eq!(bp.blocks.len(), 7);
+        assert_eq!(bp.palette[0].name, "minecraft:stone");
+        assert_eq!(bp.palette[1].name, "minecraft:oak_log");
+        let at = |x: i16, y: i16, z: i16| {
+            bp.blocks
+                .iter()
+                .find(|b| (b.x, b.y, b.z) == (x, y, z))
+                .map(|b| bp.palette[b.block as usize].name.clone())
+        };
+        assert_eq!(at(1, 1, 1).as_deref(), Some("minecraft:stone"));
+        assert_eq!(at(0, 1, 1), None);
+
+        let mut placed = Vec::new();
+        place(&bp, 10, 65, 20, |x, y, z, id| placed.push((x, y, z, id)));
+        assert_eq!(placed.len(), 7);
+        // Bottom-centre: ox = 10 - 1, oz = 20 - 1.
+        assert!(placed.iter().any(|&(x, y, z, _)| (x, y, z) == (9, 65, 19)));
+    }
+
+    #[test]
+    fn litematic_negative_size_is_normalised() {
+        let mut regions = Vec::new();
+        nbt::w_tag(&mut regions, nbt::TAG_COMPOUND, "Regions");
+        let values = [1u32; 8];
+        let longs = pack(&values, 2);
+        litematic_region(
+            &mut regions,
+            "neg",
+            [10, 5, 20],
+            [-2, -2, -2],
+            &["minecraft:air", "minecraft:stone"],
+            longs[0],
+        );
+        regions.push(nbt::TAG_END);
+
+        let mut root = Vec::new();
+        nbt::w_tag(&mut root, nbt::TAG_COMPOUND, "Litematic");
+        root.extend_from_slice(&regions);
+        root.push(nbt::TAG_END);
+
+        let bp = parse(&root, "neg").unwrap();
+        assert_eq!(bp.size, [2, 2, 2]);
+        assert_eq!(bp.blocks.len(), 8);
     }
 }

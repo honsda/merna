@@ -131,8 +131,22 @@ pub enum Step {
         #[serde(default)]
         add_height: Option<i32>,
     },
-    /// Paint the tree layer (`kind` is a `trees.png` code).
-    Tree { rect: Rect, kind: u8 },
+    /// Paint the tree layer (`kind` is a `trees.png` code). `spacing` is the cell size in blocks
+    /// (1 = every column) and `density` the share of cells that get a tree.
+    Tree {
+        rect: Rect,
+        kind: u8,
+        #[serde(
+            default = "tree_spacing_default",
+            skip_serializing_if = "tree_spacing_is_default"
+        )]
+        spacing: u8,
+        #[serde(
+            default = "tree_density_default",
+            skip_serializing_if = "tree_density_is_default"
+        )]
+        density: u8,
+    },
     /// Place a schematic from `meta.schematics` (bottom-centre at `x, z`).
     Stamp {
         key: String,
@@ -159,6 +173,22 @@ pub enum Step {
 
 fn default_octaves() -> u32 {
     1
+}
+
+fn tree_spacing_default() -> u8 {
+    1
+}
+
+fn tree_spacing_is_default(v: &u8) -> bool {
+    *v <= 1
+}
+
+fn tree_density_default() -> u8 {
+    100
+}
+
+fn tree_density_is_default(v: &u8) -> bool {
+    *v >= 100
 }
 
 /// Where the scene comes from before the first step runs.
@@ -442,17 +472,31 @@ impl Pipeline {
                     changed
                 ));
             }
-            Step::Tree { rect, kind } => {
+            Step::Tree {
+                rect,
+                kind,
+                spacing,
+                density,
+            } => {
                 let (x0, z0, x1, z1) = rect.clip(w, h);
-                for z in z0..z1 {
-                    for x in x0..x1 {
-                        let i = scene.index(x, z);
-                        scene.trees[i] = *kind;
-                    }
+                if x0 < x1 && z0 < z1 {
+                    let wu = w as usize;
+                    merna_core::tree::scatter(
+                        (x0, z0, x1 - 1, z1 - 1),
+                        *spacing,
+                        *density,
+                        |_, _| Some(1.0),
+                        |x, z| scene.trees[z as usize * wu + x as usize] = *kind,
+                    );
                 }
-                report
-                    .lines
-                    .push(format!("tree [{},{}..{},{}] kind {}", x0, z0, x1, z1, kind));
+                let mut line = format!("tree [{},{}..{},{}] kind {}", x0, z0, x1, z1, kind);
+                if *spacing > 1 {
+                    line += &format!(" spacing {spacing}");
+                }
+                if *density < 100 {
+                    line += &format!(" density {density}%");
+                }
+                report.lines.push(line);
             }
             Step::Stamp { key, x, z, offset } => {
                 if !scene.in_bounds(*x, *z) {
