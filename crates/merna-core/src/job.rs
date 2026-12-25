@@ -86,6 +86,9 @@ pub struct Progress {
     pub regions_skipped: usize,
     pub chunks_done: usize,
     pub bytes_written: u64,
+    /// Sum of the compressed chunk payloads (zlib bytes, without the 5-byte chunk header or the
+    /// 4 KiB sector padding of the region files).
+    pub payload_bytes: u64,
     pub elapsed_ms: f64,
 }
 
@@ -99,7 +102,10 @@ pub struct ExportReport {
     pub regions_written: usize,
     pub regions_skipped: usize,
     pub chunks: usize,
+    /// Region file bytes on disk (chunk payloads + headers + 4 KiB sector padding).
     pub bytes_written: u64,
+    /// Sum of the compressed chunk payloads (zlib bytes, excluding headers and sector padding).
+    pub payload_bytes: u64,
     pub elapsed_ms: f64,
     pub chunks_per_sec: f64,
     pub spawn: (i32, i32, i32),
@@ -248,7 +254,7 @@ fn fill_columns(
     }
 }
 
-/// Build, compress and write one region. Returns `(chunks, bytes_written, raw_bytes)`.
+/// Build, compress and write one region. Returns `(chunks, bytes_written, raw_bytes, payload_bytes)`.
 fn build_region(
     rx: i32,
     rz: i32,
@@ -259,7 +265,7 @@ fn build_region(
     level: i32,
     now_secs: u32,
     out: &Path,
-) -> Result<(usize, u64, u64), MernaError> {
+) -> Result<(usize, u64, u64, u64), MernaError> {
     let mut list: Vec<(u16, i32, i32)> = Vec::with_capacity(1024);
     for lcz in 0..32i32 {
         let cz = rz * 32 + lcz;
@@ -305,7 +311,8 @@ fn build_region(
         }
     }
     let bytes = write_region(&region_path(out, rx, rz), &chunks, now_secs).map_err(MernaError::msg)?;
-    Ok((chunks.len(), bytes, raw_total))
+    let payload_total: u64 = chunks.iter().map(|(_, p)| p.len() as u64).sum();
+    Ok((chunks.len(), bytes, raw_total, payload_total))
 }
 
 /// Run an export.
@@ -386,6 +393,7 @@ pub fn export(
         regions_skipped,
         chunks: 0,
         bytes_written: 0,
+        payload_bytes: 0,
         elapsed_ms: 0.0,
         chunks_per_sec: 0.0,
         spawn: (width as i32 / 2, 64, height as i32 / 2),
@@ -461,7 +469,7 @@ pub fn export(
                         return Err(MernaError::msg("cancelled"));
                     }
                 }
-                let (chunks, bytes, raw) = pool.install(|| {
+                let (chunks, bytes, raw, payload) = pool.install(|| {
                     build_region(
                         rx,
                         bz,
@@ -478,6 +486,7 @@ pub fn export(
                 report.regions_written += 1;
                 report.chunks += chunks;
                 report.bytes_written += bytes;
+                report.payload_bytes += payload;
                 regions_done += 1;
                 if let Some(cb) = progress {
                     cb(&Progress {
@@ -487,6 +496,7 @@ pub fn export(
                         regions_skipped,
                         chunks_done: report.chunks,
                         bytes_written: report.bytes_written,
+                        payload_bytes: report.payload_bytes,
                         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
                     });
                 }
@@ -542,6 +552,7 @@ pub fn export(
             regions_skipped,
             chunks_done: report.chunks,
             bytes_written: report.bytes_written,
+            payload_bytes: report.payload_bytes,
             elapsed_ms: report.elapsed_ms,
         });
     }

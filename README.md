@@ -189,7 +189,13 @@ merna help | version
 - `merna --maps DIR --out DIR ...` is still accepted as shorthand for `merna export ...`.
 - `merna verify` exits non-zero when verification fails; `export --verify` does the same.
 - `merna completions powershell` (or `bash`, `zsh`, `fish`, `elvish`) prints a completion script.
-- `merna bench` prints `logical CPUs`, `threads` and a table (level, core ms, chunks/s, MB, verify).
+- `merna bench` prints `logical CPUs`, `threads` and a table (level, core ms, chunks/s, MB, payload,
+  pad %, chunks, verify).
+- `export` reports both the region-file size (`bytes_written`) and the compressed chunk payload
+  (`payload_bytes`), and prints e.g. `payload: 141.32 MB compressed (23.3% of the region files; the
+  rest is chunk headers and 4 KiB sector padding)` — Anvil stores every chunk in whole 4 KiB sectors,
+  so the file can be several times the payload. `verify` streams one region at a time (memory does
+  not grow with the world).
 - Output directories are partitioned by region (512 × 512 blocks): only regions that intersect the
   map are written, so a non-square or non-aligned map produces only the regions/chunks it needs.
 
@@ -310,10 +316,11 @@ tunnels, ores, biome schemes, pre-1.18 platforms, plugins/scripts, lighting.
    strata material can be counted as `mesa_strata_skipped` (WorldPainter's import seed is random and
    not stored in the exported world — see the case doc).
 
-Regions are decompressed and parsed in parallel and the per-chunk checks run on all cores (results
-merged in chunk order), so verification time scales with cores instead of map size: the 155,150-chunk
-band map takes 19.6 s instead of 110 s. `MERNA_VERIFY_TIMING=1` prints the per-phase split (maps,
-world, chunk checks) to stderr.
+Verification streams one region at a time: regions run in parallel (results merged in chunk order),
+each chunk is decompressed, compared and dropped before the next one, so RSS depends on the thread
+count and one chunk rather than on the world size. The 155,150-chunk band map takes 20–28 s instead
+of 110 s serially and peaks at 200–230 MB RSS (it used to keep every decompressed chunk, 3.06 GB).
+`MERNA_VERIFY_TIMING=1` prints the per-phase split (`load maps`, `scan world`) to stderr.
 
 Generic tests (`cargo test --release`):
 
@@ -354,8 +361,10 @@ Per-scene case measurements are in [`docs/case-nhdplus-hr.md`](docs/case-nhdplus
 | 11,596 × 3,420 | 1 | 6 | 20.29 s | — | 7.6 k chunks/s | 637 MB | 42 MB |
 
 The 637 MB figure is the region-file size: Anvil stores each chunk in whole 4 KiB sectors, and here
-every chunk is under 4 KiB, so 76–78 % of the file is padding (mean compressed payload 1,000 B at
-level 6, 922 B at level 12) — compression level barely moves the file size at this scale.
+every chunk is under 4 KiB, so 76–78 % of the file is padding. The compressed payload is 147.6 MiB
+at level 1, 141.3 MiB at level 6 (mean 955 B per chunk, 23.3 % of the file) and 136.0 MiB at level
+12 — compression level barely moves the file size at this scale. Exact payload bytes are reported as
+`payload_bytes` by `export`, `bench` and the GUI.
 
 Memory is bounded by one 512-row band of the four maps plus per-thread scratch and one region's
 compressed chunks — it does not grow with map height, and only linearly (4 bytes × 512 rows × width)

@@ -249,7 +249,8 @@ impl ChunkView {
     }
 }
 
-fn load_world_chunks(world: &Path) -> Result<BTreeMap<(i32, i32), ChunkView>, String> {
+/// List the `region/r.x.z.mca` files of a world, sorted by `(rx, rz)`.
+fn list_regions(world: &Path) -> Result<Vec<(i32, i32, PathBuf)>, String> {
     let region_dir = world.join("region");
     let rd = fs::read_dir(&region_dir)
         .map_err(|e| format!("cannot read {}: {e}", region_dir.display()))?;
@@ -270,29 +271,44 @@ fn load_world_chunks(world: &Path) -> Result<BTreeMap<(i32, i32), ChunkView>, St
         files.push((rx, rz, e.path()));
     }
     files.sort();
+    Ok(files)
+}
+
+/// Decompress and parse every chunk of one region file into `(chunk_x, chunk_z) -> ChunkView`.
+fn parse_region(
+    path: &Path,
+    rx: i32,
+    rz: i32,
+    dec: &mut Decompressor,
+) -> Result<Vec<((i32, i32), ChunkView)>, String> {
+    let mut chunks = Vec::new();
+    for raw in read_region_raw(path)? {
+        if raw.compression != 2 {
+            return Err(format!(
+                "{}: unsupported compression type {}",
+                path.display(),
+                raw.compression
+            ));
+        }
+        let bytes = zlib_decompress(dec, &raw.payload)?;
+        let root = nbt::read_compound(&bytes)?;
+        let cv = ChunkView::from_nbt(&root)?;
+        let lx = (raw.local_index & 31) as i32;
+        let lz = (raw.local_index >> 5) as i32;
+        chunks.push(((rx * 32 + lx, rz * 32 + lz), cv));
+    }
+    Ok(chunks)
+}
+
+/// Load a whole world into memory (used for the optional WorldPainter reference world, which is
+/// small). The world under test is checked with [`check_world`], which never holds more than one
+/// region's chunks per worker.
+fn load_world_chunks(world: &Path) -> Result<BTreeMap<(i32, i32), ChunkView>, String> {
+    let files = list_regions(world)?;
     // Regions are independent: decompress and parse them in parallel, then merge in region order.
     let per_region: Result<Vec<Vec<((i32, i32), ChunkView)>>, String> = files
         .par_iter()
-        .map(|(rx, rz, path)| -> Result<Vec<((i32, i32), ChunkView)>, String> {
-            let mut dec = Decompressor::new();
-            let mut chunks = Vec::new();
-            for raw in read_region_raw(path)? {
-                if raw.compression != 2 {
-                    return Err(format!(
-                        "{}: unsupported compression type {}",
-                        path.display(),
-                        raw.compression
-                    ));
-                }
-                let bytes = zlib_decompress(&mut dec, &raw.payload)?;
-                let root = nbt::read_compound(&bytes)?;
-                let cv = ChunkView::from_nbt(&root)?;
-                let lx = (raw.local_index & 31) as i32;
-                let lz = (raw.local_index >> 5) as i32;
-                chunks.push(((rx * 32 + lx, rz * 32 + lz), cv));
-            }
-            Ok(chunks)
-        })
+        .map(|(rx, rz, path)| parse_region(path, *rx, *rz, &mut Decompressor::new()))
         .collect();
     let mut out = BTreeMap::new();
     for chunks in per_region? {
@@ -579,6 +595,79 @@ fn check_chunk(
     }
 }
 
+/// Per-region totals of the streaming world-vs-maps check.
+#[derive(Default)]
+struct RegionCheck {
+    world_chunks: usize,
+    in_extent: usize,
+    meta_errors: Vec<String>,
+    biome_cells_checked: u64,
+    biome_mismatches: u64,
+    heightmap_mismatches: u64,
+    blocks_checked: u64,
+    block_mismatches: u64,
+    samples: Vec<String>,
+}
+
+/// Read the world region by region (one region per worker, in parallel) and check each chunk
+/// against the maps as soon as it is parsed. A parsed chunk is dropped before the next one is
+/// decompressed, so peak memory is the maps plus one region file per worker instead of the whole
+/// decompressed world.
+#[allow(clippy::too_many_arguments)]
+fn check_world(
+    world: &Path,
+    maps: &MapData,
+    biomes: &BiomeTable,
+    biome_n: usize,
+    hoff: i32,
+    nchunks_x: usize,
+    nchunks_z: usize,
+) -> Result<Vec<RegionCheck>, String> {
+    let files = list_regions(world)?;
+    files
+        .par_iter()
+        .map(|(rx, rz, path)| -> Result<RegionCheck, String> {
+            let mut dec = Decompressor::new();
+            let mut rc = RegionCheck::default();
+            for raw in read_region_raw(path)? {
+                if raw.compression != 2 {
+                    return Err(format!(
+                        "{}: unsupported compression type {}",
+                        path.display(),
+                        raw.compression
+                    ));
+                }
+                let bytes = zlib_decompress(&mut dec, &raw.payload)?;
+                let root = nbt::read_compound(&bytes)?;
+                let cv = ChunkView::from_nbt(&root)?;
+                let lx = (raw.local_index & 31) as i32;
+                let lz = (raw.local_index >> 5) as i32;
+                let (cx, cz) = (rx * 32 + lx, rz * 32 + lz);
+                rc.world_chunks += 1;
+                if cx >= 0 && cz >= 0 && (cx as usize) < nchunks_x && (cz as usize) < nchunks_z {
+                    rc.in_extent += 1;
+                    let c = check_chunk(
+                        cx, cz, &cv, maps, biomes, biome_n, maps.width, maps.height, hoff,
+                    );
+                    rc.meta_errors.extend(c.meta_errors);
+                    rc.biome_cells_checked += c.biome_cells_checked;
+                    rc.biome_mismatches += c.biome_mismatches;
+                    rc.heightmap_mismatches += c.heightmap_mismatches;
+                    rc.blocks_checked += c.blocks_checked;
+                    rc.block_mismatches += c.block_mismatches;
+                    for s in c.samples {
+                        if rc.samples.len() < 12 {
+                            rc.samples.push(s);
+                        }
+                    }
+                }
+                // `cv` (every section of the chunk) is dropped here, before the next chunk is read.
+            }
+            Ok(rc)
+        })
+        .collect()
+}
+
 /// Verify `opts.world` against `opts.maps` and optionally against `opts.reference`.
 pub fn verify(opts: &VerifyOptions) -> Result<VerifyReport, MernaError> {
     let t0 = std::time::Instant::now();
@@ -588,72 +677,54 @@ pub fn verify(opts: &VerifyOptions) -> Result<VerifyReport, MernaError> {
     let t_load = std::time::Instant::now();
     let maps = load_maps(&opts.maps)?;
     let t_maps = t_load.elapsed();
-    let world = load_world_chunks(&opts.world)?;
-    let t_world = t_load.elapsed() - t_maps;
-    let timing = std::env::var_os("MERNA_VERIFY_TIMING").is_some();
-    if timing {
-        eprintln!("verify timing: load maps {:.2}s, load world {:.2}s", t_maps.as_secs_f64(), t_world.as_secs_f64());
-    }
     let width = maps.width;
     let height = maps.height;
     let hoff = meta.hoff;
     let nchunks_x = (width + 15) / 16;
     let nchunks_z = (height + 15) / 16;
+    let t_scan = std::time::Instant::now();
+    let region_checks = check_world(
+        &opts.world, &maps, &biomes, biome_n, hoff, nchunks_x, nchunks_z,
+    )
+    .map_err(MernaError::msg)?;
+    let t_world = t_scan.elapsed();
+    let timing = std::env::var_os("MERNA_VERIFY_TIMING").is_some();
+    if timing {
+        eprintln!(
+            "verify timing: load maps {:.2}s, scan world {:.2}s ({} threads)",
+            t_maps.as_secs_f64(),
+            t_world.as_secs_f64(),
+            rayon::current_num_threads()
+        );
+    }
 
     let mut rep = VerifyReport::default();
-    rep.world_chunks = world.len();
-
-    // Expected chunk set.
-    let mut expected_keys: Vec<(i32, i32)> = Vec::with_capacity(nchunks_x * nchunks_z);
-    for cz in 0..nchunks_z {
-        for cx in 0..nchunks_x {
-            expected_keys.push((cx as i32, cz as i32));
-        }
-    }
-    rep.map_chunks = expected_keys.len();
-    for k in &expected_keys {
-        if !world.contains_key(k) {
-            rep.missing_chunks += 1;
-        }
-    }
-    rep.extra_chunks = world
-        .keys()
-        .filter(|k| k.0 < 0 || k.1 < 0 || k.0 >= nchunks_x as i32 || k.1 >= nchunks_z as i32)
-        .count();
-
     let mut samples: Vec<String> = Vec::new();
-
-    // ---- 1. world vs maps (one chunk check per worker thread; results merged in chunk order) ----
-    let checks: Vec<ChunkCheck> = expected_keys
-        .par_iter()
-        .filter_map(|&(cx, cz)| {
-            world
-                .get(&(cx, cz))
-                .map(|cv| check_chunk(cx, cz, cv, &maps, &biomes, biome_n, width, height, hoff))
-        })
-        .collect();
-    for c in checks {
-        rep.meta_errors.extend(c.meta_errors);
+    let mut in_extent = 0usize;
+    for c in &region_checks {
+        rep.world_chunks += c.world_chunks;
+        in_extent += c.in_extent;
+        rep.meta_errors.extend(c.meta_errors.iter().cloned());
         rep.biome_cells_checked += c.biome_cells_checked;
         rep.biome_mismatches += c.biome_mismatches;
         rep.heightmap_mismatches += c.heightmap_mismatches;
         rep.blocks_checked += c.blocks_checked;
         rep.block_mismatches += c.block_mismatches;
-        for s in c.samples {
+        for s in &c.samples {
             if samples.len() < 12 {
-                samples.push(s);
+                samples.push(s.clone());
             }
         }
     }
-
-    if timing {
-        eprintln!("verify timing: chunk checks {:.2}s ({} threads)", t_load.elapsed().as_secs_f64() - (t_maps + t_world).as_secs_f64(), rayon::current_num_threads());
-    }
+    rep.map_chunks = nchunks_x * nchunks_z;
+    rep.missing_chunks = rep.map_chunks.saturating_sub(in_extent);
+    rep.extra_chunks = rep.world_chunks.saturating_sub(in_extent);
 
     // ---- 2. world vs WorldPainter reference ----
     let mut reference_report: Option<ReferenceReport> = None;
     if let Some(ref_dir) = &opts.reference {
         let reference = load_world_chunks(ref_dir).map_err(MernaError::msg)?;
+        let world = load_world_chunks(&opts.world).map_err(MernaError::msg)?;
         let mut rr = ReferenceReport {
             ref_chunks: reference.len(),
             ..Default::default()

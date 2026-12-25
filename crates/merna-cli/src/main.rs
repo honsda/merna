@@ -410,6 +410,16 @@ fn print_export_report(r: &ExportReport) {
         r.threads,
         r.compression
     );
+    let payload_pct = if r.bytes_written > 0 {
+        r.payload_bytes as f64 * 100.0 / r.bytes_written as f64
+    } else {
+        0.0
+    };
+    println!(
+        "  payload: {:.2} MB compressed ({:.1}% of the region files; the rest is chunk headers and 4 KiB sector padding)",
+        r.payload_bytes as f64 / (1024.0 * 1024.0),
+        payload_pct
+    );
 }
 
 fn cmd_export(a: ExportArgs) -> Result<(), String> {
@@ -719,16 +729,21 @@ fn cmd_bench(a: BenchArgs) -> Result<(), String> {
             threads_used
         );
         println!(
-            "{:>5}  {:>9}  {:>10}  {:>8}  {:>7}  {:>6}",
-            "level", "core ms", "chunks/s", "MB", "chunks", "verify"
+            "{:>5}  {:>9}  {:>10}  {:>8}  {:>9}  {:>6}  {:>7}  {:>6}",
+            "level", "core ms", "chunks/s", "MB", "payload", "pad %", "chunks", "verify"
         );
         for r in &results {
+            let bytes = r["bytes_written"].as_u64().unwrap_or(0) as f64;
+            let payload = r["payload_bytes"].as_u64().unwrap_or(0) as f64;
+            let pad_pct = if bytes > 0.0 { (1.0 - payload / bytes) * 100.0 } else { 0.0 };
             println!(
-                "{:>5}  {:>9.1}  {:>10.0}  {:>8.2}  {:>7}  {:>6}",
+                "{:>5}  {:>9.1}  {:>10.0}  {:>8.2}  {:>6.2} MB  {:>5.1}%  {:>7}  {:>6}",
                 r["compression"].as_i64().unwrap_or(0),
                 r["elapsed_ms"].as_f64().unwrap_or(0.0),
                 r["chunks_per_sec"].as_f64().unwrap_or(0.0),
-                r["bytes_written"].as_u64().unwrap_or(0) as f64 / (1024.0 * 1024.0),
+                bytes / (1024.0 * 1024.0),
+                payload / (1024.0 * 1024.0),
+                pad_pct,
                 r["chunks"].as_u64().unwrap_or(0),
                 r.get("verify_ok").and_then(|v| v.as_bool()).map(|b| if b { "ok" } else { "FAILED" }).unwrap_or("-"),
             );

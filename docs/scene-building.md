@@ -13,13 +13,14 @@ map can be made from *any* dataset with real control.
 
 | step | input | output |
 |---|---|---|
-| DEM read | `merged_dem_us_only.tif`, one window, bilinear | elevation per block, nodata → 0 m |
+| DEM read | `merged_dem_us_only.tif`, one window, bilinear | elevation per block; nodata (`-9999`) and NaN flagged into a cached mask, stored as 0 m until the sea stage |
 | vertical encode | `Y = round((elev + 100) / 20)`, clip 1…250 | terrain height grid |
 | flowlines | GeoPackage `flowlines`, `StreamOrde >= 4`, no dry washes | centre grid + width, WSE, depth per station |
 | water surface | DEM transect ±1 block, cumulative min downstream, bank ring cap | `wse`, parabolic bed |
 | wide rivers | `NHDArea` FType 460, draped over the flowline | channel cells, shared WSE |
 | lakes | `NHDWaterbody` FType 390/436 | flat pool, bowl depth, shore ring cut |
 | cleanup | fill enclosed slivers / concave notches | continuous water mask |
+| sea shelf | 0 m sea cells (terrain ≤ 5, incl. all DEM nodata) | graded bed 1…9 blocks deep from the distance to the nearest cell above 0 m |
 | raised sea | every cell below sea datum | ocean, shore ring, drowned overlays |
 | materials + biomes | elevation, slope, distance-to-water, noise | `materials.png`, `biomes.png` |
 | previews + export | — | 4 PNGs + `meta.js` + `stats.json` |
@@ -50,9 +51,10 @@ feature**:
   loop follows the whole reach — with 40 blocks, 4 of 39.7 M cells ended up 1 block shallower.
 * The 2-cell sediment apron was built with a flood fill over the full grid; a
   `distance_transform_edt` + threshold gives the same mask in one pass.
-* The noise field in `preview_materials` is a per-cell Python double loop; ported to numpy it is
-  12.7 s at 39.7 M cells and bit-identical to the scalar version (worth doing because it scales with
-  area, unlike everything else in the cover stage).
+* The noise field in `preview_materials` is a per-cell Python double loop; ported to row-blocked
+  numpy (`terrain_noise_grid` in `build_scenes.py`) it is ~11 s at 39.7 M cells and bit-identical to
+  the scalar version (worth doing because it scales with area, unlike everything else in the cover
+  stage).
 
 Rules of thumb that generalise: **crop every per-feature operation, vectorise every per-cell loop,
 replace iterative neighbourhood fills with a distance transform, and measure the pad each algorithm
@@ -62,15 +64,21 @@ needs** (flood fills and leak loops have different horizons).
 
 | cost | why | fix |
 |---|---|---|
-| ~6 GB peak RSS in the water stage | several full-grid int32/int64 arrays (`wse`, `h`, `kind`, `rid`, `oid`, indices from EDT, `ring_cap` of 160 MB per area) | tile the build (see §4.6), use int16/int8 where possible |
-| 833 MB `water.npz` cache write (~20 s) | full-resolution arrays saved between stages | tile cache, or keep going in one process |
-| `DemSampler` reads one window into RAM | 15,663 × 4,646 at 1/2 res here, 6.9 s at full res, no overviews in the DEM | windowed/tiled reads, build overviews, read per output tile |
-| flowline stamping: 1.28 M stations in Python loops | per-station `transect_stations` + `for s in ok` | vectorise over stations (numpy `map_coordinates` on the whole station array) |
-| verify: 3.06 GB RSS, 20 s | every chunk decompressed and kept for the block-by-block comparison | stream one region at a time, compare bands |
-| export `bytes_written` = file size | Anvil pads to 4 KiB sectors (75–78 % of the file here) | report payload bytes too (already computable from the region table) |
+| 3.42 GB peak RSS cold (2.69 GB with caches) | full-grid build: the water stage holds several 39.7 M-cell arrays; it was ~6 GB before int16/uint16 grids, releasing the padded EDT copies, preallocating the leak-loop buffers, freeing elevation/nodata after the water stage and shading previews in place | tile the build (see §4.6); still a single-process, whole-grid design |
+| 674 MB `water.npz` cache write, included in the 40.5 s water stage | full-resolution arrays saved between stages (`h`, `wse`, `kind`, `rid`, `oid`, `bank`, `shore`, `depth`; int16 where the range allows) | tile the cache, or keep going in one process |
+| `DemSampler` reads one window into RAM | 15,663 × 4,646 at 1/2 res here, no overviews in the DEM | windowed/tiled reads, build overviews, read per output tile |
+| flowline stage: 18.6 s | GeoPackage geometry reads + pyproj reprojection dominate; stamping itself is vectorised (lexsort per cell, same `crid`/`cdmax`/`n_stamped` as the per-station loop) | read geometries once / per tile, drop the Python round trip |
+| sea shelf: 3.1 s, +320 MB transient | full-grid `distance_transform_edt(terrain <= 5)` plus the shelf grid | EDT per tile with a halo; memory is already bounded after the fix |
+| rivers all look alike at 120 m | width quantises to 1 block for everything below Q ≈ 506 m³/s, depth floors at 2 blocks (`clip(round(1 + 0.8·√w), 2, 12)`) | depth / sub-block width model, or 30 m detail scenes (see §4.4) |
 
-The exporter itself is not the bottleneck: 155 k chunks in 3.3 s (47 k chunks/s at level 6, 47 MB RSS).
-A 38,000 × 56,000 world is ~55× this scene and would still export in about three minutes.
+Fixed since the first regional run: verify streams one region at a time (3.06 GB → 200–230 MB RSS,
+20–28 s), `ExportReport`/`Progress`/`bench` report compressed payload bytes next to the region-file
+size (141.32 MiB = 23.3 % at level 6), flowline stamping is vectorised, and the noise field is ~11 s
+instead of a per-cell double loop.
+
+The exporter itself is not the bottleneck: 155 k chunks in 3.2 s on a quiet machine (48 k chunks/s at
+level 6, 47 MB RSS; 6.1–6.7 s when other apps loaded the 16 logical CPUs). A 38,000 × 56,000 world is
+~55× this scene and would still export in about three minutes.
 
 ## 4. What is missing for full control over arbitrary datasets
 
@@ -111,7 +119,7 @@ source  = "nlcd.tif"
 [[vector]]
 source  = "hydro.gpkg:flowlines"
 filter  = "StreamOrde >= 4 AND FCode NOT IN (46003, 46007)"
-width   = "max(2, round(8 * sqrt(QBMA * 0.0283168) / block_m))"
+width   = "max(max(1, round(2 * 30 / block_m)), round(8 * sqrt(QBMA * 0.0283168) / block_m))"
 q_field = "QBMA"
 
 [[rule]]                        # biome / material rules, in priority order
@@ -128,8 +136,10 @@ builder (Rust or Python) can be shared instead of forked.
 * windowed reads with overviews (GeoTIFF via the `tiff` crate, or GDAL/`gdal` bindings if the
   dependency is acceptable), any band count, any dtype, any CRS;
 * resampling policy per layer (nearest for categorical, bilinear/average for continuous) and an
-  explicit **nodata policy**: today nodata becomes 0 m and the raised sea turns the Pacific margin
-  into a rectangle — the single most visible artifact of the band map;
+  explicit **nodata policy**: the band builder has one hard-coded (dataset nodata → 0 m, then a
+  distance-graded shelf at the sea stage, which is what turned the old rectangular Pacific edge into
+  a coastline); a descriptor needs it as data — `fixed(value)` / `nearest` / `mask:<layer>` /
+  `skip` / a shelf rule — and the same for any other nodata raster;
 * vertical datum and unit handling (`scale`/`offset` above), so "metres above EGM96" is a field, not
   a constant in the script;
 * multi-source compositing (e.g. lidar DEM over a coarse DEM, hydro-flattened WSE over the DEM).
@@ -149,10 +159,13 @@ builder (Rust or Python) can be shared instead of forked.
 
 The current model is good enough for looks but has two limits:
 
-* **scale**. Width and depth are tuned for 30 m blocks. At 120 m every channel is 2 blocks wide, so
-  the Colorado and a creek look the same. A scale-aware model (`width ∝ Q^0.5` in *metres*, then
-  quantised to at least 1 block, plus a depth from hydraulic geometry `w = a·Q^b`, `d = c·Q^f`) would
-  keep the ordering visible at any block size;
+* **scale**. Width and depth were tuned for 30 m blocks. Width is now scale-aware
+  (`max(max(1, round(2·30/BLOCK)), round(8·√Q/BLOCK))` in `build_scenes.py`), so at 120 m the
+  network is 1 block wide and only rivers above Q ≈ 506 m³/s (here the Colorado) reach 2 — the
+  ordering is visible, but barely. Depth is still `clip(round(1 + 0.8·√w), 2, 12)`, which floors at
+  2 blocks (40 m) for every channel at 120 m. A full hydraulic-geometry model
+  (`w = a·Q^b`, `d = c·Q^f` in metres, then quantised, with sub-block depth or 30 m detail scenes)
+  would keep both visible at any block size;
 * **surface**. WSE comes from a DEM transect and a monotone-min sweep. A hydro-flattened WSE layer
   (NHDPlus already carries one for many reaches), a flow-accumulation/hand raster, or a
   lake/reservoir pool level from the vector attributes would be both more accurate and simpler.
@@ -175,11 +188,13 @@ override with elevation bands, keep rivers". What it needs:
 
 ### 4.6 Tiled / streaming build
 
-The band map is 39.7 M cells and the water stage already holds ~6 GB. The 30 m version of the same
-band is 634 M cells, and the target world 2.13 G — neither fits. A tiled builder (build 2048 × 2048
-tiles with a halo, stitch, then export) is the difference between "regional test maps" and "the whole
-western US". Every algorithm above is already local except the reach-following leak loop, which needs
-a halo as wide as the longest reach or a two-pass (global WSE field, then local carve).
+The band map is 39.7 M cells and the builder still holds every grid at once (3.42 GB peak cold,
+2.69 GB with caches; the water stage alone ~3.1 GB). The 30 m version of the same band is 634 M
+cells, and the target world 2.13 G — neither fits. A tiled builder (build 2048 × 2048 tiles with a
+halo, stitch, then export) is the difference between "regional test maps" and "the whole western
+US". Every algorithm above is already local except the reach-following leak loop, which needs a halo
+as wide as the longest reach or a two-pass (global WSE field, then local carve), and the sea shelf
+distance transform (a halo as wide as its 17-block saturation distance).
 
 ### 4.7 Palette and block-set extensibility
 
@@ -209,17 +224,24 @@ in the GUI is the natural next step once §4.1–4.5 exist as data.
 | 2 | categorical import (land cover → materials/biomes via a table) | small | closes the "no ecology map" gap without any rule engine |
 | 3 | rule engine for derived layers + ordered rules | medium | replaces `classify_band`/`compute_biomes` presets |
 | 4 | vector ingestion (GeoPackage + filter + CRS + cropped rasterise) | large | removes the last hard-coded dataset |
-| 5 | scale-aware hydraulic geometry for widths/depths | small | fixes river fidelity at 60/120 m blocks |
+| 5 | hydraulic geometry: depth (and sub-block width) at 60/120 m — widths are scale-aware now | small | at 120 m everything but the Colorado is 1 block wide and every channel 2 blocks deep |
 | 6 | tiled build | medium | 30 m regional and full-world builds |
-| 7 | palette from `meta`, georeferenced spawn/graticule, payload-bytes in `bench` | small | polish |
+| 7 | palette from `meta`, georeferenced spawn/graticule | small | polish |
 
 ## 6. What this map already proves
 
-* The four-map contract scales: 161 regions, 155,150 chunks, 636.8 MB world from one scene folder.
-* `merna export` + `merna verify` are ready for real regions: 3.3 s export, 19.6 s full verification
-  (15.25 G blocks, 59.6 M biome cells, 0 mismatches), 47 MB export RSS.
+* The four-map contract scales: 161 regions, 155,150 chunks, 636.8 MB world (141.3 MiB = 23.3 %
+  compressed payload, the rest Anvil sector padding) from one scene folder.
+* `merna export` + `merna verify` are ready for real regions: 3.2 s export (6.1–6.7 s under load),
+  20.7–27.8 s full streaming verification (15.25 G blocks, 59.6 M biome cells, 0 mismatches), 47 MB
+  export RSS, 200–230 MB verify RSS.
+* The builder fits in one process at 120 m: 101.8 s cold (was ~32 min), 36.7 s with caches, 3.42 GB /
+  2.69 GB peak RSS (was ~6 GB in the water stage), with byte-identical output across rebuilds.
+* The nodata policy works: the 4.73 M nodata blocks offshore become a graded shelf, so `ocean` /
+  `deep_ocean` follow the coastline instead of the DEM rectangle.
 * The GUI opens the result as an editable world.
-* Rivers are complete (33 k NHDPlus HR features, 19,000 km, 1.28 M stamped stations) and the water
-  polygons, banks and shores survive cleanup and export.
+* Rivers are complete (33 k NHDPlus HR features, 19,000 km, 1.28 M stamped stations; scale-aware
+  widths: 28,410 features 1 block and the Colorado 2 blocks wide at 120 m) and the water polygons,
+  banks and shores survive cleanup and export.
 * The only things that were actually *hard-coded to this dataset* are the input wiring and the biome
   rules — i.e. §4.1–4.5.

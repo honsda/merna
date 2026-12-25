@@ -1095,6 +1095,13 @@ fn outcome_body(ui: &mut egui::Ui, o: &Outcome) {
         details.push(format!("spawn: x {}  y {}  z {}", r.spawn.0, r.spawn.1, r.spawn.2));
         details.push(format!("seed: {}", r.seed));
         details.push(format!("threads: {}   compression level: {}", r.threads, r.compression));
+        if r.bytes_written > 0 {
+            details.push(format!(
+                "payload: {:.2} MB compressed ({:.1}% of the region files; the rest is headers and 4 KiB sector padding)",
+                r.payload_bytes as f64 / (1024.0 * 1024.0),
+                r.payload_bytes as f64 * 100.0 / r.bytes_written as f64
+            ));
+        }
         details.push(format!("level.dat: {}", if r.level_dat { "written" } else { "not written" }));
         if r.regions_skipped > 0 {
             details.push(format!("{} existing region(s) left untouched (overwrite is off)", r.regions_skipped));
