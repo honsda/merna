@@ -50,6 +50,8 @@ enum Command {
     Bench(BenchArgs),
     /// Show scene metadata and map dimensions
     Info(InfoArgs),
+    /// Inspect a schematic / Litematica model (.schem, .nbt, .schematic, .litematic)
+    Schem(SchemArgs),
     /// Run the HTTP API server (GET /health, POST /export, GET /status, POST /cancel)
     Serve(ServeArgs),
     /// Run, inspect or translate a scene script (.rhai)
@@ -254,6 +256,17 @@ struct InfoArgs {
 }
 
 #[derive(Args, Debug)]
+struct SchemArgs {
+    /// Schematic file to inspect (.schem, .nbt, .schematic, .litematic)
+    #[arg(value_name = "FILE")]
+    file: PathBuf,
+
+    /// Print the summary as JSON
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
 struct ServeArgs {
     /// Address to listen on
     #[arg(long, value_name = "HOST:PORT", default_value = "127.0.0.1:7878")]
@@ -413,6 +426,7 @@ fn main() {
         Command::Verify(a) => cmd_verify(a),
         Command::Bench(a) => cmd_bench(a),
         Command::Info(a) => cmd_info(a),
+        Command::Schem(a) => cmd_schem(a),
         Command::Serve(a) => serve::serve(&a.addr),
         Command::Script(a) => cmd_script(a),
         Command::Gui(a) => cmd_gui(a),
@@ -1045,6 +1059,51 @@ fn cmd_bench(a: BenchArgs) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 // info
 // ---------------------------------------------------------------------------
+
+fn cmd_schem(a: SchemArgs) -> Result<(), String> {
+    let bp = merna_core::schem::load_model(&a.file)?;
+    let states: std::collections::HashSet<&str> =
+        bp.palette.iter().map(|d| d.name.as_str()).collect();
+    if a.json {
+        let v = json!({
+            "name": bp.name,
+            "size": bp.size,
+            "blocks": bp.blocks.len(),
+            "states": bp.palette.len(),
+            "distinct_blocks": states.len(),
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!("{}: {}", bp.name, a.file.display());
+        println!(
+            "  size: {} x {} x {} blocks",
+            bp.size[0], bp.size[1], bp.size[2]
+        );
+        println!(
+            "  {} non-air blocks, {} states, {} distinct block names",
+            bp.blocks.len(),
+            bp.palette.len(),
+            states.len()
+        );
+        let mut top: Vec<(&str, usize)> = Vec::new();
+        for d in &bp.palette {
+            if let Some(e) = top.iter_mut().find(|(n, _)| *n == d.name.as_str()) {
+                e.1 += 1;
+            } else {
+                top.push((d.name.as_str(), 1));
+            }
+        }
+        top.sort_by(|a, b| b.1.cmp(&a.1));
+        println!("  most common:");
+        for (name, _) in top.iter().take(8) {
+            println!("    {name}");
+        }
+    }
+    Ok(())
+}
 
 fn cmd_info(a: InfoArgs) -> Result<(), String> {
     let meta = SceneMeta::load(&a.maps).map_err(|e| e.to_string())?;

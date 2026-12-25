@@ -165,6 +165,7 @@ merna verify       --maps DIR --world DIR [--ref DIR]  Check an exported world
 merna script       run|check|show|emit FILE.rhai       Apply, inspect or translate a scene script
 merna bench        --maps DIR [--levels 1,3,6,9]       Benchmark compression levels
 merna info         --maps DIR                          Show scene metadata and map dimensions
+merna schem        FILE [--json]                       Inspect a .schem / .nbt / .schematic / .litematic model
 merna serve        [--addr 127.0.0.1:7878]             Run the HTTP API server
 merna gui          [--maps DIR] [--out DIR]            Open the desktop GUI
 merna completions  <shell>                             Print shell completions (bash, zsh, fish, powershell, elvish)
@@ -665,7 +666,8 @@ gigabytes, which is why the full map exports at all.
 
 ## GUI editor
 
-`merna-gui` wraps the same engine as a small WorldPainter-style world editor. It has two tabs.
+`merna-gui` wraps the same engine as a small WorldPainter-style world editor. It has three tabs:
+**World editor**, **Model review** and **Export a maps folder**. Controls use 16x16 pixel-art icons.
 
 **World editor** — build a world from scratch, or open an existing scene folder (`--maps DIR`, **Open…**,
 or drop a folder containing `height.png` on the window) and paint it:
@@ -678,7 +680,12 @@ or drop a folder containing `height.png` on the window) and paint it:
 - **Water** tool — Fill columns to a chosen water level, or Dry them. Lower terrain with the Height
   tool to flood it, raise it to make islands.
 - **Material** and **Biome** tools — paint any of the 10 surface materials or any biome in the
-  scene's biome table.
+  scene's biome table. Selecting the Biome tool also opens a biome editor for the chosen biome:
+  grass, foliage, water, water-fog, fog and sky colours; plants/flowers/small-tree/tree densities
+  (percent); and a weighted ground composition — **Smooth clumps** of value noise or a **Rough mix**
+  per block — with **Apply ground mix** to repaint the biome's surface and **Scatter trees** to plant
+  its tree density while keeping the brush's spacing. The colours and densities are saved in
+  `meta.json` for the exporter / a datapack.
 - **Trees** tool — paint trees (oak, birch, spruce or the eraser) straight onto the terrain with the
   brush; the painted layer is saved as `trees.png` next to the other rasters. **Spacing** (blocks
   between trunks) and **Density** (%) scatter the brush instead of filling every column, so a forest
@@ -707,6 +714,16 @@ or drop a folder containing `height.png` on the window) and paint it:
 ![the merna world editor](docs/gui-editor.png)
 
 ![the New world dialog](docs/gui-new-world.png)
+
+**Model review** — a separate tab with a rotatable, textured 3D view of an imported structure or tree
+(`.schem`, `.nbt`, `.schematic` or `.litematic`; use **Open model...** or drop the file on the tab).
+It uses the viewer's looser size limits, so a build far larger than the 256-block stamping cap can be
+inspected (very large models are drawn at reduced detail, shown in the overlay). **Pack zip...** or
+**Pack folder...** loads a Minecraft resource pack; block faces are textured from
+`assets/minecraft/textures/block`, with `_top` textures for logs and a material fallback for
+stairs/slabs/walls. **Textures** switches between the pack and averaged colours, and blocks the pack
+does not cover keep the editor's flat colours. Drag to orbit, wheel or pinch to zoom, double-click or
+`R` resets the camera.
 
 **Export a maps folder** — the classic front end for an existing scene: pick a maps folder (type it,
 **Browse…**, or drop it on the window) and the scene summary and shaded preview load immediately.

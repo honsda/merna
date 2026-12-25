@@ -7,11 +7,12 @@
 //! `merna_core::export` the CLI uses.
 
 use crate::brush::{self, Builtin, Mask};
+use crate::icons;
 use crate::view3d::Camera3d;
 use crate::world::{self, WorldMap};
 use crate::{JobKind, MernaApp, Outcome, GREEN, MUTED, RED};
 use eframe::egui::{self, Color32, RichText};
-use merna_core::meta::StructureDef;
+use merna_core::meta::{GroundBlock, GroundMode, StructureDef};
 use merna_core::{CancelToken, Progress};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
@@ -28,6 +29,7 @@ pub type WorldLoad = Result<(WorldMap, PathBuf), String>;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Editor,
+    Models,
     Export,
 }
 
@@ -126,6 +128,13 @@ pub struct Editor {
     /// Show the read-only 3D preview instead of the painting viewport.
     pub show_3d: bool,
     pub cam3d: Camera3d,
+    /// Optional resource pack; imported structure/tree blocks are tinted from its average texture
+    /// colours in the 3D preview.
+    pub pack: Option<crate::textures::TexturePack>,
+    pack_rx: Option<Receiver<Result<crate::textures::TexturePack, String>>>,
+    /// Folder or zip the current pack came from, shown next to the load buttons.
+    pub pack_source: Option<PathBuf>,
+    pub pack_error: Option<String>,
 }
 
 impl Editor {
@@ -192,6 +201,10 @@ impl Editor {
             status: None,
             show_3d: false,
             cam3d: Camera3d::default(),
+            pack: None,
+            pack_rx: None,
+            pack_source: None,
+            pack_error: None,
         }
     }
 
@@ -201,6 +214,67 @@ impl Editor {
         self.preview_tex = None;
         self.preview_dims = (0, 0);
         self.preview_dirty = true;
+    }
+
+    // -- resource pack -------------------------------------------------------
+
+    /// Start loading a resource pack folder or `.zip` on a background thread.
+    pub fn begin_pack(&mut self, path: PathBuf) {
+        let (tx, rx) = channel();
+        let p = path.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::textures::load_pack(&p));
+        });
+        self.pack_source = Some(path);
+        self.pack_rx = Some(rx);
+        self.pack_error = None;
+    }
+
+    /// Pick a pack zip or folder with a file dialog.
+    pub fn pick_pack(&mut self, zip: bool) {
+        let dialog = rfd::FileDialog::new().set_title(if zip {
+            "Open a resource-pack zip"
+        } else {
+            "Open a resource-pack folder"
+        });
+        let picked = if zip {
+            dialog.add_filter("Resource pack", &["zip"]).pick_file()
+        } else {
+            dialog.pick_folder()
+        };
+        if let Some(path) = picked {
+            self.begin_pack(path);
+        }
+    }
+
+    /// True while a pack is loading in the background.
+    pub fn pack_loading(&self) -> bool {
+        self.pack_rx.is_some()
+    }
+
+    /// Drain the pack loader once it finishes.
+    pub fn poll_pack(&mut self) {
+        if let Some(rx) = self.pack_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(pack)) => {
+                    self.pack = Some(pack);
+                    self.pack_error = None;
+                }
+                Ok(Err(e)) => self.pack_error = Some(e),
+                Err(TryRecvError::Empty) => self.pack_rx = Some(rx),
+                Err(TryRecvError::Disconnected) => {
+                    self.pack_error = Some("the pack loader stopped unexpectedly".into())
+                }
+            }
+        }
+    }
+
+    /// Drop the current pack so the preview falls back to flat block colours.
+    pub fn unload_pack(&mut self) {
+        self.pack = None;
+        self.pack_source = None;
+        self.pack_error = None;
+        self.pack_rx = None;
     }
 
     // -- undo / redo ---------------------------------------------------------
@@ -974,6 +1048,9 @@ impl MernaApp {
     // -- editor UI -----------------------------------------------------------
 
     pub fn ui_editor_side(&mut self, ctx: &egui::Context) {
+        if let Some(ed) = self.editor.as_mut() {
+            ed.poll_pack();
+        }
         let mut actions: Vec<Act> = Vec::new();
         egui::SidePanel::left("editor_side")
             .resizable(true)
@@ -1633,6 +1710,50 @@ fn editor_world_ui(ui: &mut egui::Ui, ed: &mut Editor, actions: &mut Vec<Act>) {
             ed.cam3d.reset();
         }
     });
+    ui.horizontal(|ui| {
+        if ui
+            .button("Pack zip...")
+            .on_hover_text("Tint imported structure/tree blocks from a resource-pack zip")
+            .clicked()
+        {
+            ed.pick_pack(true);
+        }
+        if ui
+            .button("Pack folder...")
+            .on_hover_text("Tint imported blocks from an unzipped resource pack")
+            .clicked()
+        {
+            ed.pick_pack(false);
+        }
+        if ed.pack.is_some() && ui.button("Unload pack").clicked() {
+            ed.unload_pack();
+        }
+    });
+    if ed.pack_loading() {
+        ui.label(
+            RichText::new("Loading resource pack...")
+                .small()
+                .color(MUTED),
+        );
+    } else if let Some(p) = &ed.pack {
+        ui.label(
+            RichText::new(format!("Pack: {}", p.name))
+                .small()
+                .color(GREEN),
+        );
+    } else if let Some(src) = &ed.pack_source {
+        ui.label(
+            RichText::new(format!(
+                "Pack: {}",
+                src.file_name().unwrap_or_default().to_string_lossy()
+            ))
+            .small()
+            .color(MUTED),
+        );
+    }
+    if let Some(e) = &ed.pack_error {
+        ui.label(RichText::new(e).small().color(RED));
+    }
     ui.label(
         RichText::new(if ed.show_3d {
             "3D preview is read-only · drag orbits · wheel zooms · switch back to paint"
@@ -1796,7 +1917,12 @@ fn editor_tools_ui(ui: &mut egui::Ui, ed: &mut Editor, _actions: &mut Vec<Act>) 
             ];
             for (i, (kind, pat, tip)) in builtins.into_iter().enumerate() {
                 if pattern_cell(ui, ed.pattern == pat, tip, |p, r, c| {
-                    brush::paint_builtin(p, r, kind, c)
+                    let bmp = match kind {
+                        Builtin::Round => &icons::ROUND,
+                        Builtin::Square => &icons::SQUARE,
+                        Builtin::Diamond => &icons::DIAMOND,
+                    };
+                    icons::draw_mask(p, r, bmp, c);
                 })
                 .clicked()
                 {
@@ -1936,15 +2062,10 @@ fn editor_tools_ui(ui: &mut egui::Ui, ed: &mut Editor, _actions: &mut Vec<Act>) 
                 .biomes
                 .iter()
                 .enumerate()
-                .map(|(i, b)| {
-                    (
-                        i,
-                        format!("{} ({})", b.name, b.id),
-                        world::biome_tint(&b.key),
-                    )
-                })
+                .map(|(i, b)| (i, format!("{} ({})", b.name, b.id), b.style.grass_rgb()))
                 .collect();
             swatch_grid(ui, &items, &mut ed.biome, 10);
+            biome_editor(ui, ed);
         }
         Tool::Tree => {
             ui.label(RichText::new("Painted tree").small().color(MUTED));
@@ -2169,12 +2290,7 @@ fn tool_button(ui: &mut egui::Ui, ed: &mut Editor, tool: Tool) {
         ),
         egui::StrokeKind::Inside,
     );
-    let col = if selected {
-        Color32::WHITE
-    } else {
-        Color32::from_rgb(198, 204, 214)
-    };
-    draw_tool_glyph(ui.painter(), rect.shrink(7.0), tool, col);
+    draw_tool_glyph(ui.painter(), rect.shrink(3.0), tool);
     let resp = resp.on_hover_text(tool_label(tool));
     if resp.clicked() {
         ed.tool = tool;
@@ -2192,76 +2308,179 @@ fn tool_label(tool: Tool) -> &'static str {
     }
 }
 
-/// Painter-drawn 16x16 glyph (the box passed in is 16 px square).
-fn draw_tool_glyph(p: &egui::Painter, r: egui::Rect, tool: Tool, col: Color32) {
-    let s = egui::Stroke::new(1.5_f32, col);
-    let (w, h) = (r.width(), r.height());
-    let pt = |x: f32, y: f32| egui::pos2(r.left() + x * w, r.top() + y * h);
-    match tool {
-        Tool::Height => {
-            p.add(egui::Shape::line(
-                vec![pt(0.0, 0.75), pt(0.35, 0.15), pt(0.62, 0.55), pt(1.0, 0.0)],
-                s,
-            ));
-            p.line_segment([pt(0.0, 0.92), pt(1.0, 0.92)], s);
-        }
-        Tool::Water => {
-            for i in 0..3 {
-                let y = 0.25 + i as f32 * 0.26;
-                p.add(egui::Shape::line(
-                    vec![
-                        pt(0.0, y),
-                        pt(0.25, y - 0.12),
-                        pt(0.5, y),
-                        pt(0.75, y - 0.12),
-                        pt(1.0, y),
-                    ],
-                    s,
-                ));
-            }
-        }
-        Tool::Material => {
-            let cell = egui::vec2(w * 0.44, h * 0.44);
-            for (x, y) in [(0.0, 0.0), (0.56, 0.0), (0.0, 0.56), (0.56, 0.56)] {
-                p.rect_stroke(
-                    egui::Rect::from_min_size(pt(x, y), cell),
-                    0.0,
-                    s,
-                    egui::StrokeKind::Inside,
+/// 16x16 pixel-art glyph for a tool (see crate::icons).
+fn draw_tool_glyph(p: &egui::Painter, r: egui::Rect, tool: Tool) {
+    let bmp = match tool {
+        Tool::Height => &icons::HEIGHT,
+        Tool::Water => &icons::WATER,
+        Tool::Material => &icons::MATERIAL,
+        Tool::Biome => &icons::BIOME,
+        Tool::Tree => &icons::TREE,
+        Tool::Structure => &icons::STRUCTURE,
+    };
+    icons::draw(p, r, bmp);
+}
+
+/// Biome editor: colours, environmental colours, feature densities and ground composition for the
+/// biome currently selected in the swatch grid.
+fn biome_editor(ui: &mut egui::Ui, ed: &mut Editor) {
+    if ed.world.biomes.is_empty() {
+        return;
+    }
+    let sel = ed.biome.min(ed.world.biomes.len() - 1);
+    let mats: Vec<(String, String)> = ed
+        .world
+        .terrain
+        .iter()
+        .enumerate()
+        .map(|(i, k)| (k.clone(), world::terrain_label(i, k)))
+        .collect();
+
+    let mut do_ground = false;
+    let mut do_trees = false;
+    {
+        let row = &mut ed.world.biomes[sel];
+        ensure_ground_blocks(&mut row.style.ground.blocks, &mats);
+
+        ui.add_space(6.0);
+        ui.label(RichText::new(format!("Editing: {}", row.name)).strong());
+
+        egui::CollapsingHeader::new("Colours")
+            .default_open(true)
+            .show(ui, |ui| {
+                egui::Grid::new("biome_colors")
+                    .num_columns(2)
+                    .spacing([8.0, 3.0])
+                    .show(ui, |ui| {
+                        let fields: [(&str, &mut [u8; 3]); 6] = [
+                            ("Grass", &mut row.style.grass),
+                            ("Foliage", &mut row.style.foliage),
+                            ("Water", &mut row.style.water),
+                            ("Water fog", &mut row.style.water_fog),
+                            ("Fog", &mut row.style.fog),
+                            ("Sky", &mut row.style.sky),
+                        ];
+                        for (label, c) in fields {
+                            ui.label(label);
+                            ui.color_edit_button_srgb(c);
+                            ui.end_row();
+                        }
+                    });
+            });
+
+        egui::CollapsingHeader::new("Features in game")
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("Percent of columns; trees can be scattered now, plants and flowers are saved as biome metadata.")
+                        .small()
+                        .color(MUTED),
                 );
-            }
-        }
-        Tool::Biome => {
-            p.add(egui::Shape::convex_polygon(
-                vec![pt(0.5, 0.0), pt(1.0, 0.45), pt(0.5, 0.95), pt(0.0, 0.45)],
-                Color32::TRANSPARENT,
-                s,
-            ));
-            p.line_segment([pt(0.5, 0.2), pt(0.5, 0.9)], s);
-        }
-        Tool::Tree => {
-            p.line_segment([pt(0.5, 1.0), pt(0.5, 0.55)], s);
-            for (top, half, base) in [(0.0, 0.32, 0.42), (0.26, 0.45, 0.72)] {
-                p.add(egui::Shape::convex_polygon(
-                    vec![pt(0.5, top), pt(0.5 + half, base), pt(0.5 - half, base)],
-                    Color32::TRANSPARENT,
-                    s,
-                ));
-            }
-        }
-        Tool::Structure => {
-            p.rect_stroke(
-                egui::Rect::from_min_max(pt(0.12, 0.45), pt(0.88, 1.0)),
-                0.0,
-                s,
-                egui::StrokeKind::Inside,
-            );
-            p.add(egui::Shape::line(
-                vec![pt(0.0, 0.48), pt(0.5, 0.0), pt(1.0, 0.48)],
-                s,
-            ));
-            p.line_segment([pt(0.42, 1.0), pt(0.42, 0.68)], s);
-            p.line_segment([pt(0.62, 1.0), pt(0.62, 0.68)], s);
+                for (label, v) in [
+                    ("Plants / foliage", &mut row.style.plants),
+                    ("Flowers", &mut row.style.flowers),
+                    ("Small trees", &mut row.style.small_trees),
+                    ("Trees", &mut row.style.trees),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::DragValue::new(v)
+                                .range(0..=100)
+                                .speed(1.0)
+                                .suffix(" %"),
+                        );
+                        ui.label(label);
+                    });
+                }
+            });
+
+        egui::CollapsingHeader::new("Ground composition")
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Pattern");
+                    egui::ComboBox::from_id_salt("ground_mode")
+                        .selected_text(match row.style.ground.mode {
+                            GroundMode::Smooth => "Smooth clumps",
+                            GroundMode::Rough => "Rough mix",
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut row.style.ground.mode,
+                                GroundMode::Smooth,
+                                "Smooth clumps",
+                            );
+                            ui.selectable_value(
+                                &mut row.style.ground.mode,
+                                GroundMode::Rough,
+                                "Rough mix",
+                            );
+                        });
+                });
+                ui.add(
+                    egui::Slider::new(&mut row.style.ground.scale, 1..=48)
+                        .text("clump size (blocks)"),
+                );
+                ui.label(RichText::new("Block weights").small().color(MUTED));
+                for b in &mut row.style.ground.blocks {
+                    let label = mats
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(&b.name))
+                        .map(|(_, l)| l.clone())
+                        .unwrap_or_else(|| b.name.clone());
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut b.weight)
+                                .range(0..=100)
+                                .speed(1.0),
+                        );
+                        ui.label(label);
+                    });
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Apply ground mix").clicked() {
+                        do_ground = true;
+                    }
+                    if ui.button("Scatter trees").clicked() {
+                        do_trees = true;
+                    }
+                });
+            });
+    }
+
+    if do_ground {
+        let mix = ed.world.biomes[sel].style.ground.clone();
+        let n = ed.world.apply_ground_mix(sel, &mix);
+        let name = ed.world.biomes[sel].name.clone();
+        ed.status = Some((
+            format!("Ground mix applied to {n} columns of {name}."),
+            false,
+        ));
+    }
+    if do_trees {
+        let st = ed.world.biomes[sel].style.clone();
+        let name = ed.world.biomes[sel].name.clone();
+        let density = st.trees.max(st.small_trees).clamp(1, 100);
+        let n = ed
+            .world
+            .scatter_biome_trees(sel, st.trees, st.small_trees, 4, density);
+        let msg = if st.trees == 0 && st.small_trees == 0 {
+            format!("No tree density set for {name}.")
+        } else {
+            format!("Planted {n} trees in {name} (spacing 4, density {density}%).")
+        };
+        ed.status = Some((msg, false));
+    }
+}
+
+/// Make sure every terrain material appears in the ground mix so its weight can be edited.
+fn ensure_ground_blocks(blocks: &mut Vec<GroundBlock>, mats: &[(String, String)]) {
+    for (key, _) in mats {
+        if !blocks.iter().any(|b| b.name.eq_ignore_ascii_case(key)) {
+            blocks.push(GroundBlock {
+                name: key.clone(),
+                weight: 0,
+            });
         }
     }
 }

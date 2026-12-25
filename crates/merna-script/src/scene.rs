@@ -71,6 +71,7 @@ impl Scene {
                 key: "plains".into(),
                 id: 1,
                 name: "plains".into(),
+                style: None,
             }],
             palette: Vec::new(),
             tree_style: Default::default(),

@@ -1,8 +1,262 @@
 //! Scene metadata (`meta.js` / `meta.json`) produced by the scene builder.
 
 use crate::tree::TreeStyle;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+
+/// How a biome's ground mix is arranged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GroundMode {
+    /// Clumped value noise: patches of one block a few blocks across, blending into the next.
+    Smooth,
+    /// Per-column weighted randomness: a rough, speckled mix.
+    Rough,
+}
+
+impl Default for GroundMode {
+    fn default() -> Self {
+        GroundMode::Smooth
+    }
+}
+
+/// One weighted block in a biome ground mix (`name` is a scene terrain material key such as
+/// `GRASS`, or a `minecraft:` block id resolved by the exporter).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GroundBlock {
+    pub name: String,
+    pub weight: u8,
+}
+
+impl Default for GroundBlock {
+    fn default() -> Self {
+        GroundBlock {
+            name: "GRASS".into(),
+            weight: 10,
+        }
+    }
+}
+
+/// A biome's surface composition.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GroundMix {
+    pub mode: GroundMode,
+    /// Feature size in blocks: the smooth-noise cell, or the rough-mix speckle scale.
+    pub scale: u8,
+    /// Weighted block list; weights are relative (0 disables a block).
+    pub blocks: Vec<GroundBlock>,
+}
+
+impl Default for GroundMix {
+    fn default() -> Self {
+        GroundMix {
+            mode: GroundMode::Smooth,
+            scale: 6,
+            blocks: vec![
+                GroundBlock {
+                    name: "GRASS".into(),
+                    weight: 70,
+                },
+                GroundBlock {
+                    name: "PODZOL".into(),
+                    weight: 15,
+                },
+                GroundBlock {
+                    name: "STONE".into(),
+                    weight: 15,
+                },
+            ],
+        }
+    }
+}
+
+/// Minecraft-style presentation and decoration for one biome. Colours are sRGB bytes; the feature
+/// densities are percentages (0 = off) used when scattering trees and when a datapack is generated
+/// from the scene.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BiomeStyle {
+    pub grass: [u8; 3],
+    pub foliage: [u8; 3],
+    pub water: [u8; 3],
+    pub water_fog: [u8; 3],
+    pub fog: [u8; 3],
+    pub sky: [u8; 3],
+    /// Ground plants / grasses, percent.
+    pub plants: u8,
+    /// Flowers, percent.
+    pub flowers: u8,
+    /// Small (1-2 block) trees, percent.
+    pub small_trees: u8,
+    /// Full trees, percent.
+    pub trees: u8,
+    pub ground: GroundMix,
+}
+
+impl Default for BiomeStyle {
+    fn default() -> Self {
+        BiomeStyle::for_key("plains")
+    }
+}
+
+impl BiomeStyle {
+    /// Sensible Minecraft-like defaults for a biome key (`plains`, `desert`, ...).
+    pub fn for_key(key: &str) -> BiomeStyle {
+        let k = key.to_ascii_lowercase();
+        let (grass, foliage) = if k.contains("snow") || k.contains("frozen") || k.contains("ice") {
+            ([128, 180, 151], [96, 161, 123])
+        } else if k.contains("desert") || k.contains("badlands") {
+            ([191, 183, 85], [174, 168, 76])
+        } else if k.contains("jungle") {
+            ([89, 201, 60], [48, 168, 32])
+        } else if k.contains("taiga") {
+            ([134, 183, 131], [104, 163, 100])
+        } else if k.contains("swamp") {
+            ([106, 112, 57], [110, 133, 66])
+        } else if k.contains("savanna") {
+            ([191, 183, 85], [174, 168, 76])
+        } else if k.contains("forest") || k.contains("wooded") || k.contains("dark") {
+            ([121, 192, 90], [119, 171, 47])
+        } else if k.contains("ocean") || k.contains("river") {
+            ([142, 185, 113], [113, 166, 78])
+        } else if k.contains("hills") || k.contains("stony") || k.contains("mountain") {
+            ([138, 172, 120], [110, 150, 90])
+        } else if k.contains("beach") || k.contains("shore") {
+            ([145, 189, 89], [119, 171, 47])
+        } else {
+            ([145, 189, 89], [119, 171, 47])
+        };
+        let water = if k.contains("swamp") {
+            [97, 123, 100]
+        } else {
+            [63, 118, 228]
+        };
+        let (plants, flowers, small_trees, trees) = if k.contains("jungle") {
+            (75, 8, 12, 80)
+        } else if k.contains("forest") {
+            (35, 5, 8, 60)
+        } else if k.contains("taiga") {
+            (20, 1, 4, 55)
+        } else if k.contains("swamp") {
+            (45, 2, 3, 20)
+        } else if k.contains("savanna") {
+            (25, 3, 2, 10)
+        } else if k.contains("plains") || k.contains("meadow") {
+            (22, 16, 3, 4)
+        } else if k.contains("desert") || k.contains("badlands") || k.contains("beach") {
+            (2, 0, 0, 0)
+        } else if k.contains("snow") || k.contains("frozen") || k.contains("peaks") {
+            (1, 0, 0, 2)
+        } else {
+            (15, 4, 2, 8)
+        };
+        let ground = GroundMix::for_key(&k);
+        BiomeStyle {
+            grass,
+            foliage,
+            water,
+            water_fog: [5, 5, 51],
+            fog: [192, 216, 255],
+            sky: [120, 167, 255],
+            plants,
+            flowers,
+            small_trees,
+            trees,
+            ground,
+        }
+    }
+
+    /// Grass colour as normalised floats, for tinting previews.
+    pub fn grass_rgb(&self) -> [f32; 3] {
+        [
+            self.grass[0] as f32 / 255.0,
+            self.grass[1] as f32 / 255.0,
+            self.grass[2] as f32 / 255.0,
+        ]
+    }
+}
+
+impl GroundMix {
+    fn for_key(k: &str) -> GroundMix {
+        let blocks: Vec<GroundBlock> = if k.contains("snow") || k.contains("frozen") {
+            vec![
+                GroundBlock {
+                    name: "DEEP_SNOW".into(),
+                    weight: 72,
+                },
+                GroundBlock {
+                    name: "STONE".into(),
+                    weight: 28,
+                },
+            ]
+        } else if k.contains("badlands") || k.contains("mesa") {
+            vec![
+                GroundBlock {
+                    name: "MESA".into(),
+                    weight: 60,
+                },
+                GroundBlock {
+                    name: "RED_SAND".into(),
+                    weight: 30,
+                },
+                GroundBlock {
+                    name: "GRAVEL".into(),
+                    weight: 10,
+                },
+            ]
+        } else if k.contains("desert") || k.contains("beach") {
+            vec![
+                GroundBlock {
+                    name: "SAND".into(),
+                    weight: 75,
+                },
+                GroundBlock {
+                    name: "GRAVEL".into(),
+                    weight: 15,
+                },
+                GroundBlock {
+                    name: "DESERT".into(),
+                    weight: 10,
+                },
+            ]
+        } else if k.contains("ocean") || k.contains("river") {
+            vec![
+                GroundBlock {
+                    name: "SAND".into(),
+                    weight: 60,
+                },
+                GroundBlock {
+                    name: "GRAVEL".into(),
+                    weight: 25,
+                },
+                GroundBlock {
+                    name: "MUD".into(),
+                    weight: 15,
+                },
+            ]
+        } else if k.contains("hills") || k.contains("stony") || k.contains("peaks") {
+            vec![
+                GroundBlock {
+                    name: "STONE".into(),
+                    weight: 78,
+                },
+                GroundBlock {
+                    name: "GRAVEL".into(),
+                    weight: 22,
+                },
+            ]
+        } else {
+            GroundMix::default().blocks
+        };
+        GroundMix {
+            mode: GroundMode::Smooth,
+            scale: 6,
+            blocks,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct BiomeDef {
@@ -11,6 +265,10 @@ pub struct BiomeDef {
     pub id: u16,
     #[serde(default)]
     pub name: String,
+    /// Presentation / decoration settings; absent in older scenes, where they are derived from
+    /// `key` on load.
+    #[serde(default)]
+    pub style: Option<BiomeStyle>,
 }
 
 /// One `meta.palette` entry: a material override or an extra material.

@@ -18,6 +18,18 @@ use crate::palette::BlockDef;
 pub const MAX_SIDE: i32 = 256;
 /// Upper bound on decoded blocks, to keep a stray/oversized file from exhausting memory.
 pub const MAX_BLOCKS: usize = 2_000_000;
+/// Looser caps for the standalone 3D model viewer: a build can be inspected even when it is far
+/// too big to stamp into a scene (a 400-block cathedral, a whole castle).
+pub const VIEW_MAX_SIDE: i32 = 1024;
+/// Upper bound on blocks decoded for viewing (~200 MB of [`SchemBlock`]s).
+pub const VIEW_MAX_BLOCKS: usize = 24_000_000;
+
+// The active size caps. Placement keeps them strict; [`parse_model`] widens them for one call on
+// the current thread, so the same decoders serve both without threading a parameter everywhere.
+thread_local! {
+    static SIZE_LIMITS: std::cell::Cell<(i32, usize)> =
+        const { std::cell::Cell::new((MAX_SIDE, MAX_BLOCKS)) };
+}
 
 /// One non-air block, in schematic-local coordinates (`0..size`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +63,26 @@ pub fn load(path: &std::path::Path) -> Result<Blueprint, String> {
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "schematic".into());
     parse(&raw, &name)
+}
+
+/// Load a model for the 3D viewer: same formats, but large builds that are too big to stamp are
+/// accepted (see [`VIEW_MAX_SIDE`] / [`VIEW_MAX_BLOCKS`]).
+pub fn load_model(path: &std::path::Path) -> Result<Blueprint, String> {
+    let raw = std::fs::read(path)
+        .map_err(|e| format!("schematic: cannot read {}: {e}", path.display()))?;
+    let name = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "schematic".into());
+    parse_model(&raw, &name)
+}
+
+/// Parse a model with the viewer's looser size caps.
+pub fn parse_model(data: &[u8], name: &str) -> Result<Blueprint, String> {
+    let prev = SIZE_LIMITS.with(|c| c.replace((VIEW_MAX_SIDE, VIEW_MAX_BLOCKS)));
+    let out = parse(data, name);
+    SIZE_LIMITS.with(|c| c.set(prev));
+    out
 }
 
 /// Parse an in-memory schematic (gzip or plain NBT).
@@ -141,18 +173,19 @@ fn structure_size(root: &Value) -> Result<[i32; 3], String> {
 }
 
 fn check_size(size: [i32; 3]) -> Result<(), String> {
+    let (max_side, max_blocks) = SIZE_LIMITS.with(|c| c.get());
     let [w, h, l] = size;
     if w <= 0 || h <= 0 || l <= 0 {
         return Err(format!("schematic: invalid size {w}x{h}x{l}"));
     }
-    if w > MAX_SIDE || h > MAX_SIDE || l > MAX_SIDE {
+    if w > max_side || h > max_side || l > max_side {
         return Err(format!(
-            "schematic: {w}x{h}x{l} exceeds the {MAX_SIDE}-block side limit"
+            "schematic: {w}x{h}x{l} exceeds the {max_side}-block side limit"
         ));
     }
-    if (w as i64) * (h as i64) * (l as i64) > MAX_BLOCKS as i64 {
+    if (w as i64) * (h as i64) * (l as i64) > max_blocks as i64 {
         return Err(format!(
-            "schematic: {w}x{h}x{l} exceeds the {MAX_BLOCKS}-block limit"
+            "schematic: {w}x{h}x{l} exceeds the {max_blocks}-block limit"
         ));
     }
     Ok(())

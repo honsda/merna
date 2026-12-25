@@ -209,6 +209,13 @@ id   = 28
 name = "Cloud forest"
 ```
 
+A biome may also carry an optional `style` object (written by the GUI's biome editor and preserved
+through `meta.json`): `grass`, `foliage`, `water`, `water_fog`, `fog` and `sky` are `[r, g, b]`
+bytes; `plants`, `flowers`, `small_trees` and `trees` are percentages; and `ground` is
+`{ mode = "smooth" | "rough", scale = <blocks>, blocks = [{ name = "GRASS", weight = 70 }, ...] }`,
+where the block names are terrain material keys. Scenes without `style` get sensible defaults from
+the biome key.
+
 `meta.terrain` carries the names in index order and `meta.palette` the block overrides;
 `merna export` resolves both (`merna_core::Palette`), so a scene can use any block set without
 touching `terrain.rs`.

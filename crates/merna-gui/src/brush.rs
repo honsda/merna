@@ -6,7 +6,7 @@
 //! SVG is the better format for crisp parametric shapes (a star, a leaf outline, a text stencil);
 //! PNG is better for smooth/photographic masks (noise, splatter, hand-painted strokes).
 
-use eframe::egui::{self, Color32};
+use eframe::egui;
 use merna_core::png::RowReader;
 use std::path::{Path, PathBuf};
 
@@ -201,28 +201,6 @@ fn downscale(w: usize, h: usize, alpha: Vec<u8>) -> (usize, usize, Vec<u8>) {
 }
 
 /// Draw a built-in pattern thumbnail into a `rect`.
-pub fn paint_builtin(painter: &egui::Painter, rect: egui::Rect, kind: Builtin, col: Color32) {
-    let r = rect.shrink(4.0);
-    match kind {
-        Builtin::Round => {
-            painter.circle_filled(r.center(), r.width().min(r.height()) * 0.5, col);
-        }
-        Builtin::Square => {
-            painter.rect_filled(r, 0.0, col);
-        }
-        Builtin::Diamond => {
-            let c = r.center();
-            let pts = vec![
-                c + egui::vec2(0.0, -r.height() * 0.5),
-                c + egui::vec2(r.width() * 0.5, 0.0),
-                c + egui::vec2(0.0, r.height() * 0.5),
-                c + egui::vec2(-r.width() * 0.5, 0.0),
-            ];
-            painter.add(egui::Shape::convex_polygon(pts, col, egui::Stroke::NONE));
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Builtin {
     Round,
@@ -283,7 +261,10 @@ mod tests {
     fn shipped_example_brushes_load() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../brushes");
         let names: Vec<String> = load_dirs(&[dir]).into_iter().map(|m| m.name).collect();
-        assert!(names.iter().any(|n| n == "star"), "star.svg missing: {names:?}");
+        assert!(
+            names.iter().any(|n| n == "star"),
+            "star.svg missing: {names:?}"
+        );
         assert!(
             names.iter().any(|n| n == "splatter"),
             "splatter.png missing: {names:?}"

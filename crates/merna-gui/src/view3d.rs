@@ -58,48 +58,48 @@ impl Camera3d {
 }
 
 #[derive(Clone, Copy, Default)]
-struct V3 {
-    x: f32,
-    y: f32,
-    z: f32,
+pub(crate) struct V3 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
 }
 
 impl V3 {
-    fn new(x: f32, y: f32, z: f32) -> V3 {
+    pub(crate) fn new(x: f32, y: f32, z: f32) -> V3 {
         V3 { x, y, z }
     }
-    fn sub(self, o: V3) -> V3 {
+    pub(crate) fn sub(self, o: V3) -> V3 {
         V3::new(self.x - o.x, self.y - o.y, self.z - o.z)
     }
-    fn scale(self, s: f32) -> V3 {
+    pub(crate) fn scale(self, s: f32) -> V3 {
         V3::new(self.x * s, self.y * s, self.z * s)
     }
-    fn dot(self, o: V3) -> f32 {
+    pub(crate) fn dot(self, o: V3) -> f32 {
         self.x * o.x + self.y * o.y + self.z * o.z
     }
-    fn cross(self, o: V3) -> V3 {
+    pub(crate) fn cross(self, o: V3) -> V3 {
         V3::new(
             self.y * o.z - self.z * o.y,
             self.z * o.x - self.x * o.z,
             self.x * o.y - self.y * o.x,
         )
     }
-    fn normalized(self) -> V3 {
+    pub(crate) fn normalized(self) -> V3 {
         let l = self.dot(self).sqrt().max(1e-6);
         self.scale(1.0 / l)
     }
 }
 
 /// Orthonormal camera basis (eye position plus forward/right/up axes).
-struct Basis {
-    eye: V3,
+pub(crate) struct Basis {
+    pub(crate) eye: V3,
     f: V3,
     r: V3,
     u: V3,
 }
 
 impl Basis {
-    fn new(cam: &Camera3d) -> Basis {
+    pub(crate) fn new(cam: &Camera3d) -> Basis {
         let dir = V3::new(
             cam.pitch.cos() * cam.yaw.cos(),
             cam.pitch.sin(),
@@ -113,7 +113,7 @@ impl Basis {
     }
 
     /// Perspective-project a view-space point, returning screen position and depth.
-    fn project(&self, p: V3, rect: Rect) -> Option<(Pos2, f32)> {
+    pub(crate) fn project(&self, p: V3, rect: Rect) -> Option<(Pos2, f32)> {
         let d = p.sub(self.eye);
         let z = d.dot(self.f);
         if z <= 0.08 {
@@ -132,13 +132,33 @@ impl Basis {
     }
 }
 
-struct Quad {
-    depth: f32,
-    pts: [Pos2; 4],
-    color: Color32,
+pub(crate) struct Quad {
+    pub(crate) depth: f32,
+    pub(crate) pts: [Pos2; 4],
+    pub(crate) color: Color32,
+    /// Optional atlas rectangle: when set, the four corners sample this region of the mesh texture.
+    pub(crate) uv: Option<Rect>,
 }
 
-fn push_quad(quads: &mut Vec<Quad>, basis: &Basis, rect: Rect, corners: [V3; 4], color: Color32) {
+pub(crate) fn push_quad(
+    quads: &mut Vec<Quad>,
+    basis: &Basis,
+    rect: Rect,
+    corners: [V3; 4],
+    color: Color32,
+) {
+    push_quad_uv(quads, basis, rect, corners, color, None);
+}
+
+/// Project one quad and attach an atlas UV rectangle (used by the textured model viewer).
+pub(crate) fn push_quad_uv(
+    quads: &mut Vec<Quad>,
+    basis: &Basis,
+    rect: Rect,
+    corners: [V3; 4],
+    color: Color32,
+    uv: Option<Rect>,
+) {
     let mut pts = [Pos2::ZERO; 4];
     let mut depth = 0.0;
     for (i, v) in corners.iter().enumerate() {
@@ -154,13 +174,19 @@ fn push_quad(quads: &mut Vec<Quad>, basis: &Basis, rect: Rect, corners: [V3; 4],
         depth: depth * 0.25,
         pts,
         color,
+        uv,
     });
 }
 
-/// Flat-shade a base colour for one face orientation (|dot| because winding is not tracked).
-fn shade(base: [f32; 3], normal: V3) -> Color32 {
+/// Flat-shade factor for one face orientation (|dot| because winding is not tracked).
+pub(crate) fn shade_scale(normal: V3) -> f32 {
     let light = V3::new(0.42, 0.80, 0.32).normalized();
-    let s = (0.46 + 0.58 * normal.dot(light).abs()).clamp(0.34, 1.12);
+    (0.46 + 0.58 * normal.dot(light).abs()).clamp(0.34, 1.12)
+}
+
+/// Flat-shade a base colour for one face orientation.
+fn shade(base: [f32; 3], normal: V3) -> Color32 {
+    let s = shade_scale(normal);
     let c = |v: f32| (v * s * 255.0).clamp(0.0, 255.0) as u8;
     Color32::from_rgb(c(base[0]), c(base[1]), c(base[2]))
 }
@@ -275,7 +301,14 @@ fn tree_colors(kind: u8) -> ([f32; 3], [f32; 3]) {
 type Voxels = HashMap<(i32, i32, i32), [f32; 3]>;
 
 /// Stamp a blueprint's blocks into the decoration map, bottom-centre at `(x, base, z)`.
-fn stamp(vox: &mut Voxels, bp: &Blueprint, x: i32, base: i32, z: i32) {
+fn stamp(
+    vox: &mut Voxels,
+    bp: &Blueprint,
+    x: i32,
+    base: i32,
+    z: i32,
+    pack: Option<&crate::textures::TexturePack>,
+) {
     if vox.len() >= MAX_DECO_BLOCKS {
         return;
     }
@@ -286,7 +319,17 @@ fn stamp(vox: &mut Voxels, bp: &Blueprint, x: i32, base: i32, z: i32) {
         let col = bp
             .palette
             .get(local as usize)
-            .map(|d| world::block_color(&d.name))
+            .map(|d| match pack {
+                Some(p) => {
+                    let c = p.face(&d.name).avg;
+                    [
+                        c[0] as f32 / 255.0,
+                        c[1] as f32 / 255.0,
+                        c[2] as f32 / 255.0,
+                    ]
+                }
+                None => world::block_color(&d.name),
+            })
             .unwrap_or([0.55, 0.55, 0.57]);
         vox.entry((bx, by, bz)).or_insert(col);
     });
@@ -371,7 +414,19 @@ fn push_voxels(
 }
 
 /// Decimate the rasters into block columns and project the visible faces into screen-space quads.
+#[cfg(test)]
 fn build_quads(w: &WorldMap, cam: &Camera3d, rect: Rect) -> Vec<Quad> {
+    build_quads_pack(w, cam, rect, None)
+}
+
+/// Build the preview quads, optionally colouring imported blocks from a resource pack's average
+/// texture colours.
+fn build_quads_pack(
+    w: &WorldMap,
+    cam: &Camera3d,
+    rect: Rect,
+    pack: Option<&crate::textures::TexturePack>,
+) -> Vec<Quad> {
     let width = w.width as usize;
     let height = w.height as usize;
     if width == 0 || height == 0 {
@@ -576,6 +631,7 @@ fn build_quads(w: &WorldMap, cam: &Camera3d, rect: Rect) -> Vec<Quad> {
                     x as i32,
                     (surface + 1.0) as i32,
                     z as i32,
+                    pack,
                 );
             }
         }
@@ -598,7 +654,14 @@ fn build_quads(w: &WorldMap, cam: &Camera3d, rect: Rect) -> Vec<Quad> {
         let z = p.z.clamp(0, height as i32 - 1);
         let s = z as usize * width + x as usize;
         let surface = w.heights[s].round().max(w.water[s].round());
-        stamp(&mut vox, &model.bp, x, surface as i32 + 1 + p.offset, z);
+        stamp(
+            &mut vox,
+            &model.bp,
+            x,
+            surface as i32 + 1 + p.offset,
+            z,
+            pack,
+        );
     }
 
     if !vox.is_empty() {
@@ -609,19 +672,33 @@ fn build_quads(w: &WorldMap, cam: &Camera3d, rect: Rect) -> Vec<Quad> {
 
 /// Sort far to near (painter's algorithm) and pack the quads into one mesh.
 fn quads_to_mesh(quads: &mut [Quad]) -> Mesh {
+    mesh_from(quads, egui::TextureId::default())
+}
+
+/// Sort far to near and pack the quads into one mesh drawn with `texture_id`.
+pub(crate) fn mesh_from(quads: &mut [Quad], texture_id: egui::TextureId) -> Mesh {
     quads.sort_by(|a, b| {
         b.depth
             .partial_cmp(&a.depth)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     let mut mesh = Mesh::default();
-    mesh.texture_id = egui::TextureId::default();
+    mesh.texture_id = texture_id;
     for q in quads {
         let base = mesh.vertices.len() as u32;
-        for p in q.pts {
+        for (i, p) in q.pts.iter().enumerate() {
+            let uv = match q.uv {
+                Some(r) => match i {
+                    0 => r.left_top(),
+                    1 => r.right_top(),
+                    2 => r.right_bottom(),
+                    _ => r.left_bottom(),
+                },
+                None => WHITE_UV,
+            };
             mesh.vertices.push(Vertex {
-                pos: p,
-                uv: WHITE_UV,
+                pos: *p,
+                uv,
                 color: q.color,
             });
         }
@@ -662,7 +739,7 @@ pub fn ui_viewport(ui: &mut egui::Ui, ctx: &egui::Context, ed: &mut Editor) {
         Color32::from_rgb(18, 22, 30),
     );
 
-    let mut quads = build_quads(&ed.world, &ed.cam3d, rect);
+    let mut quads = build_quads_pack(&ed.world, &ed.cam3d, rect, ed.pack.as_ref());
     if !quads.is_empty() {
         painter.add(Shape::mesh(quads_to_mesh(&mut quads)));
     }

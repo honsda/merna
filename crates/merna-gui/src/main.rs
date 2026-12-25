@@ -12,7 +12,10 @@
 
 mod brush;
 mod editor;
+mod icons;
+mod modelview;
 mod scene;
+mod textures;
 mod view3d;
 mod world;
 
@@ -24,6 +27,7 @@ use merna_core::{
     verify, CancelToken, ExportOptions, ExportReport, Progress, VerifyOptions, VerifyReport,
     VERSION,
 };
+use modelview::ModelViewer;
 use scene::{build_preview, load_scene, Preview, SceneInfo};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
@@ -208,6 +212,8 @@ struct MernaApp {
     // -- world editor --
     mode: Mode,
     editor: Option<Editor>,
+    /// Rotatable review view for imported models (own tab, kept across tab switches).
+    models: ModelViewer,
     world_rx: Option<Receiver<WorldLoad>>,
     world_loading: bool,
     world_error: Option<String>,
@@ -271,6 +277,7 @@ impl MernaApp {
             started: None,
             mode: Mode::Editor,
             editor: None,
+            models: ModelViewer::default(),
             world_rx: None,
             world_loading: false,
             world_error: None,
@@ -598,6 +605,7 @@ impl MernaApp {
                     ed.release_preview();
                 }
             }
+            Mode::Models => {}
         }
     }
 
@@ -1168,6 +1176,7 @@ impl eframe::App for MernaApp {
                     ui.label(RichText::new("merna").heading().strong());
                     ui.add_space(6.0);
                     ui.selectable_value(&mut self.mode, Mode::Editor, "World editor");
+                    ui.selectable_value(&mut self.mode, Mode::Models, "Model review");
                     ui.selectable_value(&mut self.mode, Mode::Export, "Export a maps folder");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(RichText::new(format!("v{VERSION}")).small().color(MUTED));
@@ -1204,6 +1213,13 @@ impl eframe::App for MernaApp {
                         }
                     });
                 self.ui_new_dialog(ctx);
+            }
+            Mode::Models => {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::default().inner_margin(egui::Margin::same(8)))
+                    .show(ctx, |ui| {
+                        self.models.ui(ui, ctx);
+                    });
             }
             Mode::Export => {
                 egui::CentralPanel::default().show(ctx, |ui| {

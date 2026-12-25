@@ -4,7 +4,7 @@
 //! memory ([`WorldMap`]), lets the user paint them, and writes them back out as a normal scene
 //! directory (four grayscale PNGs + `meta.json`) that `merna-core` can export or verify.
 
-use merna_core::meta::{SchematicDef, StructureDef};
+use merna_core::meta::{BiomeStyle, GroundMix, SchematicDef, StructureDef};
 use merna_core::png::{write_gray_png, RowReader};
 use merna_core::schem::{self, Blueprint};
 use merna_core::tree::TreeStyle;
@@ -64,6 +64,15 @@ pub struct BiomeRow {
     pub key: String,
     pub id: u16,
     pub name: String,
+    /// Colours, feature densities and ground composition edited in the biome panel.
+    pub style: BiomeStyle,
+}
+
+impl BiomeRow {
+    /// Normalised grass colour used to tint previews.
+    pub fn grass_rgb(&self) -> [f32; 3] {
+        self.style.grass_rgb()
+    }
 }
 
 /// A custom model (schematic) loaded from the scene folder.
@@ -152,6 +161,7 @@ impl WorldMap {
                     key: key.to_string(),
                     id,
                     name: name.to_string(),
+                    style: BiomeStyle::for_key(key),
                 })
                 .collect(),
             heights: vec![base; n],
@@ -276,6 +286,7 @@ impl WorldMap {
                     key: key.to_string(),
                     id,
                     name: name.to_string(),
+                    style: BiomeStyle::for_key(key),
                 })
                 .collect()
         } else {
@@ -288,9 +299,10 @@ impl WorldMap {
                         b.name
                     };
                     BiomeRow {
-                        key: b.key,
+                        key: b.key.clone(),
                         id: b.id,
                         name,
+                        style: b.style.unwrap_or_else(|| BiomeStyle::for_key(&b.key)),
                     }
                 })
                 .collect()
@@ -416,7 +428,7 @@ impl WorldMap {
         let biomes: Vec<serde_json::Value> = self
             .biomes
             .iter()
-            .map(|b| json!({"key": b.key, "id": b.id, "name": b.name}))
+            .map(|b| json!({"key": b.key, "id": b.id, "name": b.name, "style": &b.style}))
             .collect();
         let schematics = self.write_schematics(dir)?;
         let structures: Vec<serde_json::Value> = self
@@ -548,6 +560,151 @@ pub fn terrain_label(idx: usize, key: &str) -> String {
             c.make_ascii_uppercase();
         }
         s
+    }
+}
+
+/// Deterministic 32-bit hash of a column and seed.
+fn hash32(x: i32, z: i32, seed: u32) -> u32 {
+    let mut h = seed ^ (x as u32).wrapping_mul(0x9E37_79B1) ^ (z as u32).wrapping_mul(0x85EB_CA77);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2C1B_3C6D);
+    h ^= h >> 12;
+    h = h.wrapping_mul(0x297A_2D39);
+    h ^= h >> 15;
+    h
+}
+
+/// Smooth value noise in `0..65536` with cells `scale` blocks across.
+fn value_noise(x: i32, z: i32, scale: i32, seed: u32) -> u32 {
+    let s = scale.max(1) as f32;
+    let fx = x as f32 / s;
+    let fz = z as f32 / s;
+    let x0 = fx.floor() as i32;
+    let z0 = fz.floor() as i32;
+    let tx = fx - x0 as f32;
+    let tz = fz - z0 as f32;
+    let sx = tx * tx * (3.0 - 2.0 * tx);
+    let sz = tz * tz * (3.0 - 2.0 * tz);
+    let n = |i: i32, j: i32| (hash32(x0 + i, z0 + j, seed) & 0xffff) as f32;
+    let a = n(0, 0) + (n(1, 0) - n(0, 0)) * sx;
+    let b = n(0, 1) + (n(1, 1) - n(0, 1)) * sx;
+    (a + (b - a) * sz).clamp(0.0, 65535.0) as u32
+}
+
+impl WorldMap {
+    /// Resolve a ground mix to `(weight, material index)` pairs, dropping blocks the scene has no
+    /// material for.
+    fn ground_table(&self, mix: &GroundMix) -> Vec<(u32, u8)> {
+        mix.blocks
+            .iter()
+            .filter(|b| b.weight > 0)
+            .filter_map(|b| {
+                let idx = self
+                    .terrain
+                    .iter()
+                    .position(|k| k.eq_ignore_ascii_case(&b.name))?;
+                Some((b.weight as u32, idx as u8))
+            })
+            .collect()
+    }
+
+    /// Repaint the surface material of every dry column of `biome` from its weighted ground mix.
+    /// `Smooth` uses clumped value noise (patches), `Rough` a per-column weighted pick.
+    pub fn apply_ground_mix(&mut self, biome: usize, mix: &GroundMix) -> usize {
+        let table = self.ground_table(mix);
+        let total: u32 = table.iter().map(|(w, _)| *w).sum();
+        if total == 0 {
+            return 0;
+        }
+        let biome = biome as u8;
+        let scale = mix.scale.max(1) as i32;
+        let seed = 0x51ED_2701u32 ^ (biome as u32).wrapping_mul(2654435761);
+        let (w, h) = (self.width as usize, self.height as usize);
+        let mut changed = 0;
+        for z in 0..h {
+            for x in 0..w {
+                let i = z * w + x;
+                if self.biome[i] != biome {
+                    continue;
+                }
+                // Underwater columns keep their seabed.
+                if self.water[i] > self.heights[i] + 0.5 {
+                    continue;
+                }
+                let noise = match mix.mode {
+                    merna_core::meta::GroundMode::Smooth => {
+                        value_noise(x as i32, z as i32, scale, seed)
+                    }
+                    merna_core::meta::GroundMode::Rough => {
+                        hash32(x as i32, z as i32, seed) & 0xffff
+                    }
+                };
+                let mut pick = (noise as u64 * total as u64 / 65536) as u32;
+                pick = pick.min(total - 1);
+                let mut mat = table.last().map(|(_, m)| *m).unwrap_or(0);
+                let mut acc = 0u32;
+                for &(weight, m) in &table {
+                    acc += weight;
+                    if pick < acc {
+                        mat = m;
+                        break;
+                    }
+                }
+                if self.mat[i] != mat {
+                    self.mat[i] = mat;
+                    changed += 1;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Scatter trees over the dry columns of `biome`, skipping columns that already have one.
+    /// `trees` and `small_trees` (percent) choose the kind; `density` is the accept percentage.
+    /// Returns the number of trunks placed.
+    pub fn scatter_biome_trees(
+        &mut self,
+        biome: usize,
+        trees: u8,
+        small_trees: u8,
+        spacing: u8,
+        density: u8,
+    ) -> usize {
+        if density == 0 || (trees == 0 && small_trees == 0) {
+            return 0;
+        }
+        let kind = if trees > 0 { 4 } else { 2 };
+        let (w, h) = (self.width as usize, self.height as usize);
+        if w == 0 || h == 0 {
+            return 0;
+        }
+        let biome = biome as u8;
+        let allow: Vec<bool> = (0..w * h)
+            .map(|i| {
+                self.biome[i] == biome
+                    && self.tree[i] == 0
+                    && self.water[i] <= self.heights[i] + 0.5
+            })
+            .collect();
+        let mut placed = 0usize;
+        merna_core::tree::scatter(
+            (0, 0, w as i32 - 1, h as i32 - 1),
+            spacing.max(1),
+            density.clamp(1, 100),
+            |x, z| {
+                let i = z as usize * w + x as usize;
+                if allow.get(i).copied().unwrap_or(false) {
+                    Some(1.0)
+                } else {
+                    None
+                }
+            },
+            |x, z| {
+                self.tree[z as usize * w + x as usize] = kind;
+                placed += 1;
+            },
+        );
+        placed
     }
 }
 
@@ -689,38 +846,6 @@ pub fn block_color(name: &str) -> [f32; 3] {
     }
 }
 
-/// Colour tint for a biome key, mixed into the material colour on the map.
-pub fn biome_tint(key: &str) -> [f32; 3] {
-    let k = key.to_ascii_lowercase();
-    if k.contains("ocean") || k.contains("river") {
-        [0.20, 0.38, 0.70]
-    } else if k.contains("desert") || k.contains("badlands") {
-        [0.86, 0.72, 0.42]
-    } else if k.contains("snow") || k.contains("frozen") || k.contains("ice") || k.contains("peaks")
-    {
-        [0.82, 0.88, 0.95]
-    } else if k.contains("taiga")
-        || k.contains("forest")
-        || k.contains("jungle")
-        || k.contains("wooded")
-        || k.contains("dark")
-    {
-        [0.22, 0.48, 0.20]
-    } else if k.contains("swamp") {
-        [0.35, 0.42, 0.22]
-    } else if k.contains("savanna") {
-        [0.66, 0.66, 0.32]
-    } else if k.contains("beach") || k.contains("shore") {
-        [0.85, 0.80, 0.60]
-    } else if k.contains("meadow") || k.contains("plains") {
-        [0.48, 0.72, 0.34]
-    } else if k.contains("hills") || k.contains("stony") || k.contains("mountain") {
-        [0.55, 0.58, 0.52]
-    } else {
-        [0.50, 0.60, 0.40]
-    }
-}
-
 /// RGBA8 preview image, row-major.
 pub struct Preview {
     pub width: usize,
@@ -738,7 +863,7 @@ pub fn render_preview(w: &WorldMap, max_side: u32) -> Preview {
     let pw = width.div_ceil(stride);
     let ph = height.div_ceil(stride);
     let mut pixels = vec![0u8; pw * ph * 4];
-    let tints: Vec<[f32; 3]> = w.biomes.iter().map(|b| biome_tint(&b.key)).collect();
+    let tints: Vec<[f32; 3]> = w.biomes.iter().map(|b| b.grass_rgb()).collect();
     let fallback = [0.50, 0.60, 0.40];
     let sx = stride as f32;
 
@@ -806,6 +931,7 @@ pub fn render_preview(w: &WorldMap, max_side: u32) -> Preview {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use merna_core::meta::GroundBlock;
 
     #[test]
     fn painted_trees_roundtrip_and_clear() {
@@ -875,5 +1001,83 @@ mod tests {
         assert_eq!(back.structures[0].key, "hut");
         assert_eq!((back.structures[0].x, back.structures[0].z), (3, 4));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn biome_style_roundtrips_through_meta() {
+        let dir = std::env::temp_dir().join(format!("merna_world_biome_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut w = WorldMap::new_flat("t", "Test", 8, 8, 64, 0, 0);
+        w.biomes[0].style.grass = [10, 200, 30];
+        w.biomes[0].style.water = [1, 2, 3];
+        w.biomes[0].style.trees = 42;
+        w.biomes[0].style.ground.mode = merna_core::meta::GroundMode::Rough;
+        w.biomes[0].style.ground.blocks = vec![GroundBlock {
+            name: "STONE".into(),
+            weight: 100,
+        }];
+        w.save(&dir).unwrap();
+        let back = WorldMap::load(&dir).unwrap();
+        assert_eq!(back.biomes[0].style.grass, [10, 200, 30]);
+        assert_eq!(back.biomes[0].style.water, [1, 2, 3]);
+        assert_eq!(back.biomes[0].style.trees, 42);
+        assert_eq!(
+            back.biomes[0].style.ground.mode,
+            merna_core::meta::GroundMode::Rough
+        );
+        assert_eq!(back.biomes[0].style.ground.blocks[0].name, "STONE");
+        assert_eq!(
+            back.biomes[0].grass_rgb(),
+            [10.0 / 255.0, 200.0 / 255.0, 30.0 / 255.0]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ground_mix_repaints_only_the_selected_biome() {
+        let mut w = WorldMap::new_flat("t", "Test", 8, 8, 64, 0, 0);
+        for z in 0..8 {
+            for x in 4..8 {
+                let i = w.index(x, z);
+                w.biome[i] = 1;
+            }
+        }
+        let mut mix = GroundMix::default();
+        mix.mode = merna_core::meta::GroundMode::Rough;
+        mix.blocks = vec![GroundBlock {
+            name: "STONE".into(),
+            weight: 100,
+        }];
+        let n = w.apply_ground_mix(0, &mix);
+        assert_eq!(n, 4 * 8);
+        for z in 0..8 {
+            for x in 0..4 {
+                assert_eq!(w.mat[w.index(x, z)], 2, "left half should be stone");
+            }
+            for x in 4..8 {
+                assert_eq!(w.mat[w.index(x, z)], 0, "right half keeps grass");
+            }
+        }
+    }
+
+    #[test]
+    fn biome_tree_scatter_stays_inside_its_biome() {
+        let mut w = WorldMap::new_flat("t", "Test", 16, 16, 64, 0, 0);
+        for z in 0..16 {
+            for x in 8..16 {
+                let i = w.index(x, z);
+                w.biome[i] = 1;
+            }
+        }
+        let placed = w.scatter_biome_trees(0, 100, 0, 2, 100);
+        assert!(placed > 0);
+        for z in 0..16 {
+            for x in 0..16 {
+                let i = w.index(x, z);
+                if w.tree[i] != 0 {
+                    assert_eq!(w.biome[i], 0, "tree planted outside the biome at {x},{z}");
+                }
+            }
+        }
     }
 }
