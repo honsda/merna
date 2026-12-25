@@ -39,6 +39,7 @@ pub mod palette;
 pub mod png;
 pub mod region;
 pub mod terrain;
+pub mod tree;
 pub mod verify;
 pub mod version;
 

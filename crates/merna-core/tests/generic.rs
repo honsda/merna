@@ -261,3 +261,34 @@ fn level_dat_is_tagged_for_the_requested_version() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn tree_scatter_exports_deterministically_and_verifies() {
+    let root = scratch("trees");
+    let maps = root.join("maps");
+    make_scene(&maps, "trees", 32, 32);
+    // Flatten the scene to dry grass so every column is suitable for a tree.
+    let n = 32 * 32;
+    write_png(
+        &maps.join("height.png"),
+        32,
+        32,
+        &vec![(64 + HOFF) as u8; n],
+    );
+    write_png(&maps.join("water.png"), 32, 32, &vec![0u8; n]);
+    write_png(&maps.join("materials.png"), 32, 32, &vec![0u8; n]);
+
+    let out = root.join("world");
+    let mut o = ExportOptions::new(&maps, &out);
+    o.trees = Some("mixed:100".into());
+    let rep = export(&o, None, None).unwrap();
+    assert_eq!(rep.trees.as_deref(), Some("mixed:100"));
+    // The overlay lives above the terrain, and verify accepts it there.
+    check_world(&maps, &out);
+
+    let mut bad = ExportOptions::new(&maps, root.join("bad"));
+    bad.trees = Some("palm".into());
+    assert!(export(&bad, None, None).is_err());
+
+    let _ = fs::remove_dir_all(&root);
+}

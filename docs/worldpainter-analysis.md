@@ -170,9 +170,9 @@ Ordered by how much they cost us; all are structural, not micro-optimisations.
 | `.world` Java serialization | direct Anvil: `level.dat` (patched 1.18 template, DataVersion 2860) + `r.x.z.mca` |
 | output not verifiable cell-by-cell | `--verify` and a chunk-by-chunk diff against the WorldPainter reference worlds |
 
-Deliberately **not** reimplemented: `.world` format, GUI painting, layers, trees/objects, caves,
-tunnels, biomes schemes, pre-1.18 platforms, plugins/scripts, lighting. Opening scenes in the
-WorldPainter app stays WorldPainter's own job.
+Deliberately **not** reimplemented: `.world` format, GUI painting, layers, custom objects and
+schematics, caves, tunnels, biomes schemes, pre-1.18 platforms, plugins/scripts, lighting. Opening
+scenes in the WorldPainter app stays WorldPainter's own job.
 
 ---
 
@@ -331,8 +331,8 @@ and match.
 - Verification: scenes export with **0 block / heightmap / biome mismatches** against the input maps,
   and reference comparisons match on top height / top block / water / biome, except the random-seed
   mesa strata (section 6) and occasional WorldPainter decorations (a surface chest on a water column).
-- Not implemented on purpose: `.world` format, GUI, layers, trees/objects, caves, ores, lighting,
-  pre-1.18 platforms. WorldPainter's own script path is untouched.
+- Not implemented on purpose: `.world` format, GUI, layers, custom objects/schematics, caves, ores,
+  lighting, pre-1.18 platforms. WorldPainter's own script path is untouched.
 
 ---
 
@@ -347,7 +347,7 @@ core and grows from there. This is the honest gap list, grouped by area. "Editor
 | water | water level, flood/fill tools, finite water | fill/dry columns to a level; flooded terrain when lowered below it |
 | surface materials | ~50 terrain types, custom block mixes, per-layer blocks | 10 fixed materials (grass, podzol, stone, sand, snow, gravel, mud, desert, mesa, red sand) + deterministic sub-layer and mesa strata |
 | biomes | full biome list, biome schemes (random by height/soil) | 16 common biomes painted per column; no schemes |
-| trees / objects | tree layers, custom objects, schematics (`.schem`, `.bo2/.bo3`), population | **missing** — no trees, plants, structures or block entities |
+| trees / objects | tree layers, custom objects, schematics (`.schem`, `.bo2/.bo3`), population | deterministic seed-derived oak/birch/spruce/mixed scatter over dry flat grass/podzol (`--trees`, 1–100 % density); no custom objects, schematics or block entities |
 | caves / underground | cave/tunnel layers, caverns, ores, resources | **missing** — solid stone below the surface, no caves or ores |
 | layers | stacked terrain layers, visibility, 3D/combined layers | **missing** — one surface layer plus generated sub-layers |
 | dimensions | overworld, nether, end, custom dimensions | overworld only; `level.dat` still carries default nether/end generators |
@@ -361,7 +361,8 @@ core and grows from there. This is the honest gap list, grouped by area. "Editor
 | automation | GUI-centric, script host | CLI, HTTP API, scene descriptors, resume/region filters |
 | verification | none built in | block-for-block world-vs-maps verification, optional WorldPainter reference comparison |
 
-Highest-value additions, roughly in order: trees/objects (a scene needs vegetation to look alive),
-layers and a wider block palette, world import/merge, then caves/ores. Lighting stays a deliberate
-non-goal: `isLightOn = 0` + no light arrays is what lets the exporter stream at hundreds of
-thousands of chunks per second, and singleplayer relights within a second of loading.
+Highest-value additions, roughly in order: layers and a wider block palette, custom objects and
+schematics (the tree scatter covers procedural vegetation), world import/merge, then caves/ores.
+Lighting stays a deliberate non-goal: `isLightOn = 0` + no light arrays is what lets the exporter
+stream at hundreds of thousands of chunks per second, and singleplayer relights within a second of
+loading.

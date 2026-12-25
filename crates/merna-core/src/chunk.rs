@@ -10,6 +10,7 @@
 use crate::nbt::*;
 use crate::palette::Palette;
 use crate::terrain::*;
+use crate::tree::TREE_DY;
 
 pub const DATA_VERSION: i32 = 2860;
 
@@ -25,6 +26,10 @@ pub struct ChunkColumns {
     pub mesa_off: [f32; 256],
     /// 4x4 biome cells (index `z4 * 4 + x4`), numeric Minecraft biome ids.
     pub biome_cell: [u16; 16],
+    /// Tree overlay: column-major `[ci * TREE_DY + dy]`, dy = `y - max(h, w) - 1` (0 = empty).
+    pub deco: [u16; 256 * TREE_DY],
+    /// Highest world Y written by the overlay (`i32::MIN` when there are no trees).
+    pub deco_top: i32,
 }
 
 impl Default for ChunkColumns {
@@ -36,6 +41,8 @@ impl Default for ChunkColumns {
             depth: [0; 256],
             mesa_off: [0.0; 256],
             biome_cell: [1; 16],
+            deco: [0; 256 * TREE_DY],
+            deco_top: i32::MIN,
         }
     }
 }
@@ -260,9 +267,21 @@ fn write_section_blocks(
             let depth = sc.depth[ci] as i32;
             let mesa_off = sc.mesa_off[ci];
             let base = (lz << 4) | lx;
+            let surface = h.max(w);
+            let deco = &cols.deco[ci * TREE_DY..ci * TREE_DY + TREE_DY];
             for ly in 0..16usize {
                 let y = ymin + ly as i32;
-                let b = block_at(y, h, w, top, sub, depth, sc.mesa[ci] != 0, mesa_off);
+                let dy = y - surface - 1;
+                let over = if (0..TREE_DY as i32).contains(&dy) {
+                    deco[dy as usize]
+                } else {
+                    0
+                };
+                let b = if over != 0 {
+                    over
+                } else {
+                    block_at(y, h, w, top, sub, depth, sc.mesa[ci] != 0, mesa_off)
+                };
                 blocks[(ly << 8) | base] = b;
                 mask |= 1u64 << b;
             }
@@ -384,6 +403,7 @@ pub fn build_chunk_nbt(
             min_layer_bottom = lb;
         }
     }
+    max_top = max_top.max(cols.deco_top);
 
     w_tag(out, TAG_COMPOUND, "");
     w_tag(out, TAG_INT, "DataVersion");
@@ -427,4 +447,39 @@ pub fn build_chunk_nbt(
     out.push(TAG_END);
 
     out.push(TAG_END); // root end
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::meta::SceneMeta;
+
+    #[test]
+    fn tree_overlay_is_encoded_above_the_surface() {
+        let meta = SceneMeta::parse(r#"{"id":"t","width":16,"height":16,"hoff":64}"#).unwrap();
+        let pal = Palette::builtin();
+        let biomes = BiomeTable::from_meta(&meta);
+        let mut cols = ChunkColumns::default();
+        cols.h = [64; 256];
+        cols.w = [63; 256];
+        cols.depth = [4; 256];
+        cols.deco[0] = B_OAK_LOG; // (0, 0) at y 65
+        cols.deco[1 + TREE_DY] = B_OAK_LEAVES; // (1, 0) at y 66
+        cols.deco_top = 66;
+
+        let mut sc = ChunkScratch::new();
+        let mut out = Vec::new();
+        build_chunk_nbt(0, 0, &cols, &biomes, &pal, &mut sc, &mut out);
+        let txt = String::from_utf8_lossy(&out);
+        assert!(txt.contains("minecraft:oak_log"));
+        assert!(txt.contains("minecraft:oak_leaves"));
+
+        // Without an overlay the same columns stay pure terrain.
+        let mut plain = cols.clone();
+        plain.deco = [0; 256 * TREE_DY];
+        plain.deco_top = i32::MIN;
+        let mut out = Vec::new();
+        build_chunk_nbt(0, 0, &plain, &biomes, &pal, &mut sc, &mut out);
+        assert!(!String::from_utf8_lossy(&out).contains("minecraft:oak_log"));
+    }
 }

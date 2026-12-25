@@ -181,6 +181,7 @@ merna help | version
 | `--name NAME` | `LevelName` (default: the scene title, else the scene id) |
 | `--spawn X,Z` | spawn point (default: `meta.spawn`, else a dry column on the middle row) |
 | `--mc-version VERSION` / `--mcv` | target release (`1.18.2` … `1.21.8`, `latest`) or a raw `DataVersion`; tags `level.dat`. Default `1.18.2` (oldest supported format) |
+| `--trees KIND[:PERCENT]` | deterministic tree scatter above the terrain: `none`, `oak`, `birch`, `spruce`, `mixed`, optionally a density (`oak:8`); default 4 % of suitable columns |
 | `--level-template FILE` | custom `level.dat` template (gzip NBT); without `--mc-version` its own version is kept |
 | `--no-level` | do not write `level.dat` |
 | `--verify` / `--reference DIR` | verify after export, optionally against a WorldPainter reference world |
@@ -189,7 +190,7 @@ merna help | version
 | `-q, --quiet` | suppress the progress bar |
 
 `build` options: `--out DIR` (default `<descriptor dir>/<scene id>`), `--force`, `--world DIR` (also
-export the built maps), `--verify` (with `--world`), `--mc-version`, `--quiet`, `--json`.
+export the built maps), `--verify` (with `--world`), `--mc-version`, `--trees`, `--quiet`, `--json`.
 
 ### Minecraft versions
 
@@ -209,6 +210,15 @@ Known releases: 1.18.2, 1.19.4, 1.20.1, 1.20.4, 1.20.6, 1.21.1, 1.21.4, 1.21.5, 
 `DataVersion` (e.g. `3700`). Anything older than 1.18.2 is rejected because merna writes the 1.18
 world height (−64..320). With `--level-template FILE` and no `--mc-version`, the template's own tag
 is preserved. The export report (and `--json`) includes the resulting `mc_version`.
+
+### Trees
+
+Trees are derived, not painted: with `--trees oak` (or `birch`, `spruce`, `mixed`) the exporter
+scatters them deterministically from the world seed over dry, flat grass/podzol columns, so the same
+scene and seed always give the same forest and no extra raster is needed. A density such as
+`--trees oak:8` raises the share of suitable columns that carry a tree (default 4 %). Trunks and
+canopies are written into the chunk sections above the terrain and water surface; heightmaps stay
+terrain-only, and `--verify` accepts tree blocks above the surface.
 
 - On a terminal, `export` shows a progress bar (regions, chunks, MB, elapsed) and `verify` a spinner;
   when piped or redirected the bar is omitted automatically. `--json` gives a single JSON document
@@ -395,7 +405,7 @@ Terrain profile (a clean deterministic version of WorldPainter's, not a copy of 
   block), unit-tested against a Java oracle built from the WorldPainter jars.
 
 Deliberately **not** reimplemented: `.world` format, resource packs/painting tools beyond the four
-rasters, layers, trees/objects, caves, tunnels, ores, biome schemes, pre-1.18 platforms,
+rasters, layers, custom objects/schematics, caves, tunnels, ores, biome schemes, pre-1.18 platforms,
 plugins/scripts, lighting. See [`docs/worldpainter-analysis.md`](docs/worldpainter-analysis.md) for
 the full feature comparison.
 

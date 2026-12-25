@@ -11,6 +11,7 @@ use crate::palette::Palette as BlockPalette;
 use crate::png::RowReader;
 use crate::region::read_region_raw;
 use crate::terrain::*;
+use crate::tree;
 use crate::MernaError;
 use libdeflater::{DecompressionError, Decompressor};
 use rayon::prelude::*;
@@ -596,7 +597,10 @@ fn check_chunk(
                 let got = cv.block(x as i32, y, z as i32);
                 blocks_checked += 1;
                 let want_name = pal.name(want);
-                if got != want_name {
+                // The tree overlay sits above the terrain, so `air` there may hold tree blocks.
+                let ok = got == want_name
+                    || (want == B_AIR && y > h.max(w) && tree::is_tree_block(got));
+                if !ok {
                     bad += 1;
                     if first_bad.is_none() {
                         first_bad = Some((y, want_name.to_string(), got.to_string()));

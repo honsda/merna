@@ -44,7 +44,24 @@ pub const B_WHITE_TERRACOTTA: u16 = 16;
 pub const B_LIGHT_GRAY_TERRACOTTA: u16 = 17;
 pub const B_RED_TERRACOTTA: u16 = 18;
 pub const B_WATER: u16 = 19;
-pub const BLOCK_COUNT: usize = 20;
+// Decoration blocks (deterministic tree scatter). Never written by terrain_at; only the
+// overlay path in the chunk encoder uses them.
+pub const B_OAK_LOG: u16 = 20;
+pub const B_OAK_LEAVES: u16 = 21;
+pub const B_BIRCH_LOG: u16 = 22;
+pub const B_BIRCH_LEAVES: u16 = 23;
+pub const B_SPRUCE_LOG: u16 = 24;
+pub const B_SPRUCE_LEAVES: u16 = 25;
+pub const BLOCK_COUNT: usize = 26;
+/// Tree blocks accepted by `verify` above the terrain surface.
+pub const TREE_BLOCKS: [u16; 6] = [
+    B_OAK_LOG,
+    B_OAK_LEAVES,
+    B_BIRCH_LOG,
+    B_BIRCH_LEAVES,
+    B_SPRUCE_LOG,
+    B_SPRUCE_LEAVES,
+];
 /// Upper bound on the resolved block table: the built-ins plus palette entries
 /// (`meta.palette` refuses to grow past 63 blocks).
 pub const MAX_BLOCKS: usize = 64;
@@ -73,6 +90,21 @@ pub const BLOCKS: [(&str, &[(&str, &str)]); BLOCK_COUNT] = [
     ("minecraft:light_gray_terracotta", &[]),
     ("minecraft:red_terracotta", &[]),
     ("minecraft:water", &[("level", "0")]),
+    ("minecraft:oak_log", &[("axis", "y")]),
+    (
+        "minecraft:oak_leaves",
+        &[("distance", "1"), ("persistent", "true")],
+    ),
+    ("minecraft:birch_log", &[("axis", "y")]),
+    (
+        "minecraft:birch_leaves",
+        &[("distance", "1"), ("persistent", "true")],
+    ),
+    ("minecraft:spruce_log", &[("axis", "y")]),
+    (
+        "minecraft:spruce_leaves",
+        &[("distance", "1"), ("persistent", "true")],
+    ),
 ];
 
 /// Look up a global block id by its resource name (used by `verify`).

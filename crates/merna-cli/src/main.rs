@@ -112,6 +112,11 @@ struct ExportArgs {
     #[arg(long = "mc-version", visible_alias = "mcv", value_name = "VERSION")]
     mc_version: Option<String>,
 
+    /// Tree scatter above the terrain: none, oak, birch, spruce or mixed, optionally
+    /// rounded with a density, e.g. `oak:8` (percent of suitable columns; default 4)
+    #[arg(long, value_name = "KIND[:PERCENT]")]
+    trees: Option<String>,
+
     /// Do not write level.dat
     #[arg(long)]
     no_level: bool,
@@ -163,6 +168,10 @@ struct BuildArgs {
     /// `--mc-version`; default 1.18.2)
     #[arg(long = "mc-version", visible_alias = "mcv", value_name = "VERSION")]
     mc_version: Option<String>,
+
+    /// Tree scatter for the exported world (same values as `merna export --trees`)
+    #[arg(long, value_name = "KIND[:PERCENT]")]
+    trees: Option<String>,
 
     /// Suppress progress lines
     #[arg(short, long)]
@@ -319,6 +328,7 @@ impl ExportArgs {
         o.spawn = self.spawn.map(|(x, z)| (x, 0, z));
         o.level_template = self.level_template.clone();
         o.mc_version = self.mc_version.clone();
+        o.trees = self.trees.clone();
         o.no_level = self.no_level;
         o
     }
@@ -488,6 +498,9 @@ fn print_export_report(r: &ExportReport) {
         r.payload_bytes as f64 / (1024.0 * 1024.0),
         payload_pct
     );
+    if let Some(t) = &r.trees {
+        println!("  trees: {t} (deterministic scatter, derived from the seed and terrain)");
+    }
 }
 
 fn cmd_export(a: ExportArgs) -> Result<(), String> {
@@ -579,6 +592,7 @@ fn cmd_build(a: BuildArgs) -> Result<(), String> {
     let vrep = if let Some(world) = &a.world {
         let mut eopts = ExportOptions::new(&out, world);
         eopts.mc_version = a.mc_version.clone();
+        eopts.trees = a.trees.clone();
         let pb = progress_bar(a.quiet || a.json);
         let cb = |p: &Progress| {
             if let Some(pb) = &pb {
@@ -677,6 +691,9 @@ fn print_build_report(r: &merna_build::BuildReport) {
 /// `--dry-run`: validate the maps and print the export plan without writing anything.
 fn export_dry_run(o: &ExportOptions, json_out: bool) -> Result<(), String> {
     let meta = SceneMeta::load(&o.maps).map_err(|e| e.to_string())?;
+    if let Some(s) = &o.trees {
+        merna_core::tree::parse(s).map_err(|e| format!("--trees: {e}"))?;
+    }
     let mut dims: Option<(u32, u32)> = None;
     for name in ["height.png", "water.png", "materials.png", "biomes.png"] {
         let p = o.maps.join(name);
@@ -744,6 +761,7 @@ fn export_dry_run(o: &ExportOptions, json_out: bool) -> Result<(), String> {
         "out": o.out.display().to_string(),
         "threads": o.threads.unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0)),
         "compression": o.compression,
+        "trees": o.trees,
         "force": o.force,
     });
     if json_out {

@@ -751,6 +751,7 @@ impl MernaApp {
                                 &mut self.force,
                                 &mut self.verify_after,
                                 &mut self.mc_version,
+                                &mut self.trees,
                             );
                         });
                 }
@@ -1390,6 +1391,7 @@ fn editor_export_ui(
     force: &mut bool,
     verify_after: &mut bool,
     mc_version: &mut String,
+    trees: &mut String,
 ) {
     side_title(ui, "EXPORT TO MINECRAFT");
     if ui
@@ -1452,6 +1454,15 @@ fn editor_export_ui(
     .on_hover_text(
         "level.dat target version. A world tagged for an older release opens in that release \
          and every newer one (the game upgrades it on load); newer tags are refused by older games.",
+    );
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Trees").color(MUTED));
+        crate::trees_combo(ui, "editor_trees_combo", trees);
+    })
+    .response
+    .on_hover_text(
+        "Deterministic tree scatter over dry, flat grass/podzol columns (oak, birch, spruce or \
+         mixed; 4 % by default). Trees are derived from the seed, not painted.",
     );
     if out.trim().is_empty() {
         ui.label(

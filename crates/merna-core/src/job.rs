@@ -10,6 +10,7 @@ use crate::palette::Palette;
 use crate::png::RowReader;
 use crate::region::write_region;
 use crate::terrain::{majority_biome_id, mesa_offset, BiomeTable, MAT_MESA};
+use crate::tree::{self, TreeSpec, TREE_DY};
 use crate::MernaError;
 use libdeflater::{CompressionError, CompressionLvl, Compressor};
 use rayon::prelude::*;
@@ -61,6 +62,10 @@ pub struct ExportOptions {
     /// Minecraft target version or `DataVersion` (default: `1.18.2`, the oldest supported format).
     #[serde(default)]
     pub mc_version: Option<String>,
+    /// Tree scatter: `none`, `oak`, `birch`, `spruce`, `mixed`, optionally `:PERCENT`
+    /// (default density 4 % of suitable columns).
+    #[serde(default)]
+    pub trees: Option<String>,
     /// Do not write `level.dat`.
     #[serde(default)]
     pub no_level: bool,
@@ -81,6 +86,7 @@ impl ExportOptions {
             spawn: None,
             level_template: None,
             mc_version: None,
+            trees: None,
             no_level: false,
         }
     }
@@ -123,6 +129,8 @@ pub struct ExportReport {
     pub compression: i32,
     /// Minecraft version the world is tagged for (`level.dat` `DataVersion`).
     pub mc_version: String,
+    /// Tree scatter actually applied (`"oak:4"`); `None` when trees are off.
+    pub trees: Option<String>,
     pub out: String,
     pub level_dat: bool,
 }
@@ -266,6 +274,109 @@ fn fill_columns(
     }
 }
 
+/// Write the deterministic tree overlay into `cols` for chunk `(cx, cz)`.
+///
+/// Roots within `TREE_RADIUS` of the chunk are considered (canopies are radius 2). Roots outside
+/// the map are skipped so no tree hangs over the world border; roots outside the current band are
+/// read from the nearest band row (only the first/last band row can differ).
+#[allow(clippy::too_many_arguments)]
+fn fill_trees(
+    cols: &mut ChunkColumns,
+    cx: i32,
+    cz: i32,
+    band: &Band,
+    hoff: i32,
+    seed: u64,
+    spec: TreeSpec,
+) {
+    cols.deco = [0; 256 * TREE_DY];
+    cols.deco_top = i32::MIN;
+    let width = band.width as i32;
+    let height = band.height as i32;
+    let band_z0 = band.row0 as i32;
+    let band_z1 = band_z0 + band.rows as i32 - 1;
+    let x0 = cx * 16;
+    let z0 = cz * 16;
+    let read = |wx: i32, wz: i32| -> Option<(i32, i32, u8)> {
+        if wx < 0 || wz < 0 || wx >= width || wz >= height {
+            return None;
+        }
+        let wz = wz.clamp(band_z0, band_z1);
+        let i = (wz - band_z0) as usize * band.width as usize + wx as usize;
+        Some((band.h[i] as i32 - hoff, band.w[i] as i32 - hoff, band.m[i]))
+    };
+    let r = tree::TREE_RADIUS;
+    for rz in z0 - r..=z0 + 15 + r {
+        for rx in x0 - r..=x0 + 15 + r {
+            let Some((h, w, mat)) = read(rx, rz) else {
+                continue;
+            };
+            let mut slope = 0;
+            let mut open = true;
+            for (nx, nz) in [(rx - 1, rz), (rx + 1, rz), (rx, rz - 1), (rx, rz + 1)] {
+                match read(nx, nz) {
+                    Some((nh, ..)) => slope = slope.max((nh - h).abs()),
+                    None => {
+                        open = false;
+                        break;
+                    }
+                }
+            }
+            if !open {
+                continue;
+            }
+            let Some(tree) = spec.tree_at(seed, rx, rz, h, mat, w > h, slope) else {
+                continue;
+            };
+            tree.blocks(rx, h, rz, |bx, by, bz, id| {
+                let tx = bx - x0;
+                let tz = bz - z0;
+                if !(0..16).contains(&tx) || !(0..16).contains(&tz) {
+                    return;
+                }
+                let ci = (tz * 16 + tx) as usize;
+                let surface = cols.h[ci].max(cols.w[ci]);
+                let d = by - surface - 1;
+                if (0..TREE_DY as i32).contains(&d) {
+                    cols.deco[ci * TREE_DY + d as usize] = id;
+                    cols.deco_top = cols.deco_top.max(by);
+                }
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fill_trees_scatters_deterministically_over_grass() {
+        let mut band = Band::new(16, 16);
+        band.rows = 16;
+        band.h = vec![128; 256]; // world Y 64 with hoff 64
+        band.w = vec![64; 256]; // world Y 0 (dry)
+        band.m = vec![0; 256]; // grass
+        let baseline = || {
+            let mut cols = ChunkColumns::default();
+            cols.h = [64; 256];
+            cols.w = [0; 256];
+            cols.depth = [4; 256];
+            cols
+        };
+        let spec = tree::parse("oak:100").unwrap().unwrap();
+        let mut cols = baseline();
+        fill_trees(&mut cols, 0, 0, &band, 64, 1, spec);
+        assert!(cols.deco.iter().any(|&b| b != 0));
+        assert!(cols.deco_top > 64);
+
+        // The same terrain and seed produce the same overlay.
+        let mut again = baseline();
+        fill_trees(&mut again, 0, 0, &band, 64, 1, spec);
+        assert_eq!(cols.deco, again.deco);
+    }
+}
+
 /// Build, compress and write one region. Returns `(chunks, bytes_written, raw_bytes, payload_bytes)`.
 fn build_region(
     rx: i32,
@@ -277,6 +388,8 @@ fn build_region(
     threads: usize,
     level: i32,
     now_secs: u32,
+    seed: u64,
+    trees: Option<TreeSpec>,
     out: &Path,
 ) -> Result<(usize, u64, u64, u64), MernaError> {
     let mut list: Vec<(u16, i32, i32)> = Vec::with_capacity(1024);
@@ -306,6 +419,9 @@ fn build_region(
             let mut out = Vec::with_capacity(slice.len());
             for &(li, cx, cz) in slice {
                 fill_columns(&mut w.cols, cx, cz, band, hoff, biomes, pal);
+                if let Some(spec) = trees {
+                    fill_trees(&mut w.cols, cx, cz, band, hoff, seed, spec);
+                }
                 build_chunk_nbt(cx, cz, &w.cols, biomes, pal, &mut w.cscratch, &mut w.nbt);
                 let raw_len = w.nbt.len() as u64;
                 let clen = w.compress();
@@ -422,6 +538,11 @@ pub fn export(
         )
         .map_err(MernaError::msg)?
     };
+    // Trees are derived from the scene seed and the terrain, so the spec is parsed once here.
+    let trees = match opts.trees.as_deref() {
+        Some(s) => tree::parse(s).map_err(MernaError::msg)?,
+        None => None,
+    };
 
     let mut report = ExportReport {
         scene: meta.id.clone(),
@@ -440,6 +561,7 @@ pub fn export(
         threads,
         compression: opts.compression,
         mc_version: mc_name.clone(),
+        trees: trees.map(|t| t.label()),
         out: opts.out.display().to_string(),
         level_dat: false,
     };
@@ -535,6 +657,8 @@ pub fn export(
                         threads,
                         opts.compression,
                         now_secs,
+                        seed as u64,
+                        trees,
                         &opts.out,
                     )
                 })?;

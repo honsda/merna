@@ -189,6 +189,7 @@ struct MernaApp {
     seed: String,
     level_name: String,
     mc_version: String,
+    trees: String,
     no_level: bool,
 
     scene: SceneState,
@@ -246,6 +247,7 @@ impl MernaApp {
             seed: String::new(),
             level_name: String::new(),
             mc_version: merna_core::DEFAULT_MCV.to_string(),
+            trees: "none".to_string(),
             no_level: false,
             scene: SceneState::Empty,
             scene_rx: None,
@@ -401,6 +403,12 @@ impl MernaApp {
             opts.level_name = Some(self.level_name.trim().to_string());
         }
         opts.mc_version = Some(self.mc_version.clone());
+        let trees = self.trees.trim();
+        opts.trees = if trees.is_empty() || trees.eq_ignore_ascii_case("none") {
+            None
+        } else {
+            Some(trees.to_string())
+        };
         let reference = if self.reference.trim().is_empty() {
             None
         } else {
@@ -836,6 +844,17 @@ impl MernaApp {
                         });
                         ui.end_row();
 
+                        ui.label(RichText::new("Trees").color(MUTED));
+                        ui.horizontal(|ui| {
+                            trees_combo(ui, "trees_combo", &mut self.trees);
+                            ui.label(
+                                RichText::new("deterministic scatter above grass/podzol")
+                                    .small()
+                                    .color(MUTED),
+                            );
+                        });
+                        ui.end_row();
+
                         ui.label(RichText::new("Seed").color(MUTED));
                         ui.horizontal(|ui| {
                             ui.add(
@@ -1198,6 +1217,27 @@ impl Drop for MernaApp {
 // ---------------------------------------------------------------------------
 // Rendering helpers
 // ---------------------------------------------------------------------------
+
+/// Tree scatter presets; the stored value is `none` or `KIND[:PERCENT]`.
+pub(crate) const TREE_CHOICES: [(&str, &str); 6] = [
+    ("none", "none"),
+    ("oak", "oak (4%)"),
+    ("oak:8", "oak (8%)"),
+    ("birch", "birch (4%)"),
+    ("spruce", "spruce (4%)"),
+    ("mixed", "mixed (4%)"),
+];
+
+/// Shared tree dropdown (main export options and the editor export panel).
+pub(crate) fn trees_combo(ui: &mut egui::Ui, id: &str, trees: &mut String) {
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(trees.clone())
+        .show_ui(ui, |ui| {
+            for (value, label) in TREE_CHOICES {
+                ui.selectable_value(trees, value.to_string(), label);
+            }
+        });
+}
 
 fn section<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     ui.add_space(8.0);
