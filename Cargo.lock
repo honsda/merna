@@ -1575,6 +1575,7 @@ dependencies = [
  "egui",
  "merna-core",
  "rfd",
+ "serde_json",
 ]
 
 [[package]]

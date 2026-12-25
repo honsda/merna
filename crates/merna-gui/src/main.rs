@@ -1,20 +1,25 @@
-//! `merna-gui` — graphical front end for the merna map -> Minecraft exporter.
+//! `merna-gui` — graphical world editor and exporter for merna.
 //!
-//! A thin native desktop shell (egui/eframe) over the same `merna-core` functions the CLI and
-//! HTTP API use: pick a maps folder and an output world folder, tune the export options, run
-//! `export` / `verify` on a background thread with live progress and cancellation, and see the
-//! verification result.
+//! Two tabs over the same `merna-core` functions the CLI and HTTP API use:
+//!
+//! * **World editor** — create a flat world or load a scene folder into memory, paint heights,
+//!   water, materials and biomes with brushes on a zoomable viewport (undo/redo, live preview),
+//!   save the scene back to a folder, and export it straight to a Minecraft world.
+//! * **Export a maps folder** — the classic shell: pick a maps folder and an output world,
+//!   tune the export options, run `export` / `verify` with live progress and cancellation.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod editor;
 mod scene;
+mod world;
 
 use clap::Parser;
 use eframe::egui;
+use editor::{Editor, Mode, NewWorldForm, WorldLoad};
 use egui::{Color32, RichText};
 use merna_core::{
-    export, verify, CancelToken, ExportOptions, ExportReport, Progress, VerifyOptions,
-    VerifyReport, VERSION,
+    verify, CancelToken, ExportOptions, ExportReport, Progress, VerifyOptions, VerifyReport, VERSION,
 };
 use scene::{build_preview, load_scene, Preview, SceneInfo};
 use std::path::{Path, PathBuf};
@@ -142,6 +147,21 @@ struct MernaApp {
     progress: Option<Progress>,
     outcome: Option<Outcome>,
     started: Option<Instant>,
+
+    // -- world editor --
+    mode: Mode,
+    editor: Option<Editor>,
+    world_rx: Option<Receiver<WorldLoad>>,
+    world_loading: bool,
+    world_error: Option<String>,
+    new_dialog: Option<NewWorldForm>,
+    /// Scratch scene folder holding the last world staged for export from the editor.
+    editor_work: Option<PathBuf>,
+    /// Maps folder used by the last export ("Verify only" checks the world against it).
+    last_export_maps: Option<PathBuf>,
+    /// The output path we suggested (Minecraft saves), so it can be re-suggested for a new world
+    /// without clobbering a folder the user typed.
+    out_auto: Option<String>,
 }
 
 impl MernaApp {
@@ -151,7 +171,7 @@ impl MernaApp {
             s.spacing.item_spacing = egui::vec2(8.0, 6.0);
             s.spacing.button_padding = egui::vec2(12.0, 5.0);
         });
-        MernaApp {
+        let mut app = MernaApp {
             maps: args.maps.map(|p| p.display().to_string()).unwrap_or_default(),
             out: args.out.map(|p| p.display().to_string()).unwrap_or_default(),
             reference: args.reference.map(|p| p.display().to_string()).unwrap_or_default(),
@@ -172,7 +192,22 @@ impl MernaApp {
             progress: None,
             outcome: None,
             started: None,
+            mode: Mode::Editor,
+            editor: None,
+            world_rx: None,
+            world_loading: false,
+            world_error: None,
+            new_dialog: None,
+            editor_work: None,
+            last_export_maps: None,
+            out_auto: None,
+        };
+        // `merna gui --maps DIR` (or `merna` with a maps folder) opens that scene in the editor.
+        let start = app.maps.trim().to_string();
+        if !start.is_empty() && Path::new(&start).join("height.png").is_file() {
+            app.editor_start_load(&cc.egui_ctx, PathBuf::from(start));
         }
+        app
     }
 
     // -- background scene loading -------------------------------------------
@@ -255,7 +290,11 @@ impl MernaApp {
     // -- background jobs ----------------------------------------------------
 
     fn build_options(&self) -> Result<(ExportOptions, Option<PathBuf>, bool), String> {
-        let maps = PathBuf::from(self.maps.trim());
+        self.build_options_for(Path::new(self.maps.trim()))
+    }
+
+    fn build_options_for(&self, maps: &Path) -> Result<(ExportOptions, Option<PathBuf>, bool), String> {
+        let maps = maps.to_path_buf();
         let out = PathBuf::from(self.out.trim());
         if maps.as_os_str().is_empty() {
             return Err("Choose a maps directory first.".into());
@@ -316,6 +355,18 @@ impl MernaApp {
                 return;
             }
         };
+        self.last_export_maps = Some(opts.maps.clone());
+        self.spawn_export(ctx, opts, reference, do_verify);
+    }
+
+    /// Run an export (with optional follow-up verification) on a background thread.
+    fn spawn_export(
+        &mut self,
+        ctx: &egui::Context,
+        opts: ExportOptions,
+        reference: Option<PathBuf>,
+        do_verify: bool,
+    ) {
         self.outcome = None;
         self.progress = None;
         self.started = Some(Instant::now());
@@ -327,57 +378,19 @@ impl MernaApp {
             cancel: cancel.clone(),
             rx,
         });
-
-        let ctx_p = ctx.clone();
-        let ctx_d = ctx.clone();
-        std::thread::spawn(move || {
-            let tx_p = tx.clone();
-            let cb = move |p: &Progress| {
-                let _ = tx_p.send(JobMsg::Progress(p.clone()));
-                ctx_p.request_repaint();
-            };
-            let t0 = Instant::now();
-            let res = export(&opts, Some(&cb), Some(&cancel));
-            let mut outcome = Outcome {
-                kind: JobKind::Export,
-                cancelled: false,
-                error: None,
-                report: None,
-                verify: None,
-                elapsed_ms: 0.0,
-            };
-            match res {
-                Ok(report) => {
-                    outcome.report = Some(report);
-                    if do_verify {
-                        let vo = VerifyOptions {
-                            maps: opts.maps.clone(),
-                            world: opts.out.clone(),
-                            reference,
-                        };
-                        match verify(&vo) {
-                            Ok(v) => outcome.verify = Some(v),
-                            Err(e) => outcome.error = Some(format!("export finished, but verification failed to run: {e}")),
-                        }
-                    }
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    if msg == "cancelled" {
-                        outcome.cancelled = true;
-                    } else {
-                        outcome.error = Some(msg);
-                    }
-                }
-            }
-            outcome.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            let _ = tx.send(JobMsg::Done(outcome));
-            ctx_d.request_repaint();
-        });
+        editor::spawn_export_job(ctx, opts, reference, do_verify, cancel, tx);
     }
 
     fn start_verify(&mut self, ctx: &egui::Context) {
-        let (opts, reference, _) = match self.build_options() {
+        let built = if self.mode == Mode::Editor {
+            match self.last_export_maps.clone() {
+                Some(m) => self.build_options_for(&m),
+                None => Err("Nothing has been exported from the editor yet - use “Export world” first, or verify from the “Export a maps folder” tab.".to_string()),
+            }
+        } else {
+            self.build_options()
+        };
+        let (opts, reference, _) = match built {
             Ok(v) => v,
             Err(e) => {
                 self.outcome = Some(Outcome {
@@ -664,8 +677,8 @@ impl MernaApp {
 
     fn ui_options(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
-        egui::CollapsingHeader::new(RichText::new("3 · Export options").strong())
-            .default_open(true)
+        egui::CollapsingHeader::new(RichText::new("Export options").strong())
+            .default_open(self.mode == Mode::Export)
             .show(ui, |ui| {
                 egui::Grid::new("options_grid")
                     .num_columns(2)
@@ -735,8 +748,57 @@ impl MernaApp {
 
     fn ui_actions(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let busy = self.job.is_some();
-        let ready = !self.maps.trim().is_empty() && !self.out.trim().is_empty();
         ui.add_space(6.0);
+        if self.mode == Mode::Editor {
+            let has_ed = self.editor.is_some();
+            let ready = has_ed && !self.out.trim().is_empty();
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!busy && ready, egui::Button::new(RichText::new("Export world").strong()))
+                    .on_hover_text("Stage the edited world and write region/*.mca + level.dat")
+                    .clicked()
+                {
+                    self.start_export_editor(ctx);
+                }
+                if ui
+                    .add_enabled(!busy && has_ed, egui::Button::new("Save scene"))
+                    .on_hover_text("Write height.png, water.png, materials.png, biomes.png and meta.json to the scene folder")
+                    .clicked()
+                {
+                    self.editor_save(false);
+                }
+                if ui
+                    .add_enabled(!busy && has_ed && self.last_export_maps.is_some(), egui::Button::new("Verify only"))
+                    .on_hover_text("Check the exported world against the maps it was exported from")
+                    .clicked()
+                {
+                    self.start_verify(ctx);
+                }
+                if busy {
+                    let can_cancel = self.job.as_ref().map(|j| j.can_cancel).unwrap_or(false);
+                    if ui
+                        .add_enabled(can_cancel, egui::Button::new("Cancel"))
+                        .on_hover_text("Stop after the current region")
+                        .clicked()
+                    {
+                        if let Some(j) = &self.job {
+                            j.cancel.cancel();
+                        }
+                    }
+                }
+                let out_dir = PathBuf::from(self.out.trim());
+                if !out_dir.as_os_str().is_empty() && out_dir.is_dir() && ui.button("Open folder").clicked() {
+                    open_folder(&out_dir);
+                }
+                if let Some(ed) = &self.editor {
+                    if ed.dirty {
+                        ui.label(RichText::new("unsaved changes").small().color(AMBER));
+                    }
+                }
+            });
+            return;
+        }
+        let ready = !self.maps.trim().is_empty() && !self.out.trim().is_empty();
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(!busy && ready, egui::Button::new(RichText::new("Export world").strong()))
@@ -829,12 +891,15 @@ impl MernaApp {
     }
 
     fn world_folder_name(&self) -> String {
-        let raw = match &self.scene {
-            SceneState::Loaded(info) => info.id.clone(),
-            _ => Path::new(self.maps.trim())
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| "merna_world".into()),
+        let raw = match (&self.mode, &self.editor) {
+            (Mode::Editor, Some(ed)) => ed.world.id.clone(),
+            _ => match &self.scene {
+                SceneState::Loaded(info) => info.id.clone(),
+                _ => Path::new(self.maps.trim())
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "merna_world".into()),
+            },
         };
         sanitize_folder_name(&raw)
     }
@@ -844,13 +909,19 @@ impl eframe::App for MernaApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_scene(ctx);
         self.poll_job();
+        self.editor_poll(ctx);
 
         // First frame with a maps path prefilled (e.g. `merna gui --maps DIR`).
-        if matches!(self.scene, SceneState::Empty) && !self.maps.trim().is_empty() && self.last_maps_checked.is_empty() {
+        if self.mode == Mode::Export
+            && matches!(self.scene, SceneState::Empty)
+            && !self.maps.trim().is_empty()
+            && self.last_maps_checked.is_empty()
+        {
             self.start_scene_load(ctx);
         }
 
-        // Drag & drop a maps folder onto the window.
+        // Drag & drop a folder onto the window: scenes open in the editor, other folders load as
+        // maps for the export tab.
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -859,9 +930,47 @@ impl eframe::App for MernaApp {
                 .collect()
         });
         for p in dropped {
-            if p.is_dir() {
+            if !p.is_dir() {
+                continue;
+            }
+            if self.mode == Mode::Editor {
+                if p.join("height.png").is_file() {
+                    self.editor_start_load(ctx, p);
+                } else {
+                    self.maps = p.display().to_string();
+                    self.start_scene_load(ctx);
+                    self.mode = Mode::Export;
+                }
+            } else if p.join("height.png").is_file() {
+                // A scene folder dropped on the export tab opens in the editor instead.
+                self.editor_start_load(ctx, p);
+                self.mode = Mode::Editor;
+            } else {
                 self.maps = p.display().to_string();
                 self.start_scene_load(ctx);
+            }
+        }
+
+        // Editor shortcuts (only when no text field has focus).
+        if self.mode == Mode::Editor
+            && self.new_dialog.is_none()
+            && self.editor.is_some()
+            && ctx.memory(|m| m.focused().is_none())
+        {
+            let (undo_key, redo_key) = ctx.input_mut(|i| {
+                (
+                    i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z),
+                    i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z)
+                        || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y),
+                )
+            });
+            if let Some(ed) = self.editor.as_mut() {
+                if undo_key {
+                    ed.undo();
+                }
+                if redo_key {
+                    ed.redo();
+                }
             }
         }
 
@@ -870,9 +979,16 @@ impl eframe::App for MernaApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("merna").heading().strong());
-                    ui.label(RichText::new("map to Minecraft Java world").color(MUTED));
+                    ui.add_space(6.0);
+                    ui.selectable_value(&mut self.mode, Mode::Editor, "World editor");
+                    ui.selectable_value(&mut self.mode, Mode::Export, "Export a maps folder");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(RichText::new(format!("v{VERSION}")).small().color(MUTED));
+                        if self.mode == Mode::Editor {
+                            ui.label(RichText::new("paint · save · export").small().color(MUTED));
+                        } else {
+                            ui.label(RichText::new("map to Minecraft Java world").color(MUTED));
+                        }
                     });
                 });
             });
@@ -886,14 +1002,33 @@ impl eframe::App for MernaApp {
                 self.ui_outcome(ui);
             });
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    self.ui_form(ui, ctx);
-                    ui.add_space(12.0);
+        match self.mode {
+            Mode::Editor => {
+                if self.editor.is_some() {
+                    self.ui_editor_side(ctx);
+                }
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::default().inner_margin(egui::Margin::same(8)))
+                    .show(ctx, |ui| {
+                        if self.editor.is_some() {
+                            self.ui_viewport(ui, ctx);
+                        } else {
+                            self.ui_welcome(ui, ctx);
+                        }
+                    });
+                self.ui_new_dialog(ctx);
+            }
+            Mode::Export => {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.ui_form(ui, ctx);
+                            ui.add_space(12.0);
+                        });
                 });
-        });
+            }
+        }
 
         if self.job.is_some() {
             ctx.request_repaint_after(Duration::from_millis(80));

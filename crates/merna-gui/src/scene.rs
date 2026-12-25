@@ -4,6 +4,7 @@
 //! streaming and bounded in memory no matter how large the map is: rows are sampled with a
 //! stride so the preview is at most `PREVIEW_MAX` pixels on its longest side.
 
+use crate::world::material_color;
 use merna_core::png::RowReader;
 use merna_core::SceneMeta;
 use std::path::Path;
@@ -97,33 +98,6 @@ pub struct Preview {
     pub width: usize,
     pub height: usize,
     pub pixels: Vec<u8>,
-}
-
-fn material_color(mat: u8, height: i32) -> [f32; 3] {
-    match mat {
-        0 => [0.42, 0.63, 0.27], // grass
-        1 => [0.46, 0.33, 0.19], // podzol
-        2 => [0.50, 0.50, 0.50], // stone
-        3 => [0.82, 0.78, 0.62], // sand
-        4 => [0.93, 0.96, 1.00], // deep snow
-        5 => [0.53, 0.49, 0.49], // gravel
-        6 => [0.24, 0.20, 0.18], // mud
-        7 => [0.82, 0.75, 0.52], // desert
-        8 => {
-            // Mesa strata: band the terracotta colours by height, like the layered terrain.
-            const MESA: [[f32; 3]; 6] = [
-                [0.74, 0.40, 0.13], // red sand
-                [0.60, 0.37, 0.26], // terracotta
-                [0.82, 0.70, 0.63], // white terracotta
-                [0.73, 0.52, 0.14], // yellow terracotta
-                [0.63, 0.33, 0.15], // orange terracotta
-                [0.30, 0.20, 0.14], // brown terracotta
-            ];
-            MESA[height.div_euclid(4).rem_euclid(6) as usize]
-        }
-        9 => [0.74, 0.40, 0.13], // red sand
-        _ => [0.50, 0.50, 0.50],
-    }
 }
 
 /// Build a small shaded preview: material colours, water depth, hillshading from the heights.

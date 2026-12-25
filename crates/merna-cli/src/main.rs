@@ -14,7 +14,7 @@ use merna_core::{
 };
 use serde_json::json;
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 // ---------------------------------------------------------------------------
@@ -28,6 +28,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
     about = "Streaming map -> Minecraft Java (Anvil) exporter",
     long_about = "merna turns four per-block raster maps (height, water, materials, biomes) plus a small \
                   scene descriptor into a playable Minecraft Java Edition world (level.dat + region/*.mca).\n\n\
+                  Run `merna` with no arguments to open the desktop world editor (merna-gui), or `merna gui`.\n\
                   `merna --maps DIR --out DIR` is shorthand for `merna export --maps DIR --out DIR`.",
     propagate_version = true,
     arg_required_else_help = true
@@ -199,7 +200,7 @@ struct ServeArgs {
     addr: String,
 }
 
-#[derive(Args, Debug)]
+#[derive(Args, Debug, Default)]
 struct GuiArgs {
     /// Maps directory to prefill in the GUI
     #[arg(short, long, value_name = "DIR")]
@@ -269,6 +270,20 @@ impl ExportArgs {
 
 fn main() {
     let mut argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    // No arguments: `merna` (or double-clicking merna.exe) opens the desktop app when merna-gui
+    // is installed, so the console window does not just flash and vanish.
+    if argv.len() == 1 {
+        if cmd_gui(GuiArgs::default()).is_ok() {
+            return;
+        }
+        let mut cmd = Cli::command();
+        let _ = cmd.print_help();
+        println!(
+            "\n\nTip: `merna gui` opens the desktop app once merna-gui is installed\n     (cargo install --path crates/merna-gui)."
+        );
+        pause_if_double_clicked();
+        return;
+    }
     // Backwards-compatible shorthand: `merna --maps DIR --out DIR ...` == `merna export ...`.
     if argv.len() > 1 {
         let first = argv[1].to_string_lossy().to_string();
@@ -288,7 +303,36 @@ fn main() {
     };
     if let Err(e) = result {
         eprintln!("error: {e}");
+        pause_if_double_clicked();
         std::process::exit(1);
+    }
+}
+
+/// True when this process was started from Explorer / a double-click, i.e. it owns its console
+/// alone and the window would vanish the moment we exit.
+#[cfg(windows)]
+fn launched_from_explorer() -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+    }
+    let mut buf = [0u32; 8];
+    let n = unsafe { GetConsoleProcessList(buf.as_mut_ptr(), buf.len() as u32) };
+    n <= 1
+}
+
+#[cfg(not(windows))]
+fn launched_from_explorer() -> bool {
+    false
+}
+
+/// Keep a double-clicked console open so an error message can be read.
+fn pause_if_double_clicked() {
+    if launched_from_explorer() {
+        println!();
+        println!("Press Enter to close this window...");
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
     }
 }
 
@@ -761,7 +805,7 @@ fn cmd_info(a: InfoArgs) -> Result<(), String> {
 // gui / completions
 // ---------------------------------------------------------------------------
 
-fn cmd_gui(a: GuiArgs) -> Result<(), String> {
+fn find_gui() -> Option<PathBuf> {
     let exe_name = if cfg!(windows) { "merna-gui.exe" } else { "merna-gui" };
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(cur) = std::env::current_exe() {
@@ -774,27 +818,182 @@ fn cmd_gui(a: GuiArgs) -> Result<(), String> {
             candidates.push(dir.join(exe_name));
         }
     }
-    let exe = candidates.into_iter().find(|p| p.is_file()).ok_or_else(|| {
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn cmd_gui(a: GuiArgs) -> Result<(), String> {
+    let exe_name = if cfg!(windows) { "merna-gui.exe" } else { "merna-gui" };
+    let exe = find_gui().ok_or_else(|| {
         format!(
             "{exe_name} was not found next to this executable or on PATH. Build it with `cargo build --release` \
              (or install it with `cargo install --path crates/merna-gui`)."
         )
     })?;
-    let mut cmd = std::process::Command::new(&exe);
+    let mut args: Vec<std::ffi::OsString> = Vec::new();
     if let Some(m) = &a.maps {
-        cmd.arg("--maps").arg(m);
+        args.push("--maps".into());
+        args.push(m.clone().into());
     }
     if let Some(o) = &a.out {
-        cmd.arg("--out").arg(o);
+        args.push("--out".into());
+        args.push(o.clone().into());
     }
     if let Some(r) = &a.reference {
-        cmd.arg("--reference").arg(r);
+        args.push("--reference".into());
+        args.push(r.clone().into());
     }
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("cannot start {}: {e}", exe.display()))?;
-    println!("started {} (pid {})", exe.display(), child.id());
+    // Detach the GUI: it must outlive this process, and it must not inherit any of our handles.
+    // A child that inherits the caller's stdout/stderr pipe keeps that pipe open until the
+    // window closes, so `merna` in a script or a pipeline would hang.
+    spawn_detached(&exe, &args).map_err(|e| format!("cannot start {}: {e}", exe.display()))?;
+    println!("opened merna-gui ({})", exe.display());
     Ok(())
+}
+
+/// Start `exe` with `args` as a detached process that inherits none of our handles.
+///
+/// `std::process::Command` on Windows still lets the child inherit every inheritable handle of
+/// this process (even with all three stdio streams set to null), which is what kept a caller's
+/// pipe open. `CreateProcessW` with `bInheritHandles = FALSE` gives the GUI no console and no
+/// stdio handles at all, which is all a windows-subsystem app needs.
+#[cfg(windows)]
+fn spawn_detached(exe: &Path, args: &[std::ffi::OsString]) -> Result<(), String> {
+    use std::ffi::{c_void, OsStr};
+    use std::os::windows::ffi::OsStrExt;
+
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+    #[repr(C)]
+    struct StartupInfoW {
+        cb: u32,
+        lp_reserved: *mut u16,
+        lp_desktop: *mut u16,
+        lp_title: *mut u16,
+        dw_x: u32,
+        dw_y: u32,
+        dw_x_size: u32,
+        dw_y_size: u32,
+        dw_x_count_chars: u32,
+        dw_y_count_chars: u32,
+        dw_fill_attribute: u32,
+        dw_flags: u32,
+        w_show_window: u16,
+        cb_reserved2: u16,
+        lp_reserved2: *mut u8,
+        h_std_input: *mut c_void,
+        h_std_output: *mut c_void,
+        h_std_error: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct ProcessInformation {
+        h_process: *mut c_void,
+        h_thread: *mut c_void,
+        dw_process_id: u32,
+        dw_thread_id: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateProcessW(
+            lp_application_name: *const u16,
+            lp_command_line: *mut u16,
+            lp_process_attributes: *mut c_void,
+            lp_thread_attributes: *mut c_void,
+            b_inherit_handles: i32,
+            dw_creation_flags: u32,
+            lp_environment: *mut c_void,
+            lp_current_directory: *const u16,
+            lp_startup_info: *mut StartupInfoW,
+            lp_process_information: *mut ProcessInformation,
+        ) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    /// Quote one argument the way the MSVC runtime splits `CommandLineToArgvW` input.
+    fn quote_arg(arg: &OsStr) -> Vec<u16> {
+        let units: Vec<u16> = arg.encode_wide().collect();
+        let plain = !units.is_empty()
+            && !units
+                .iter()
+                .any(|&u| u == ' ' as u16 || u == '\t' as u16 || u == '"' as u16);
+        if plain {
+            return units;
+        }
+        let bs = '\\' as u16;
+        let quote = '"' as u16;
+        let mut out = Vec::with_capacity(units.len() + 2);
+        out.push(quote);
+        let mut backslashes = 0usize;
+        for &u in &units {
+            if u == bs {
+                backslashes += 1;
+            } else if u == quote {
+                out.extend(std::iter::repeat(bs).take(backslashes * 2 + 1));
+                out.push(u);
+                backslashes = 0;
+            } else {
+                out.extend(std::iter::repeat(bs).take(backslashes));
+                out.push(u);
+                backslashes = 0;
+            }
+        }
+        out.extend(std::iter::repeat(bs).take(backslashes * 2));
+        out.push(quote);
+        out
+    }
+
+    let exe_w: Vec<u16> = exe
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut cmdline = quote_arg(exe.as_os_str());
+    for a in args {
+        cmdline.push(' ' as u16);
+        cmdline.extend(quote_arg(a));
+    }
+    cmdline.push(0);
+
+    let mut si: StartupInfoW = unsafe { std::mem::zeroed() };
+    si.cb = std::mem::size_of::<StartupInfoW>() as u32;
+    let mut pi: ProcessInformation = unsafe { std::mem::zeroed() };
+    // SAFETY: `exe_w` and `cmdline` are NUL-terminated UTF-16 buffers that outlive the call, the
+    // structs match the Win32 layout, and no handles are inherited.
+    let ok = unsafe {
+        CreateProcessW(
+            exe_w.as_ptr(),
+            cmdline.as_mut_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            &mut si,
+            &mut pi,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    unsafe {
+        CloseHandle(pi.h_process);
+        CloseHandle(pi.h_thread);
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn spawn_detached(exe: &Path, args: &[std::ffi::OsString]) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
 fn cmd_completions(a: CompletionsArgs) -> Result<(), String> {

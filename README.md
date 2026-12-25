@@ -3,7 +3,9 @@
 A from-scratch, streaming **raster maps → Minecraft Java (Anvil) exporter** written in Rust. Feed it
 four equal-sized 8-bit PNG maps (height, water, materials, biomes) plus a small scene descriptor and it
 writes a playable Minecraft Java Edition world (`level.dat` + `region/r.x.z.mca`) directly — no JVM, no
-GUI, no WorldPainter `.world` files.
+WorldPainter `.world` files. A native desktop app (`merna-gui`) wraps the same engine as a small
+WorldPainter-style **world editor**: start a flat world, paint heights, water, materials and biomes,
+save it as a scene folder, and export it straight into your Minecraft saves.
 
 It works for **any map shape**: square or rectangular, aligned or unaligned to chunks and regions,
 single-region or hundreds of regions. Memory is bounded by the map *width* (one band of rows at a
@@ -14,9 +16,10 @@ reference comparison) is documented separately in
 
 > **Status: implemented, verified, benchmarked.** `merna-core` (library), `merna-cli` (`export`,
 > `verify`, `bench`, `info`, `serve`, `gui`, `completions`) and the HTTP API work, plus a native
-> desktop GUI (`merna-gui`). Verified block-for-block against the input maps on synthetic
-> arbitrary-size scenes and on all seven case scenes, and against WorldPainter reference worlds for
-> the case scenes. See [Verification](#verification) and [Performance](#performance-reference-run).
+> desktop GUI (`merna-gui`: world editor and exporter). Verified block-for-block against the input
+> maps on synthetic arbitrary-size scenes and on all seven case scenes, and against WorldPainter
+> reference worlds for the case scenes. See [Verification](#verification) and
+> [Performance](#performance-reference-run).
 
 Docs:
 
@@ -48,26 +51,63 @@ cargo install --path crates\merna-gui --force
 
 From here there are four ways to run it:
 
-**1. The GUI (desktop window)**
+**1. The desktop app (`merna-gui`) — world editor and exporter**
 
 ```powershell
+merna                # no arguments: opens the desktop app (help text if merna-gui is not installed)
 merna-gui
-# or prefill paths:
+# or open a scene in the editor with the output prefilled:
 merna-gui --maps C:\path\to\scene --out C:\path\to\world
-# or via the CLI (finds merna-gui next to merna.exe or on PATH):
+# the same via the CLI (finds merna-gui next to merna.exe or on PATH):
 merna gui --maps C:\path\to\scene --out C:\path\to\world
 ```
 
-![merna-gui after an export and reference verification](docs/gui.png)
+`merna gui` (and the bare `merna` launcher) returns immediately and detaches the window, so it never
+hangs a script or a terminal. If `merna.exe` is double-clicked from Explorer and the GUI cannot start
+(or when it prints its help), the console waits for Enter instead of flashing and closing.
 
-Pick a maps folder (type it, **Browse…**, or drop a folder on the window) — the scene summary and a
-shaded preview of the terrain load immediately. Choose the output world folder (or click
-**Minecraft saves** to export straight into `%APPDATA%\.minecraft\saves\<scene>`), set threads,
-compression, seed, level name and an optional WorldPainter reference world, then press
-**Export world**. The bottom bar shows the live progress (`regions 18/64 · 18432 chunks · 72.1 MB`)
-with **Cancel** (stops after the current region), then the export report and — when **Verify after
-export** is ticked or a reference is set — the verification result. **Verify only** checks an
-existing world. **Open folder** opens the output in Explorer.
+The window has two tabs.
+
+**World editor** — build a world from scratch, or open an existing scene folder (`--maps DIR`, **Open…**,
+or drop a folder containing `height.png` on the window) and paint it:
+
+- **New world…** — name, optional title, size (16–4096 blocks per side, 256/512/1024/2048 presets),
+  ground level (1–250 Y), surface material (grass, podzol, stone, sand, snow, gravel, mud, desert
+  sand, mesa, red sand) and biome (16 common biomes).
+- **Height** tool — Raise, Lower, Flatten (to a target height) or Smooth; brush radius 1–128 blocks,
+  strength 5–100 %, blocks per dab. Hold the button to keep building under the brush.
+- **Water** tool — Fill columns to a chosen water level, or Dry them. Lower terrain with the Height
+  tool to flood it, raise it to make islands.
+- **Material** and **Biome** tools — paint any of the 10 surface materials or any biome in the
+  scene's biome table.
+- **Viewport** — left button paints, right/middle drag pans, wheel or pinch zooms around the cursor,
+  **Fit view** resets. The live preview is shaded (hillshade, material colour, water depth, biome
+  tint); the readout in the bottom-left shows zoom, x/z, height, water, material and biome under the
+  cursor.
+- **Undo / Redo** — buttons or Ctrl+Z, Ctrl+Shift+Z, Ctrl+Y (up to 32 steps, fewer on very large maps
+  to keep memory bounded).
+- **Save / Save as…** — write the scene back out as `height.png`, `water.png`, `materials.png`,
+  `biomes.png` and `meta.json`. When saving into an existing scene folder, rasters that did not change
+  are left untouched and `meta.js` is kept (the exporter reads `meta.json` first).
+- **Export world** — stages the edited world in a scratch folder and runs the same streaming exporter
+  as the CLI. The output folder defaults to `%APPDATA%\.minecraft\saves\<name>` when Minecraft is
+  installed (**Minecraft saves** resets it), **Verify after export** checks the written world
+  block-for-block, **Verify only** re-checks the last export, and **Open folder** opens the output in
+  Explorer.
+
+![the merna world editor](docs/gui-editor.png)
+
+![the New world dialog](docs/gui-new-world.png)
+
+**Export a maps folder** — the classic front end for an existing scene: pick a maps folder (type it,
+**Browse…**, or drop it on the window) and the scene summary and shaded preview load immediately.
+Choose the output world folder, set threads, compression, seed, level name and an optional
+WorldPainter reference world, then press **Export world**. The bottom bar shows live progress
+(`regions 18/64 · 18432 chunks · 72.1 MB`) with **Cancel** (stops after the current region), then the
+export report and — when **Verify after export** is ticked or a reference is set — the verification
+result. **Verify only** checks an existing world.
+
+![merna-gui after an export and reference verification](docs/gui.png)
 
 ![merna-gui during a 4096x4096 export](docs/gui-progress.png)
 
@@ -105,7 +145,8 @@ Add `merna-core = { path = "../merna-core" }` and call `merna_core::export` / `v
 ## CLI
 
 Built with `clap`; every subcommand has `--help` (examples: `merna export --help`,
-`merna verify --help`). `merna` with no arguments prints the command overview.
+`merna verify --help`). `merna` with no arguments opens the desktop app when `merna-gui` is installed
+and otherwise prints the command overview.
 
 ```text
 merna export       --maps DIR --out DIR [options]      Export a scene into a playable world

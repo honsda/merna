@@ -1,0 +1,539 @@
+//! Editable world model for the GUI.
+//!
+//! A merna scene is four per-block rasters plus a small descriptor. The editor loads them into
+//! memory ([`WorldMap`]), lets the user paint them, and writes them back out as a normal scene
+//! directory (four grayscale PNGs + `meta.json`) that `merna-core` can export or verify.
+
+use merna_core::png::{write_gray_png, RowReader};
+use merna_core::SceneMeta;
+use serde_json::json;
+use std::path::{Path, PathBuf};
+
+/// Terrain material indices as produced by the scene builder (`materials.png`).
+pub const DEFAULT_TERRAIN: [&str; 10] = [
+    "GRASS", "PODZOL", "STONE", "SAND", "DEEP_SNOW", "GRAVEL", "MUD", "DESERT", "MESA", "RED_SAND",
+];
+
+pub const TERRAIN_LABELS: [&str; 10] = [
+    "Grass",
+    "Forest floor (podzol)",
+    "Stone",
+    "Sand",
+    "Snow",
+    "Gravel / cobble",
+    "Mud / silt",
+    "Desert scrub",
+    "Red rock (mesa)",
+    "Red sand",
+];
+
+/// A small, general-purpose biome table for new worlds (numeric ids match Minecraft 1.18.2).
+pub const DEFAULT_BIOMES: [(&str, u16, &str); 16] = [
+    ("plains", 1, "Plains"),
+    ("forest", 4, "Forest"),
+    ("taiga", 5, "Taiga"),
+    ("snowy_plains", 12, "Snowy plains"),
+    ("desert", 2, "Desert"),
+    ("savanna", 35, "Savanna"),
+    ("jungle", 21, "Jungle"),
+    ("swamp", 6, "Swamp"),
+    ("badlands", 37, "Badlands"),
+    ("windswept_hills", 3, "Windswept hills"),
+    ("meadow", 29, "Meadow"),
+    ("beach", 16, "Beach"),
+    ("river", 7, "River"),
+    ("ocean", 0, "Ocean"),
+    ("frozen_peaks", 249, "Frozen peaks"),
+    ("stony_peaks", 251, "Stony peaks"),
+];
+
+#[derive(Debug, Clone)]
+pub struct BiomeRow {
+    pub key: String,
+    pub id: u16,
+    pub name: String,
+}
+
+/// In-memory copy of a scene. `heights` and `water` are world Y values (PNG value - `hoff`);
+/// `mat` indexes the terrain material table and `biome` indexes `biomes`.
+#[derive(Debug, Clone)]
+pub struct WorldMap {
+    pub id: String,
+    pub title: String,
+    pub width: u32,
+    pub height: u32,
+    pub hoff: i32,
+    pub terrain: Vec<String>,
+    pub biomes: Vec<BiomeRow>,
+    pub heights: Vec<f32>,
+    pub water: Vec<f32>,
+    pub mat: Vec<u8>,
+    pub biome: Vec<u8>,
+}
+
+impl WorldMap {
+    /// World Y that maps to PNG value 0.
+    #[inline]
+    pub fn min_y(&self) -> i32 {
+        -self.hoff
+    }
+
+    /// World Y that maps to PNG value 255.
+    #[inline]
+    pub fn max_y(&self) -> i32 {
+        255 - self.hoff
+    }
+
+    #[inline]
+    pub fn index(&self, x: u32, z: u32) -> usize {
+        (z * self.width + x) as usize
+    }
+
+    /// A flat world: `base_y` everywhere, water level `base_y - 1` (no water until terrain is
+    /// lowered below it), one material and one biome. `hoff` is 0, so world Y is 0..255.
+    pub fn new_flat(
+        id: &str,
+        title: &str,
+        width: u32,
+        height: u32,
+        base_y: i32,
+        mat: u8,
+        biome: u8,
+    ) -> WorldMap {
+        let n = width as usize * height as usize;
+        let base = base_y.clamp(0, 255) as f32;
+        WorldMap {
+            id: id.to_string(),
+            title: title.to_string(),
+            width,
+            height,
+            hoff: 0,
+            terrain: DEFAULT_TERRAIN.iter().map(|s| s.to_string()).collect(),
+            biomes: DEFAULT_BIOMES
+                .iter()
+                .map(|&(key, id, name)| BiomeRow {
+                    key: key.to_string(),
+                    id,
+                    name: name.to_string(),
+                })
+                .collect(),
+            heights: vec![base; n],
+            water: vec![(base - 1.0).max(0.0); n],
+            mat: vec![mat; n],
+            biome: vec![biome; n],
+        }
+    }
+
+    /// Load a scene directory into memory.
+    pub fn load(dir: &Path) -> Result<WorldMap, String> {
+        let mut rh = RowReader::open(&dir.join("height.png"))?;
+        let mut rw = RowReader::open(&dir.join("water.png"))?;
+        let mut rm = RowReader::open(&dir.join("materials.png"))?;
+        let mut rb = RowReader::open(&dir.join("biomes.png"))?;
+        let width = rh.width();
+        let height = rh.height();
+        if width == 0 || height == 0 {
+            return Err("height.png is empty".into());
+        }
+        for (name, w, h) in [
+            ("water.png", rw.width(), rw.height()),
+            ("materials.png", rm.width(), rm.height()),
+            ("biomes.png", rb.width(), rb.height()),
+        ] {
+            if (w, h) != (width, height) {
+                return Err(format!(
+                    "{name} is {w}x{h} but height.png is {width}x{height} - all four maps must be the same size"
+                ));
+            }
+        }
+
+        let meta = match SceneMeta::load(dir) {
+            Ok(m) => m,
+            Err(_) => {
+                // A bare folder of four PNGs is still editable: synthesize defaults.
+                let id = dir
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "scene".into());
+                SceneMeta {
+                    id,
+                    title: String::new(),
+                    width,
+                    height,
+                    hoff: 0,
+                    hmin: 0,
+                    hmax: 0,
+                    terrain: DEFAULT_TERRAIN.iter().map(|s| s.to_string()).collect(),
+                    biomes: Vec::new(),
+                    extra: serde_json::Value::Null,
+                }
+            }
+        };
+
+        let n = width as usize * height as usize;
+        let w = width as usize;
+        let hoff = meta.hoff;
+        let mut heights = vec![0f32; n];
+        let mut water = vec![0f32; n];
+        let mut mat = vec![0u8; n];
+        let mut biome = vec![0u8; n];
+        let mut row_h = vec![0u8; w];
+        let mut row_w = vec![0u8; w];
+        let mut row_m = vec![0u8; w];
+        let mut row_b = vec![0u8; w];
+        for z in 0..height as usize {
+            let o = z * w;
+            if !rh.read_row_into(&mut row_h)? {
+                return Err("height.png ended early".into());
+            }
+            if !rw.read_row_into(&mut row_w)? {
+                return Err("water.png ended early".into());
+            }
+            if !rm.read_row_into(&mut row_m)? {
+                return Err("materials.png ended early".into());
+            }
+            if !rb.read_row_into(&mut row_b)? {
+                return Err("biomes.png ended early".into());
+            }
+            for x in 0..w {
+                heights[o + x] = row_h[x] as f32 - hoff as f32;
+                water[o + x] = row_w[x] as f32 - hoff as f32;
+                mat[o + x] = row_m[x];
+                biome[o + x] = row_b[x];
+            }
+        }
+
+        let terrain = if meta.terrain.is_empty() {
+            DEFAULT_TERRAIN.iter().map(|s| s.to_string()).collect()
+        } else {
+            meta.terrain
+        };
+        let biomes: Vec<BiomeRow> = if meta.biomes.is_empty() {
+            DEFAULT_BIOMES
+                .iter()
+                .map(|&(key, id, name)| BiomeRow {
+                    key: key.to_string(),
+                    id,
+                    name: name.to_string(),
+                })
+                .collect()
+        } else {
+            meta.biomes
+                .into_iter()
+                .map(|b| {
+                    let name = if b.name.is_empty() {
+                        b.key.replace('_', " ")
+                    } else {
+                        b.name
+                    };
+                    BiomeRow {
+                        key: b.key,
+                        id: b.id,
+                        name,
+                    }
+                })
+                .collect()
+        };
+        // Keep biome indices in range so previews and exports are always valid.
+        let max_b = biomes.len().saturating_sub(1) as u8;
+        if biomes.len() < 256 {
+            for b in biome.iter_mut() {
+                if *b > max_b {
+                    *b = 0;
+                }
+            }
+        }
+
+        Ok(WorldMap {
+            id: meta.id,
+            title: meta.title,
+            width,
+            height,
+            hoff,
+            terrain,
+            biomes,
+            heights,
+            water,
+            mat,
+            biome,
+        })
+    }
+
+    /// Write the world as a merna scene directory: `height.png`, `water.png`, `materials.png`,
+    /// `biomes.png` (8-bit grayscale) and `meta.json`.
+    pub fn save(&self, dir: &Path) -> Result<(), String> {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        let (w, h) = (self.width as usize, self.height as usize);
+        let n = w * h;
+        let mut hbuf = vec![0u8; n];
+        let mut wbuf = vec![0u8; n];
+        let mut mbuf = vec![0u8; n];
+        let mut bbuf = vec![0u8; n];
+        let max_b = self.biomes.len().saturating_sub(1) as u8;
+        let mut hmin = i32::MAX;
+        let mut hmax = i32::MIN;
+        for i in 0..n {
+            let hy = self.heights[i].round() as i32;
+            hmin = hmin.min(hy);
+            hmax = hmax.max(hy);
+            hbuf[i] = (hy + self.hoff).clamp(0, 255) as u8;
+            wbuf[i] = (self.water[i].round() as i32 + self.hoff).clamp(0, 255) as u8;
+            mbuf[i] = self.mat[i];
+            bbuf[i] = if self.biomes.is_empty() {
+                0
+            } else {
+                self.biome[i].min(max_b)
+            };
+        }
+        if hmin > hmax {
+            hmin = 0;
+            hmax = 0;
+        }
+
+        // A scene saved in a folder that already holds a scene keeps that folder's existing map
+        // files up to date in place: only rasters that actually changed are rewritten, so the
+        // original bytes stay untouched when nothing was painted, and `meta.js` is kept (the
+        // exporter reads `meta.json` first, so that one is always rewritten).
+        for (name, buf) in [
+            ("height.png", &hbuf),
+            ("water.png", &wbuf),
+            ("materials.png", &mbuf),
+            ("biomes.png", &bbuf),
+        ] {
+            let path = dir.join(name);
+            if same_bytes(&path, buf) {
+                continue;
+            }
+            write_gray_png(&path, self.width.max(1), self.height.max(1), buf)?;
+        }
+
+        let size = if self.width == self.height {
+            json!(self.width)
+        } else {
+            json!([self.width, self.height])
+        };
+        let terrain: Vec<String> = if self.terrain.is_empty() {
+            DEFAULT_TERRAIN.iter().map(|s| s.to_string()).collect()
+        } else {
+            self.terrain.clone()
+        };
+        let mats: Vec<String> = terrain
+            .iter()
+            .enumerate()
+            .map(|(i, key)| terrain_label(i, key))
+            .collect();
+        let biomes: Vec<serde_json::Value> = self
+            .biomes
+            .iter()
+            .map(|b| json!({"key": b.key, "id": b.id, "name": b.name}))
+            .collect();
+        let meta = json!({
+            "id": self.id,
+            "title": self.title,
+            "size": size,
+            "hoff": self.hoff,
+            "hmin": hmin,
+            "hmax": hmax,
+            "terrain": terrain,
+            "mats": mats,
+            "biomes": biomes,
+        });
+        let text = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join("meta.json"), text)
+            .map_err(|e| format!("cannot write {}: {e}", dir.join("meta.json").display()))?;
+        Ok(())
+    }
+}
+
+/// True when `path` already holds exactly the pixels `want` (used to skip rewriting unchanged
+/// rasters when saving into an existing scene folder).
+fn same_bytes(path: &Path, want: &[u8]) -> bool {
+    let Ok(mut r) = RowReader::open(path) else {
+        return false;
+    };
+    let w = r.width() as usize;
+    let h = r.height() as usize;
+    if w == 0 || h == 0 || w * h != want.len() {
+        return false;
+    }
+    let mut row = vec![0u8; w];
+    for z in 0..h {
+        if !matches!(r.read_row_into(&mut row), Ok(true)) {
+            return false;
+        }
+        if &row[..] != &want[z * w..(z + 1) * w] {
+            return false;
+        }
+    }
+    true
+}
+
+/// Human label for a terrain material index.
+pub fn terrain_label(idx: usize, key: &str) -> String {
+    if idx < TERRAIN_LABELS.len() {
+        TERRAIN_LABELS[idx].to_string()
+    } else {
+        let mut s = key.to_ascii_lowercase();
+        if let Some(c) = s.get_mut(0..1) {
+            c.make_ascii_uppercase();
+        }
+        s
+    }
+}
+
+/// Fresh scratch directory for writing an edited world before exporting it.
+pub fn work_dir(id: &str) -> PathBuf {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let safe: String = id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    std::env::temp_dir().join(format!("merna-edit-{safe}-{}-{stamp}", std::process::id()))
+}
+
+// ---------------------------------------------------------------------------
+// Colours and preview rendering
+// ---------------------------------------------------------------------------
+
+/// Base colour for a terrain material at world height `y` (mesa strata band with height).
+pub fn material_color(mat: u8, y: i32) -> [f32; 3] {
+    match mat {
+        0 => [0.42, 0.63, 0.27], // grass
+        1 => [0.46, 0.33, 0.19], // podzol
+        2 => [0.50, 0.50, 0.50], // stone
+        3 => [0.82, 0.78, 0.62], // sand
+        4 => [0.93, 0.96, 1.00], // deep snow
+        5 => [0.53, 0.49, 0.49], // gravel
+        6 => [0.24, 0.20, 0.18], // mud
+        7 => [0.82, 0.75, 0.52], // desert
+        8 => {
+            // Mesa strata: band the terracotta colours by height, like the layered terrain.
+            const MESA: [[f32; 3]; 6] = [
+                [0.74, 0.40, 0.13], // red sand
+                [0.60, 0.37, 0.26], // terracotta
+                [0.82, 0.70, 0.63], // white terracotta
+                [0.73, 0.52, 0.14], // yellow terracotta
+                [0.63, 0.33, 0.15], // orange terracotta
+                [0.30, 0.20, 0.14], // brown terracotta
+            ];
+            MESA[y.div_euclid(4).rem_euclid(6) as usize]
+        }
+        9 => [0.74, 0.40, 0.13], // red sand
+        _ => [0.50, 0.50, 0.50],
+    }
+}
+
+/// Colour tint for a biome key, mixed into the material colour on the map.
+pub fn biome_tint(key: &str) -> [f32; 3] {
+    let k = key.to_ascii_lowercase();
+    if k.contains("ocean") || k.contains("river") {
+        [0.20, 0.38, 0.70]
+    } else if k.contains("desert") || k.contains("badlands") {
+        [0.86, 0.72, 0.42]
+    } else if k.contains("snow") || k.contains("frozen") || k.contains("ice") || k.contains("peaks") {
+        [0.82, 0.88, 0.95]
+    } else if k.contains("taiga")
+        || k.contains("forest")
+        || k.contains("jungle")
+        || k.contains("wooded")
+        || k.contains("dark")
+    {
+        [0.22, 0.48, 0.20]
+    } else if k.contains("swamp") {
+        [0.35, 0.42, 0.22]
+    } else if k.contains("savanna") {
+        [0.66, 0.66, 0.32]
+    } else if k.contains("beach") || k.contains("shore") {
+        [0.85, 0.80, 0.60]
+    } else if k.contains("meadow") || k.contains("plains") {
+        [0.48, 0.72, 0.34]
+    } else if k.contains("hills") || k.contains("stony") || k.contains("mountain") {
+        [0.55, 0.58, 0.52]
+    } else {
+        [0.50, 0.60, 0.40]
+    }
+}
+
+/// RGBA8 preview image, row-major.
+pub struct Preview {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<u8>,
+}
+
+/// Render a shaded top-down preview of the world: material colours tinted by biome, water depth
+/// in blue, hillshading from the heights. The longest side is at most `max_side` pixels.
+pub fn render_preview(w: &WorldMap, max_side: u32) -> Preview {
+    let width = w.width.max(1) as usize;
+    let height = w.height.max(1) as usize;
+    let max_side = max_side.max(16) as usize;
+    let stride = ((width.max(height) + max_side - 1) / max_side).max(1);
+    let pw = width.div_ceil(stride);
+    let ph = height.div_ceil(stride);
+    let mut pixels = vec![0u8; pw * ph * 4];
+    let tints: Vec<[f32; 3]> = w.biomes.iter().map(|b| biome_tint(&b.key)).collect();
+    let fallback = [0.50, 0.60, 0.40];
+    let sx = stride as f32;
+
+    for pz in 0..ph {
+        let z = (pz * stride + stride / 2).min(height - 1);
+        let zl = z.saturating_sub(stride);
+        let zr = (z + stride).min(height - 1);
+        for px in 0..pw {
+            let x = (px * stride + stride / 2).min(width - 1);
+            let xl = x.saturating_sub(stride);
+            let xr = (x + stride).min(width - 1);
+            let i = z * width + x;
+            let h = w.heights[i];
+            let wl = w.water[i];
+            let rgb = if wl > h {
+                let depth = ((wl - h) / 24.0).clamp(0.0, 1.0);
+                let shallow = [0.36, 0.60, 0.92];
+                let deep = [0.05, 0.13, 0.34];
+                [
+                    shallow[0] + (deep[0] - shallow[0]) * depth,
+                    shallow[1] + (deep[1] - shallow[1]) * depth,
+                    shallow[2] + (deep[2] - shallow[2]) * depth,
+                ]
+            } else {
+                let base = material_color(w.mat[i], h.round() as i32);
+                let tint = if tints.is_empty() {
+                    fallback
+                } else {
+                    tints[(w.biome[i] as usize).min(tints.len() - 1)]
+                };
+                [
+                    base[0] * 0.62 + tint[0] * 0.38,
+                    base[1] * 0.62 + tint[1] * 0.38,
+                    base[2] * 0.62 + tint[2] * 0.38,
+                ]
+            };
+            let hx = (w.heights[z * width + xr] - w.heights[z * width + xl]) / (2.0 * sx);
+            let hz = (w.heights[zr * width + x] - w.heights[zl * width + x]) / (2.0 * sx);
+            let shade = (0.96 - hx * 0.55 - hz * 0.55).clamp(0.45, 1.30);
+            let o = (pz * pw + px) * 4;
+            let (r, g, b) = (rgb[0] * shade * 255.0, rgb[1] * shade * 255.0, rgb[2] * shade * 255.0);
+            pixels[o] = r.clamp(0.0, 255.0) as u8;
+            pixels[o + 1] = g.clamp(0.0, 255.0) as u8;
+            pixels[o + 2] = b.clamp(0.0, 255.0) as u8;
+            pixels[o + 3] = 255;
+        }
+    }
+
+    Preview {
+        width: pw,
+        height: ph,
+        pixels,
+    }
+}

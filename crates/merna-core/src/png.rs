@@ -1,5 +1,5 @@
-//! Streaming 8-bit row reader for the map PNGs (one band of rows at a time, so memory stays
-//! proportional to the map width, never the map area).
+//! 8-bit PNG helpers for the map rasters: a streaming row reader (one band of rows at a time,
+//! so memory stays proportional to the map width, never the map area) and a grayscale writer.
 
 use std::fs::File;
 use std::io::BufReader;
@@ -79,4 +79,36 @@ impl RowReader {
         }
         Ok(true)
     }
+}
+
+/// Write an 8-bit grayscale PNG (`width * height` bytes, row-major, first channel per pixel).
+///
+/// This is the inverse of [`RowReader`] for single-channel map rasters and is what the editor
+/// uses to save edited maps.
+pub fn write_gray_png(path: &Path, width: u32, height: u32, data: &[u8]) -> Result<(), String> {
+    let n = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| "png: image dimensions overflow".to_string())?;
+    if data.len() < n {
+        return Err(format!(
+            "png: {}: need {n} bytes for {width}x{height}, got {}",
+            path.display(),
+            data.len()
+        ));
+    }
+    let file = File::create(path).map_err(|e| format!("png: cannot create {}: {e}", path.display()))?;
+    let w = std::io::BufWriter::with_capacity(1 << 16, file);
+    let mut enc = png::Encoder::new(w, width, height);
+    enc.set_color(png::ColorType::Grayscale);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut writer = enc
+        .write_header()
+        .map_err(|e| format!("png: {}: {e}", path.display()))?;
+    writer
+        .write_image_data(&data[..n])
+        .map_err(|e| format!("png: {}: {e}", path.display()))?;
+    writer
+        .finish()
+        .map_err(|e| format!("png: {}: {e}", path.display()))?;
+    Ok(())
 }
