@@ -45,6 +45,9 @@ pub const B_LIGHT_GRAY_TERRACOTTA: u16 = 17;
 pub const B_RED_TERRACOTTA: u16 = 18;
 pub const B_WATER: u16 = 19;
 pub const BLOCK_COUNT: usize = 20;
+/// Upper bound on the resolved block table: the built-ins plus palette entries
+/// (`meta.palette` refuses to grow past 63 blocks).
+pub const MAX_BLOCKS: usize = 64;
 
 /// `(name, properties)` for every global block id. Matches the palette entries WorldPainter
 /// writes for the same blocks (e.g. `grass_block` carries `snowy=false`, `water` carries

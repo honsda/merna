@@ -9,9 +9,8 @@ classes under `worldpainter/layers/`.
 
 Path prefix used below: `WPCore/` = `WorldPainter/WPCore/src/main/java/org/pepsoft/`.
 
-> This document is about WorldPainter and the architecture comparison. The concrete case this repo
-> was built for — NHDPlus HR / 3DEP scenes, input values, WorldPainter reference comparison and
-> per-scene results — is in [`case-nhdplus-hr.md`](case-nhdplus-hr.md).
+> This document is about WorldPainter and the architecture comparison. Building merna's own input
+> maps from raster/vector data is covered in [`scene-building.md`](scene-building.md).
 
 ---
 
@@ -20,8 +19,8 @@ Path prefix used below: `WPCore/` = `WorldPainter/WPCore/src/main/java/org/pepso
 | Run | Wall clock |
 |---|---|
 | `wpscript.exe` no-op script (loads `meta.js`, prints one line) | **2.48 s** |
-| `apply_scene.js lake_wallula` (256 × 256 blocks = 256 chunks, 1 region) incl. export to saves | **6.36 s** |
-| `apply_scene.js columbia_gorge` (same size) incl. export to saves | **7.70 s** |
+| `wpscript.exe` script scene A (256 × 256 blocks = 256 chunks, 1 region) incl. export to saves | **6.36 s** |
+| `wpscript.exe` script scene B (same size) incl. export to saves | **7.70 s** |
 
 So a 256 × 256 scene costs ~2.5 s of JVM/app startup plus **~4–5 s of export work, single-threaded**
 (a 256 × 256 map is one 512 × 512 region, so the region-level thread pool uses 1 thread).
@@ -34,8 +33,8 @@ Output for reference: `r.0.0.mca` 1.06 MB for 256 chunks; measured per-chunk pay
 
 | Scene | raw NBT / chunk (avg) | raw min–max | compressed / chunk (avg) |
 |---|---|---|---|
-| `columbia_gorge` | 28.3 KB | 20.8–38.5 KB | 2.6 KB |
-| `grand_canyon` | 38.1 KB | 31.0–48.5 KB | 3.9 KB |
+| `scene A` | 28.3 KB | 20.8–38.5 KB | 2.6 KB |
+| `scene B` | 38.1 KB | 31.0–48.5 KB | 3.9 KB |
 
 ---
 
@@ -172,8 +171,8 @@ Ordered by how much they cost us; all are structural, not micro-optimisations.
 | output not verifiable cell-by-cell | `--verify` and a chunk-by-chunk diff against the WorldPainter reference worlds |
 
 Deliberately **not** reimplemented: `.world` format, GUI painting, layers, trees/objects, caves,
-tunnels, biomes schemes, pre-1.18 platforms, plugins/scripts, lighting. `worldpainter/apply_scene.js`
-stays as the path for opening scenes in the WorldPainter app.
+tunnels, biomes schemes, pre-1.18 platforms, plugins/scripts, lighting. Opening scenes in the
+WorldPainter app stays WorldPainter's own job.
 
 ---
 
@@ -194,8 +193,8 @@ Measured merna on the reference machine:
 | 4096 × 4096 tiled scene (65,536 chunks, 64 regions), 16 threads, L6 | **1.40 s wall**, 46.7 k chunks/s, **29 MB peak RSS**, 257 MB output | L1: 1.10 s (59.6 k/s); L9: 2.23 s (29.4 k/s); 1 thread L6: 6.70 s (9.8 k/s) → 4.8× scaling |
 | 38,000 × 56,000 (8.31 M chunks, 8,250 regions) | **~3.0 min** on 16 threads, ~100–200 MB RAM (extrapolated from 46.7 k chunks/s and the 4096-wide band size) | ~32 GB output at 3.9 KB/chunk |
 
-Per-scene case measurements (the seven 256² scenes, the tiled 4096² run, verification results) are in
-[`case-nhdplus-hr.md`](case-nhdplus-hr.md#benchmarks).
+The small-scene figures are measured on 256² and 4096² scenes and on an 11,596 × 3,420 tiled scenario
+(the export tables in [Performance](../README.md#performance) cover the same workloads).
 
 Resulting folds:
 
@@ -284,17 +283,17 @@ output matches exactly (`crates/merna-core/tests/worldpainter.rs`). merna also u
 `getTopLayerDepth` for every material's top-layer depth, so the depth histogram matches WorldPainter's
 (mostly 4–6 blocks, mean 5).
 
-**Why the reference grand_canyon does not match block-for-block:** WorldPainter's script import path
+**Why a reference export does not match block-for-block:** WorldPainter's script import path
 (`ImportHeightMapOp.java:168`) creates the tile factory with `new Random().nextLong()`, and
 `Dimension.seed = tileFactory.getSeed()` (`Dimension.java:92`). That seed drives the mesa `LAYERS`
 table, the band noise and the depth noise, and it is **not written to the exported world** (the
-`level.dat` seed is the separate `minecraftSeed` 27594263). Every `wpscript` run therefore gets a
-different, unobservable mesa pattern. Checked on the reference `grand_canyon`: of 33,140 mesa columns
-only 3,420 (10%, about the chance rate) fit any rotation of the seed-0 `LAYERS` table, and the depth
-histogram is 4: 6,208, 5: 20,502, 6: 6,169, 7: 99, 8+: 161 — the right distribution, a different
-sample. merna therefore uses seed 0 and its verifier counts reference mesa columns where both sides
-are valid mesa strata materials as `mesa_strata_skipped` (24,638 columns in grand_canyon); heights,
-water and biomes are still compared and match.
+`level.dat` seed is separate). Every `wpscript` run therefore gets a different, unobservable mesa
+pattern. On one measured scene, of 33,140 mesa columns only 3,420 (10%, about the chance rate) fit any
+rotation of the seed-0 `LAYERS` table, and the depth histogram was 4: 6,208, 5: 20,502, 6: 6,169,
+7: 99, 8+: 161 — the right distribution, a different sample. merna therefore uses seed 0 and its
+verifier counts reference mesa columns where both sides are valid mesa strata materials as
+`mesa_strata_skipped` (24,638 columns on that scene); heights, water and biomes are still compared
+and match.
 
 ---
 
@@ -303,13 +302,15 @@ water and biomes are still compared and match.
 - **Anvil format details** (done): paletted block-state containers (4-bit minimum, non-straddling
   longs, no `data` for single-entry palettes), section Y indexing, per-section biome palettes, the
   three heightmaps (`WORLD_SURFACE`, `MOTION_BLOCKING`, `OCEAN_FLOOR`), `Status: "full"`,
-  `DataVersion: 2860`. All seven reference worlds are verified chunk-by-chunk.
+  `DataVersion: 2860`. Reference worlds export and are verified chunk-by-chunk.
 - **`level.dat`** (done): the bundled template is the verified 1.18 `level.dat` from the WorldPainter
   export (DataVersion 3837), patched for name, seed, spawn and `LastPlayed`.
 - **Output size**: ~32 GB for the full map at 3.9 KB/chunk; plan disk and treat I/O as a real cost
   (band writes, sequential region writes).
-- **Stage 1 is separate**: producing the 38k × 56k maps (NHDPlus HR + 3DEP → four PNGs + `meta`) is the
-  heavier rasterisation job and is not part of merna; merna consumes the maps as they are.
+- **Stage 1 is separate**: producing the input maps (a GIS raster/vector source → four PNGs + `meta`)
+  is the heavier rasterisation job; `merna build` covers that step from a descriptor, and `merna`
+  itself consumes the four maps. Both are in this repository; the exporter never looks at the source
+  data.
 - **Compression level**: Minecraft accepts any zlib level; level 1–3 trades a few percent larger files
   for faster deflate if needed (reference machine: 59.6 k chunks/s at level 1 vs 46.7 k at level 6 on
   16 threads, output 1.01 MB for every level on the 256² scenes).
@@ -327,10 +328,8 @@ water and biomes are still compared and match.
 - Tests: `cargo test --release` — generic export/verify tests on synthetic arbitrary-size scenes
   (`tests/generic.rs`: unaligned non-square, multi-region with a partial band, region filter, resume),
   3 oracle tests for the mesa port/depth, plus the lib doctest.
-- Verification: the case scenes (listed in [`case-nhdplus-hr.md`](case-nhdplus-hr.md#verification))
-  export with **0 block / heightmap / biome mismatches** against the input maps and **0 top-height /
-  top-block / water / biome mismatches** against the WorldPainter reference worlds, except the
-  random-seed mesa strata (section 6) and one WorldPainter surface chest on a water column in
-  `columbia_gorge`.
+- Verification: scenes export with **0 block / heightmap / biome mismatches** against the input maps,
+  and reference comparisons match on top height / top block / water / biome, except the random-seed
+  mesa strata (section 6) and occasional WorldPainter decorations (a surface chest on a water column).
 - Not implemented on purpose: `.world` format, GUI, layers, trees/objects, caves, ores, lighting,
-  pre-1.18 platforms. `worldpainter/apply_scene.js` is untouched.
+  pre-1.18 platforms. WorldPainter's own script path is untouched.

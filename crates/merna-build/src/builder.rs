@@ -7,7 +7,7 @@
 //! elevations, pools, masks) so every band sees identical water levels; each
 //! band then only stamps the features that touch it.
 //!
-//! Stage order inside a band mirrors the Python reference builder:
+//! Stage order inside a band:
 //!
 //! 1. masks, heights (first height layer wins, per-layer nodata policy),
 //!    raster water surfaces and categorical material/biome layers;
@@ -461,8 +461,8 @@ fn assemble_height(
                 if v.is_finite() {
                     // Heights are integer block steps: an elevation of 90 m with a
                     // 20 m step is Y 9.5, and a fractional grid would put the
-                    // cell below sea level. Rounding first matches the Python
-                    // builder (`terrain = round((elev + 100) / 20)`).
+                    // cell below sea level. Rounding first keeps every cell on an
+                    // integer block step.
                     y[i] = scene.encode_y(v).round() as f32;
                     continue;
                 }
@@ -1009,7 +1009,7 @@ fn water_distance(water: &[u8], wse: &[f32], w: usize, wh: usize) -> (Vec<u8>, V
     (dist, wwi)
 }
 
-/// Python builder's lattice hash, `build_scenes._hash2_vec` (32-bit wraps).
+/// Lattice hash for the value-noise field (32-bit wraps).
 #[inline]
 fn hash2(ix: i64, iz: i64, seed: i64) -> f64 {
     const M32: u64 = 0xFFFF_FFFF;
@@ -1025,7 +1025,7 @@ fn hash2(ix: i64, iz: i64, seed: i64) -> f64 {
     h as f64 / 4_294_967_295.0
 }
 
-/// One octave of hashed lattice value noise, `build_scenes._value_noise_vec`.
+/// One octave of hashed lattice value noise.
 #[inline]
 fn value_noise_at(x: f64, z: f64, scale: f64, seed: i64) -> f64 {
     let fx = x / scale;
@@ -1158,6 +1158,13 @@ fn build_band(
     let wr1 = (r1 + halo).min(h);
     let wh = wr1 - wr0;
     let n = w * wh;
+    // `materials.png` stores the index into `meta.terrain`: 0..=9 for the
+    // built-ins plus any palette extensions the descriptor appends.
+    let mat_max = scene
+        .material_names()
+        .len()
+        .saturating_sub(1)
+        .min(u8::MAX as usize) as u8;
     let win = band_window(scene, w, wr0, wr1);
     let sea_y = scene.sea_y() as f32;
 
@@ -1233,7 +1240,7 @@ fn build_band(
 
     // --- vectors -----------------------------------------------------------
     // `terrain` is the DEM-encoded surface before any carving; the sea stage
-    // and derived fields use it as the reference (as the Python builder does).
+    // and derived fields use it as the reference (i.e. the un-carved surface).
     let y_max = (256 - hoff) as f32;
     let mut terrain = y;
     for v in terrain.iter_mut() {
@@ -1374,7 +1381,7 @@ fn build_band(
     let mut depth = vec![0f32; n];
     for i in 0..n {
         // Slope and relief are measured between block heights, like WorldPainter
-        // and the Python reference (which classifies integer step differences).
+        // (which classifies integer step differences).
         surf[i] = if water[i] != 0 {
             wse[i].round()
         } else {
@@ -1413,8 +1420,8 @@ fn build_band(
     let mut noise = vec![0f32; n];
     let style = scene.scene.noise.style.trim().to_ascii_lowercase();
     if style == "value" {
-        // Python builder parity: two octaves of hashed lattice value noise over
-        // block indices, exactly `build_scenes.terrain_noise_grid`.
+        // Value-noise field: two octaves of hashed lattice value noise over
+        // block indices.
         let seed = scene.scene.noise.seed.unwrap_or_else(|| {
             let sum: i64 = scene.scene.id.chars().map(|c| c as i64).sum();
             (sum * 7919).rem_euclid(100_000)
@@ -1523,10 +1530,9 @@ fn build_band(
             rules.apply(&mut env, &mut wet);
             mat[i] = env.material;
             biome[i] = env.biome;
-            // Bank and beach are assigned last, as in the reference builder: a
-            // channel's dry shelf is `river` even where a forest rule matched,
-            // and the one-block shore ring is `beach`. Explicit raster biome
-            // layers still win.
+            // Bank and beach are assigned last: a channel's dry shelf is `river`
+            // even where a forest rule matched, and the one-block shore ring is
+            // `beach`. Explicit raster biome layers still win.
             if biome_set[i] == 0 && wet as u8 == 0 {
                 if bank[i] != 0 {
                     biome[i] = ids.river;
@@ -1590,7 +1596,7 @@ fn build_band(
         writers.water.write_row(&row)?;
 
         for c in 0..w {
-            row[c] = mat[base + c].min(9);
+            row[c] = mat[base + c].min(mat_max);
         }
         writers.materials.write_row(&row)?;
 
@@ -1733,8 +1739,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn value_noise_matches_python() {
-        // build_scenes.terrain_noise(p[0], p[1], seed) for id "band_34_37".
+    fn value_noise_matches_reference() {
+        // Expected values of the two-octave value field at these block indices.
         let s = 66876;
         for (x, z, want) in [
             (0.5, 0.5, 1.0),

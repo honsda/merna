@@ -183,12 +183,12 @@ pub struct SceneDesc {
 /// Selects the 0..1 terrain noise written into rule cells.
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct NoiseDesc {
-    /// `value` = two-octave lattice value noise (same field as the Python
-    /// builder); anything else = merna's Perlin field (the default).
+    /// `value` = two-octave lattice value noise; anything else = merna's
+    /// Perlin field (the default).
     #[serde(default)]
     pub style: String,
-    /// Seed. `value` defaults to `sum(id bytes) * 7919 % 100000`, the Python
-    /// builder's seed; Perlin defaults to a hash of the id.
+    /// Seed. `value` defaults to `sum(id bytes) * 7919 % 100000`; Perlin
+    /// defaults to a hash of the id.
     #[serde(default)]
     pub seed: Option<i64>,
 }

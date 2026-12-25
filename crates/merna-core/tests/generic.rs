@@ -1,6 +1,6 @@
 //! Generic export/verify tests on synthetic scenes: arbitrary (non-square, unaligned) map
-//! sizes, every material, water columns and multiple regions — nothing here depends on the
-//! seven NHDPlus HR scenes or on WorldPainter reference worlds.
+//! sizes, every material, water columns and multiple regions — nothing here depends on any
+//! particular dataset or on WorldPainter reference worlds.
 
 use merna_core::{export, verify, ExportOptions, VerifyOptions};
 use std::fs;

@@ -507,7 +507,7 @@ impl MernaApp {
             dlg = dlg.set_directory(d);
         }
         if let Some(dir) = dlg.pick_folder() {
-            // Forget an auto-suggested output (e.g. ...\saves\grand_canyon) so the next scene
+            // Forget an auto-suggested output (e.g. ...\saves\my_world) so the next scene
             // does not export into a folder named after the previous one. A folder the user
             // typed themselves is kept.
             if self.out_auto.as_deref() == Some(self.out.trim()) {

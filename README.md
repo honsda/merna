@@ -249,6 +249,10 @@ merna build scene.toml --out out\my_scene
 merna export --maps out\my_scene --out saves\my_scene --verify
 ```
 
+A complete, self-contained example is in `examples\synthetic\`: a generated DEM, three river reaches
+and a lake, built and exported with
+`merna build examples\synthetic\scene.toml --out out\synthetic --world saves\synthetic --verify`.
+
 A minimal descriptor — a DEM plus one rule, no vectors:
 
 ```toml

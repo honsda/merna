@@ -35,7 +35,7 @@ pub struct CellEnv<'a> {
     pub lat: f64,
     /// Terrain elevation in metres (after the DEM scale/offset).
     pub elev_m: f64,
-    /// DEM terrain elevation in metres *before* carving (Python's `terrain`).
+    /// DEM terrain elevation in metres *before* carving.
     pub terrain_m: f64,
     /// Encoded grid Y (before `hoff`).
     pub y: f64,
@@ -165,9 +165,9 @@ impl RuleSet {
 
     /// Apply the rule stack to one cell. Returns the final water flag.
     ///
-    /// Two passes, as in the Python builder: materials and water are settled
-    /// first, then biomes are chosen against the final material. Each pass is
-    /// first-match-wins unless the rule sets `continue = true`.
+    /// Two passes: materials and water are settled first, then biomes are
+    /// chosen against the final material. Each pass is first-match-wins unless
+    /// the rule sets `continue = true`.
     #[inline]
     pub fn apply(&self, env: &mut CellEnv<'_>, water: &mut bool) {
         for r in &self.rules {

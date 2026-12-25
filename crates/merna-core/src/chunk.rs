@@ -276,7 +276,7 @@ fn write_section_blocks(
         return;
     }
 
-    let mut pal = [0u16; BLOCK_COUNT];
+    let mut pal = [0u16; MAX_BLOCKS];
     let mut kk = 0usize;
     let mut m = mask;
     while m != 0 {
@@ -285,7 +285,7 @@ fn write_section_blocks(
         kk += 1;
         m &= m - 1;
     }
-    let mut local = [0u8; BLOCK_COUNT];
+    let mut local = [0u8; MAX_BLOCKS];
     for (i, &b) in pal[..kk].iter().enumerate() {
         local[b as usize] = i as u8;
     }

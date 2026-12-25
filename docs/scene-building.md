@@ -5,20 +5,17 @@ data description (`scene.toml`) and writes the four maps plus `meta.json` / `met
 the data source is compiled in — rasters, vectors, hydrology, rules and the block palette are all
 descriptor fields.
 
-The reference use case is `examples/band_34_37/scene.toml`: a 3DEP DEM and the NHDPlus HR GeoPackage
-in EPSG:3857, 11596 × 3420 blocks of 120 m, classified the way the original Python script
-(`NHDPlusHR/voxel/build_band_map.py`) did. The Python script is untouched; the descriptor reproduces
-its rules.
-
-![the 34-37 N scene](band-34-37.png)
+The worked example is [`examples/synthetic`](../examples/synthetic): a small generated DEM, three river
+reaches and a lake, built into a 240 × 180 scene entirely from the descriptor. Nothing about the data
+source is compiled in — any GeoTIFF/GeoPackage/GeoJSON/Shapefile can be dropped in.
 
 ## 1. Quick start
 
 ```bash
-merna build examples/band_34_37/scene.toml --out out/band      # four PNGs + meta.json
-merna export --maps out/band --out saves/band                   # the world
+merna build examples/synthetic/scene.toml --out out/synthetic     # four PNGs + meta.json
+merna export --maps out/synthetic --out saves/synthetic           # the world
 # or both, with verification:
-merna build examples/band_34_37/scene.toml --out out/band --world saves/band --verify
+merna build examples/synthetic/scene.toml --out out/synthetic --world saves/synthetic --verify
 ```
 
 `build` writes `height.png`, `water.png`, `materials.png`, `biomes.png`, `meta.json` and `meta.js`
@@ -82,8 +79,8 @@ biome    = "beach"
 
 | key | default | meaning |
 |---|---|---|
-| `style` | perlin | `value` = two-octave hashed lattice value noise (bit-identical to the Python builder); anything else = merna's Perlin |
-| `seed` | id hash | `value` defaults to `sum(id bytes) × 7919 mod 100000`, the Python seed |
+| `style` | perlin | `value` = two-octave hashed lattice value noise (stable across versions); anything else = merna's Perlin |
+| `seed` | id hash | `value` defaults to `sum(id bytes) × 7919 mod 100000` |
 
 ### 2.2 Height and water encoding
 
@@ -140,8 +137,7 @@ read, filtered, reprojected and turned into stations/pools/masks, so bands only 
 overlaps them. Channels are carved with a parabolic bed, a cumulative-minimum water surface
 downstream, a cap at the surrounding bank terrain, and a dry bank shelf (`bw = clip(floor(half ×
 0.35 + 1.5), 1, 4)` cells) whose biome is `river`. Pools set a flat WSE and a bowl; a pool that
-would flood more than a quarter of its own area is lowered one block at a time (the Python builder's
-flood loop).
+would flood more than a quarter of its own area is lowered one block at a time (the flood guard).
 
 ### 2.5 `[[rule]]` — materials and biomes
 
@@ -150,9 +146,8 @@ Rules run in two passes over every cell:
 1. **material / water** — `material`, `material` and `water` fields;
 2. **biome** — evaluated against the final `material`, so a rule can test it.
 
-Within a pass the first matching rule wins (`continue = true` keeps evaluating). That is the natural
-way to write "most specific first"; the Python reference assigns in the opposite order in a few
-places, so its mask groups are written in reverse here (e.g. arid `SAND` before `GRAVEL`).
+Within a pass the first matching rule wins (`continue = true` keeps evaluating), so rules are written
+most-specific first.
 
 | key | meaning |
 |---|---|
@@ -178,9 +173,9 @@ Material and biome names can be written bare: `material == MESA`, `biome == badl
 `sqrt`, `floor`, `ceil`, `round`, `log`, `exp`, `pow`, `min`, `max`, `clamp`, `if`, `isnull`,
 `coalesce`.
 
-Slope and relief are measured on the rounded surface, so a 20 m step is `slope == 1.0`; thresholds
-that come from a reference that compares integer steps are written as the midpoint between them
-(`slope > 0.25` is "2 steps or more", `slope > 0.08` is "1 step or more").
+Slope and relief are measured on the rounded surface, so a 20 m step is `slope == 1.0`; to test whole
+block steps, put the threshold at the midpoint between them (`slope > 0.25` is "2 steps or more",
+`slope > 0.08` is "1 step or more").
 
 ### 2.6 `[[palette]]` and `[[biome]]`
 
@@ -227,60 +222,49 @@ Beyond the exporter's own fields (`width`, `height`, `hoff`, `terrain`, `biomes`
 
 Bands of `tile_rows` rows are built in order with a `halo` of extra rows above and below, then
 trimmed to their core rows. Memory is `O(width × tile_rows)` per temporary grid, independent of map
-height: the 39.7 M-cell band map builds in 14 bands with well under 1 GB, and the same descriptor
-scales to a 634 M-cell (30 m) map without changing a line — that extent is 46,383 columns wide, so
-expect a few hundred MB per band and roughly an hour of wall clock on 16 threads, against a machine
-that could not hold the whole map at once. Two stages are global by design: the vector prepass (so a
-reach is never cut by a tile edge) and the DEM scan that derives `hoff`.
+height: a 40 M-cell scene builds in 14 bands with well under 1 GB, and the same descriptor at 30 m
+blocks covers 634 M cells (46,383 columns) with a few hundred MB per band and roughly an hour of wall
+clock on 16 threads — instead of whole-map memory. Two stages are global by design: the vector prepass
+(so a reach is never cut by a tile edge) and the DEM scan that derives `hoff`.
 
 Neighbourhood operations inside a band are bounded by `halo`: the sea shelf saturates at 17 blocks,
 the shore ring is one cell, the bank shelf is at most `half + 4` cells, and rules see slope (1),
-relief (3) and water distance (`wwi`, 24 in the reference). A `halo` smaller than the widest of
-those would show seams — `merna build` warns rather than silently cutting.
+relief (3) and water distance (`wwi`, 24). A `halo` smaller than the widest of those would show
+seams — `merna build` warns rather than silently cutting.
 
-## 5. Parity with the Python reference (`band_34_37`)
+## 5. Worked example: `examples/synthetic`
 
-The example descriptor reproduces `build_band_map.py`: same palette, same masks, same thresholds.
-Build time 292 s for 39.7 M cells (11596 × 3420, 14 bands, 32,902 vector features), 0 nodata cells.
+[`examples/synthetic`](../examples/synthetic) is a complete build that needs no external data:
+`make_data.py` generates a 7.2 × 5.4 km DEM in EPSG:3857 (15 m samples), a main river with two
+tributaries (GeoJSON, discharge in m³/s) and a lake; `scene.toml` turns them into 240 × 180 blocks at
+30 m horizontal, 20 m vertical.
 
-| | merna | Python | delta |
-|---|---|---|---|
-| water cells | 10,051,459 | 10,071,430 | −0.2 % |
-| GRASS | 3,962,198 | 4,109,914 | −3.6 % |
-| PODZOL | 2,639,799 | 2,775,415 | −4.9 % |
-| STONE | 5,420,535 | 5,001,760 | +8.4 % |
-| SAND | 2,947,342 | 2,967,666 | −0.7 % |
-| DESERT | 9,172,022 | 9,333,546 | −1.7 % |
-| MESA | 5,701,915 | 5,621,122 | +1.4 % |
-| RED_SAND | 154,275 | 138,064 | +11.7 % |
-| ocean + deep | 9,769,171 | 9,768,583 | +0.01 % |
-| beach biome | 48,873 | 47,639 | +2.6 % |
-| desert biome | 12,052,511 | 12,082,414 | −0.25 % |
+```bash
+merna build examples/synthetic/scene.toml --out maps/synthetic --world saves/synthetic --verify
+```
 
-The residual is a DEM-reading difference, not a rule difference: the Python builder reads the DEM
-window at half resolution (`BandDem(..., down=2)` → 88.9 m pixels) and interpolates that, while
-`merna build` interpolates the 44.5 m source directly. About 16 % of land cells land on a different
-integer height (±1), which flips `slope` on 13 % of cells and pushes `STONE` up (stone is the
-`slope ≥ 2` material) and `GRASS`/`PODZOL` down. Reading the source at half resolution (`scale` and
-a decimated window) is a descriptor change away if byte-parity ever matters more than detail.
+| result | value |
+|---|---|
+| bands / build time | 2 / < 0.1 s |
+| height range | world Y 1–33 (`hoff` 16) |
+| water cells | 5,541 (1,322 channel, 154 lake, 4,065 sea) |
+| dry bank / shore ring | 1,382 / 240 cells |
+| export / verification | 180 chunks, 0.71 MB, 0 mismatches over 17.7 M blocks and 69,120 biome cells |
 
-Two smaller differences: the channel network is ~11 % thinner (142,569 channel cells against
-160,071, stamped on a 48 m step, with a 231,876-cell dry bank shelf against 321,677), so the `river`
-biome comes out at 514 k against 623 k — the missing bank cells are classified as the surrounding
-biome instead; and beaches are one block wide (the shore ring is a single 4-neighbour dilation, like
-the reference).
+It exercises the whole descriptor surface: one height raster, channel and pool vectors, an appended
+`MOSS` material (index 10 in `materials.png`, resolved through `meta.terrain` / `meta.palette`), eight
+material rules, six biome rules and a pinned `spawn`. It is small enough to read, diff and rerun in a
+second, and `make_data.py` documents exactly what the input data contains.
 
 ## 6. What is still missing
 
-* **Hydraulic detail at coarse blocks.** Widths are metres-in-blocks (`w/block_m`), so at 120 m a
-  27 m creek and a 200 m river are both ~1 block wide. `round_width = true` snaps to whole blocks
-  (`max(1, round(w_m/block_m))`), like the reference, but it only adds ~0.5 % of channel cells on
-  this map (143,309 against 142,569) because only the Colorado main stem clears 1.5 blocks; the
-  remaining river-biome gap is the bank shelf, not the width. Genuinely wider rivers at this scale
-  need a real floodplain width model (or 30 m blocks).
+* **Hydraulic detail at coarse blocks.** Widths are metres-in-blocks (`w/block_m`), so at very coarse
+  blocks a creek and a large river can both round to one block. `round_width = true` snaps to whole
+  blocks (`max(1, round(w_m/block_m))`) and only helps where a river clears 1.5 blocks; genuinely wide
+  rivers at that scale need a real floodplain width model (or finer blocks).
 * **Reach-following leak loop.** Channel WSE is capped per band with a halo; a set of features whose
   water surface spans more than `halo` cells could in principle step at a band edge.
-* **GUI import and rule editing.** The editor can paint and export a 39.7 M-cell scene but cannot
+* **GUI import and rule editing.** The editor can paint and export a 40 M-cell scene but cannot
   yet import a raster/vector pair or edit a rule stack; the descriptor is the data model it needs.
 * **GeoParquet** is refused with an `ogr2ogr` hint; GeoPackage/GeoJSON/Shapefile are read natively.
 * **Graticule / go-to-coordinate** in the GUI, now that `meta.georef` exists.

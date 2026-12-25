@@ -110,7 +110,7 @@ pub fn hydraulic(
 
 /// Width in blocks: metres / block, optionally snapped to whole blocks and floored.
 ///
-/// `round_width` mirrors the reference builder (`max(1, round(w_m / block))`); without it a
+/// `round_width` snaps to whole blocks (`max(1, round(w_m / block))`); without it a
 /// 200 m river is 1.67 blocks, which the stencil still paints as one or two cells depending on
 /// where the centre lands.
 fn channel_width_blocks(
@@ -409,9 +409,9 @@ pub fn prepare(
                     (_, Some("sea")) => Some(scene.scene.sea_m),
                     (Some(v), _) => Some(v),
                     (None, _) => {
-                        // Median DEM elevation over the polygon (the Python builder's
-                        // `median(elev[mask])`): sample a grid inside the rings, falling
-                        // back to the boundary when the polygon is too thin to hold cells.
+                        // Median DEM elevation over the polygon: sample a grid
+                        // inside the rings, falling back to the boundary when the
+                        // polygon is too thin to hold cells.
                         let mut samples: Vec<f64> = Vec::new();
                         for part in &feat.geom.parts {
                             if let Part::Polygon(rings) = part {
@@ -475,7 +475,7 @@ pub fn prepare(
                     None => continue,
                 };
                 // Flat pool surface sits one block below the surrounding terrain
-                // (`round(enc) - 1`), matching the Python builder's pool rule.
+                // (`round(enc) - 1`).
                 let wse_y = (scene.encode_y(wse_m).round() - 1.0) as f32;
                 let depth_m = desc
                     .max_depth_m
@@ -521,7 +521,7 @@ pub fn prepare(
 ///
 /// `grid` covers rows `band[1]..band[3]` (scene y decreasing) and the full map
 /// width; `x0`/`y0` are the scene bounds. Later stations overwrite earlier ones
-/// at the same priority, matching the Python builder's lexsort.
+/// at the same priority: later stations overwrite earlier ones.
 pub fn stamp_channel(ch: &Channel, grid: &mut WaterGrid, scene: &SceneFile) {
     let block = scene.scene.block_m;
     let sx0 = scene.scene.bounds[0];

@@ -47,7 +47,7 @@ pub use meta::{PaletteDef, SceneMeta};
 pub use palette::Palette;
 pub use verify::{verify, VerifyOptions, VerifyReport};
 
-/// Source cell size in metres for the NHDPlus HR case (informational; the exporter works in blocks
+/// Source cell size in metres used by the bundled example (informational; the exporter works in blocks
 /// and does not use this constant).
 pub const BLOCK_M: f64 = 30.0;
 

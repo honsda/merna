@@ -876,7 +876,7 @@ mod tests {
         e.set("FType", Value::Num(460.0));
         e.set("FCode", Value::Num(46006.0));
         e.set("StreamOrde", Value::Num(5.0));
-        e.set("name", Value::Str("Colorado River".into()));
+        e.set("name", Value::Str("River Alpha".into()));
         e.set("missing", Value::Null);
         e
     }
@@ -901,7 +901,7 @@ mod tests {
         assert!(Expr::parse("FType = 460 AND missing IS NULL")
             .unwrap()
             .truthy(&e));
-        assert!(Expr::parse("name = 'Colorado River'").unwrap().truthy(&e));
+        assert!(Expr::parse("name = 'River Alpha'").unwrap().truthy(&e));
         assert!(!Expr::parse("NOT (FType = 460)").unwrap().truthy(&e));
         assert!(
             Expr::parse("FCode <> 1 AND (StreamOrde > 4 OR FType = 999)")
