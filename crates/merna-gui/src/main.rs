@@ -1,0 +1,1108 @@
+//! `merna-gui` — graphical front end for the merna map -> Minecraft exporter.
+//!
+//! A thin native desktop shell (egui/eframe) over the same `merna-core` functions the CLI and
+//! HTTP API use: pick a maps folder and an output world folder, tune the export options, run
+//! `export` / `verify` on a background thread with live progress and cancellation, and see the
+//! verification result.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod scene;
+
+use clap::Parser;
+use eframe::egui;
+use egui::{Color32, RichText};
+use merna_core::{
+    export, verify, CancelToken, ExportOptions, ExportReport, Progress, VerifyOptions,
+    VerifyReport, VERSION,
+};
+use scene::{build_preview, load_scene, Preview, SceneInfo};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::time::{Duration, Instant};
+
+#[derive(Parser, Debug)]
+#[command(name = "merna-gui", version = VERSION, about = "Graphical front end for merna")]
+struct Args {
+    /// Maps directory to open on start
+    #[arg(long, value_name = "DIR")]
+    maps: Option<PathBuf>,
+    /// Output world directory to prefill
+    #[arg(long, value_name = "DIR")]
+    out: Option<PathBuf>,
+    /// WorldPainter reference world to prefill
+    #[arg(long, value_name = "DIR")]
+    reference: Option<PathBuf>,
+}
+
+fn main() {
+    let args = match Args::try_parse() {
+        Ok(a) => a,
+        Err(e) => {
+            let msg = e.to_string();
+            eprintln!("{msg}");
+            rfd::MessageDialog::new()
+                .set_title("merna")
+                .set_description(msg)
+                .set_level(rfd::MessageLevel::Error)
+                .show();
+            std::process::exit(2);
+        }
+    };
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("merna — map → Minecraft world")
+            .with_inner_size([980.0, 760.0])
+            .with_min_inner_size([760.0, 560.0]),
+        ..Default::default()
+    };
+    let result = eframe::run_native(
+        "merna",
+        options,
+        Box::new(move |cc| Ok(Box::new(MernaApp::new(cc, args)))),
+    );
+    if let Err(e) = result {
+        rfd::MessageDialog::new()
+            .set_title("merna")
+            .set_description(format!("merna-gui could not start: {e}"))
+            .set_level(rfd::MessageLevel::Error)
+            .show();
+        std::process::exit(1);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+
+enum SceneState {
+    Empty,
+    Loading,
+    Loaded(SceneInfo),
+    Failed(String),
+}
+
+enum SceneMsg {
+    Info(Result<SceneInfo, String>),
+    Preview(Result<Preview, String>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JobKind {
+    Export,
+    Verify,
+}
+
+enum JobMsg {
+    Progress(Progress),
+    Done(Outcome),
+}
+
+struct Outcome {
+    kind: JobKind,
+    cancelled: bool,
+    error: Option<String>,
+    report: Option<ExportReport>,
+    verify: Option<VerifyReport>,
+    elapsed_ms: f64,
+}
+
+struct JobHandle {
+    kind: JobKind,
+    can_cancel: bool,
+    cancel: CancelToken,
+    rx: Receiver<JobMsg>,
+}
+
+const GREEN: Color32 = Color32::from_rgb(110, 200, 120);
+const RED: Color32 = Color32::from_rgb(235, 110, 110);
+const AMBER: Color32 = Color32::from_rgb(220, 180, 90);
+const MUTED: Color32 = Color32::from_rgb(150, 155, 165);
+
+struct MernaApp {
+    maps: String,
+    out: String,
+    reference: String,
+    threads: String,
+    compression: i32,
+    force: bool,
+    verify_after: bool,
+    seed: String,
+    level_name: String,
+    no_level: bool,
+
+    scene: SceneState,
+    scene_rx: Option<Receiver<SceneMsg>>,
+    preview_tex: Option<egui::TextureHandle>,
+    preview_dims: (usize, usize),
+    preview_error: Option<String>,
+    last_maps_checked: String,
+
+    job: Option<JobHandle>,
+    progress: Option<Progress>,
+    outcome: Option<Outcome>,
+    started: Option<Instant>,
+}
+
+impl MernaApp {
+    fn new(cc: &eframe::CreationContext<'_>, args: Args) -> MernaApp {
+        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        cc.egui_ctx.style_mut(|s| {
+            s.spacing.item_spacing = egui::vec2(8.0, 6.0);
+            s.spacing.button_padding = egui::vec2(12.0, 5.0);
+        });
+        MernaApp {
+            maps: args.maps.map(|p| p.display().to_string()).unwrap_or_default(),
+            out: args.out.map(|p| p.display().to_string()).unwrap_or_default(),
+            reference: args.reference.map(|p| p.display().to_string()).unwrap_or_default(),
+            threads: String::new(),
+            compression: 6,
+            force: true,
+            verify_after: false,
+            seed: String::new(),
+            level_name: String::new(),
+            no_level: false,
+            scene: SceneState::Empty,
+            scene_rx: None,
+            preview_tex: None,
+            preview_dims: (0, 0),
+            preview_error: None,
+            last_maps_checked: String::new(),
+            job: None,
+            progress: None,
+            outcome: None,
+            started: None,
+        }
+    }
+
+    // -- background scene loading -------------------------------------------
+
+    fn start_scene_load(&mut self, ctx: &egui::Context) {
+        let dir = PathBuf::from(self.maps.trim());
+        if dir.as_os_str().is_empty() {
+            self.scene = SceneState::Empty;
+            self.scene_rx = None;
+            self.preview_tex = None;
+            self.last_maps_checked.clear();
+            return;
+        }
+        self.last_maps_checked = dir.display().to_string();
+        self.scene = SceneState::Loading;
+        self.preview_tex = None;
+        self.preview_error = None;
+        self.preview_dims = (0, 0);
+        let (tx, rx): (Sender<SceneMsg>, Receiver<SceneMsg>) = channel();
+        self.scene_rx = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let info = load_scene(&dir);
+            let hoff = info.as_ref().map(|i| i.hoff).unwrap_or(0);
+            let _ = tx.send(SceneMsg::Info(info));
+            ctx.request_repaint();
+            if hoff != 0 || dir.join("height.png").is_file() {
+                let prev = build_preview(&dir, hoff);
+                let _ = tx.send(SceneMsg::Preview(prev));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn poll_scene(&mut self, ctx: &egui::Context) {
+        let mut msgs = Vec::new();
+        let mut disconnected = false;
+        if let Some(rx) = &self.scene_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(m) => msgs.push(m),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected {
+            self.scene_rx = None;
+        }
+        for m in msgs {
+            match m {
+                SceneMsg::Info(Ok(info)) => {
+                    if self.out.trim().is_empty() {
+                        // Suggest an output folder next to nothing in particular: just the scene id.
+                        self.out = info.id.clone();
+                    }
+                    self.scene = SceneState::Loaded(info);
+                }
+                SceneMsg::Info(Err(e)) => {
+                    self.scene = SceneState::Failed(e);
+                    self.preview_tex = None;
+                }
+                SceneMsg::Preview(Ok(p)) => {
+                    let img = egui::ColorImage::from_rgba_unmultiplied([p.width, p.height], &p.pixels);
+                    let tex = ctx.load_texture("preview", img, egui::TextureOptions::LINEAR);
+                    self.preview_dims = (p.width, p.height);
+                    self.preview_tex = Some(tex);
+                    self.preview_error = None;
+                }
+                SceneMsg::Preview(Err(e)) => {
+                    self.preview_error = Some(e);
+                }
+            }
+        }
+    }
+
+    // -- background jobs ----------------------------------------------------
+
+    fn build_options(&self) -> Result<(ExportOptions, Option<PathBuf>, bool), String> {
+        let maps = PathBuf::from(self.maps.trim());
+        let out = PathBuf::from(self.out.trim());
+        if maps.as_os_str().is_empty() {
+            return Err("Choose a maps directory first.".into());
+        }
+        if out.as_os_str().is_empty() {
+            return Err("Choose an output world directory first.".into());
+        }
+        if !maps.is_dir() {
+            return Err(format!("maps directory not found: {}", maps.display()));
+        }
+        let mut opts = ExportOptions::new(&maps, &out);
+        opts.compression = self.compression;
+        opts.force = self.force;
+        opts.no_level = self.no_level;
+        if !self.threads.trim().is_empty() {
+            let n: usize = self
+                .threads
+                .trim()
+                .parse()
+                .map_err(|_| format!("threads: {:?} is not a number", self.threads.trim()))?;
+            if n == 0 || n > 512 {
+                return Err("threads must be between 1 and 512".into());
+            }
+            opts.threads = Some(n);
+        }
+        if !self.seed.trim().is_empty() {
+            opts.seed = Some(
+                self.seed
+                    .trim()
+                    .parse::<i64>()
+                    .map_err(|_| format!("seed: {:?} is not an integer", self.seed.trim()))?,
+            );
+        }
+        if !self.level_name.trim().is_empty() {
+            opts.level_name = Some(self.level_name.trim().to_string());
+        }
+        let reference = if self.reference.trim().is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(self.reference.trim()))
+        };
+        let has_ref = reference.is_some();
+        Ok((opts, reference, self.verify_after || has_ref))
+    }
+
+    fn start_export(&mut self, ctx: &egui::Context) {
+        let (opts, reference, do_verify) = match self.build_options() {
+            Ok(v) => v,
+            Err(e) => {
+                self.outcome = Some(Outcome {
+                    kind: JobKind::Export,
+                    cancelled: false,
+                    error: Some(e),
+                    report: None,
+                    verify: None,
+                    elapsed_ms: 0.0,
+                });
+                return;
+            }
+        };
+        self.outcome = None;
+        self.progress = None;
+        self.started = Some(Instant::now());
+        let cancel = CancelToken::default();
+        let (tx, rx) = channel();
+        self.job = Some(JobHandle {
+            kind: JobKind::Export,
+            can_cancel: true,
+            cancel: cancel.clone(),
+            rx,
+        });
+
+        let ctx_p = ctx.clone();
+        let ctx_d = ctx.clone();
+        std::thread::spawn(move || {
+            let tx_p = tx.clone();
+            let cb = move |p: &Progress| {
+                let _ = tx_p.send(JobMsg::Progress(p.clone()));
+                ctx_p.request_repaint();
+            };
+            let t0 = Instant::now();
+            let res = export(&opts, Some(&cb), Some(&cancel));
+            let mut outcome = Outcome {
+                kind: JobKind::Export,
+                cancelled: false,
+                error: None,
+                report: None,
+                verify: None,
+                elapsed_ms: 0.0,
+            };
+            match res {
+                Ok(report) => {
+                    outcome.report = Some(report);
+                    if do_verify {
+                        let vo = VerifyOptions {
+                            maps: opts.maps.clone(),
+                            world: opts.out.clone(),
+                            reference,
+                        };
+                        match verify(&vo) {
+                            Ok(v) => outcome.verify = Some(v),
+                            Err(e) => outcome.error = Some(format!("export finished, but verification failed to run: {e}")),
+                        }
+                    }
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    if msg == "cancelled" {
+                        outcome.cancelled = true;
+                    } else {
+                        outcome.error = Some(msg);
+                    }
+                }
+            }
+            outcome.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let _ = tx.send(JobMsg::Done(outcome));
+            ctx_d.request_repaint();
+        });
+    }
+
+    fn start_verify(&mut self, ctx: &egui::Context) {
+        let (opts, reference, _) = match self.build_options() {
+            Ok(v) => v,
+            Err(e) => {
+                self.outcome = Some(Outcome {
+                    kind: JobKind::Verify,
+                    cancelled: false,
+                    error: Some(e),
+                    report: None,
+                    verify: None,
+                    elapsed_ms: 0.0,
+                });
+                return;
+            }
+        };
+        if !opts.out.is_dir() {
+            self.outcome = Some(Outcome {
+                kind: JobKind::Verify,
+                cancelled: false,
+                error: Some(format!("world directory not found: {}", opts.out.display())),
+                report: None,
+                verify: None,
+                elapsed_ms: 0.0,
+            });
+            return;
+        }
+        self.outcome = None;
+        self.progress = None;
+        self.started = Some(Instant::now());
+        let (tx, rx) = channel();
+        self.job = Some(JobHandle {
+            kind: JobKind::Verify,
+            can_cancel: false,
+            cancel: CancelToken::default(),
+            rx,
+        });
+        let ctx_d = ctx.clone();
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let vo = VerifyOptions {
+                maps: opts.maps.clone(),
+                world: opts.out.clone(),
+                reference,
+            };
+            let mut outcome = Outcome {
+                kind: JobKind::Verify,
+                cancelled: false,
+                error: None,
+                report: None,
+                verify: None,
+                elapsed_ms: 0.0,
+            };
+            match verify(&vo) {
+                Ok(v) => outcome.verify = Some(v),
+                Err(e) => outcome.error = Some(e.to_string()),
+            }
+            outcome.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let _ = tx.send(JobMsg::Done(outcome));
+            ctx_d.request_repaint();
+        });
+    }
+
+    fn poll_job(&mut self) {
+        let mut done = false;
+        let mut finished: Option<Outcome> = None;
+        if let Some(job) = &self.job {
+            loop {
+                match job.rx.try_recv() {
+                    Ok(JobMsg::Progress(p)) => self.progress = Some(p),
+                    Ok(JobMsg::Done(o)) => {
+                        finished = Some(o);
+                        done = true;
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        done = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(o) = finished {
+            self.outcome = Some(o);
+        }
+        if done {
+            self.job = None;
+        }
+    }
+
+    // -- UI -----------------------------------------------------------------
+
+    fn ui_form(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        self.ui_maps(ui, ctx);
+        self.ui_out(ui);
+        self.ui_options(ui);
+    }
+
+    fn ui_maps(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        section(ui, "1 · Input maps", |ui| {
+            let mut load_now = false;
+            ui.horizontal(|ui| {
+                let buttons_w = 168.0;
+                let resp = ui.add_sized(
+                    [ui.available_width() - buttons_w, 24.0],
+                    egui::TextEdit::singleline(&mut self.maps)
+                        .hint_text("maps folder: height.png, water.png, materials.png, biomes.png, meta.js"),
+                );
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    load_now = true;
+                }
+                if ui.button("Browse…").clicked() {
+                    let mut dlg = rfd::FileDialog::new().set_title("Choose maps directory");
+                    if let Some(p) = parent_dir(&self.maps) {
+                        dlg = dlg.set_directory(p);
+                    }
+                    if let Some(dir) = dlg.pick_folder() {
+                        self.maps = dir.display().to_string();
+                        load_now = true;
+                    }
+                }
+                if ui.button("Reload").clicked() {
+                    load_now = true;
+                }
+            });
+            if load_now {
+                self.start_scene_load(ctx);
+            }
+            ui.add_space(4.0);
+            match &self.scene {
+                SceneState::Empty => {
+                    ui.label(RichText::new("Pick a maps folder (or drop one on this window).").color(MUTED));
+                }
+                SceneState::Loading => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Reading scene…");
+                    });
+                }
+                SceneState::Failed(e) => {
+                    ui.label(RichText::new(format!("FAILED: {e}")).color(RED));
+                }
+                SceneState::Loaded(info) => {
+                    self.ui_scene_info(ui, info);
+                }
+            }
+            if let Some(e) = &self.preview_error {
+                ui.label(RichText::new(format!("preview: {e}")).color(MUTED).small());
+            }
+        });
+    }
+
+    fn ui_scene_info(&self, ui: &mut egui::Ui, info: &SceneInfo) {
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.set_max_width(430.0);
+                egui::Grid::new("scene_info")
+                    .num_columns(2)
+                    .spacing([14.0, 4.0])
+                    .show(ui, |ui| {
+                        let title = if info.title.is_empty() {
+                            info.id.clone()
+                        } else {
+                            format!("{} — {}", info.id, info.title)
+                        };
+                        ui.label(RichText::new("Scene").color(MUTED));
+                        ui.add(egui::Label::new(RichText::new(title).strong()).truncate());
+                        ui.end_row();
+
+                        ui.label(RichText::new("Size").color(MUTED));
+                        ui.label(format!(
+                            "{} × {} blocks · {} chunks · {} region{}",
+                            info.width,
+                            info.height,
+                            info.chunks,
+                            info.regions,
+                            if info.regions == 1 { "" } else { "s" }
+                        ));
+                        ui.end_row();
+
+                        ui.label(RichText::new("Height").color(MUTED));
+                        ui.label(format!(
+                            "world Y {}..{} · hoff {}",
+                            info.hmin, info.hmax, info.hoff
+                        ));
+                        ui.end_row();
+
+                        if !info.terrain.is_empty() {
+                            ui.label(RichText::new("Terrain").color(MUTED));
+                            let t = info.terrain.join(", ").to_lowercase();
+                            ui.add(egui::Label::new(t).truncate());
+                            ui.end_row();
+                        }
+                        if !info.biomes.is_empty() {
+                            ui.label(RichText::new("Biomes").color(MUTED));
+                            let text = info
+                                .biomes
+                                .iter()
+                                .map(|b| format!("{}={}", b.key, b.id))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            let full = info
+                                .biomes
+                                .iter()
+                                .map(|b| format!("{} = {} ({})", b.key, b.id, b.name))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            ui.add(egui::Label::new(text).truncate()).on_hover_text(full);
+                            ui.end_row();
+                        }
+                        ui.label(RichText::new("Maps").color(MUTED));
+                        let maps = info
+                            .files
+                            .iter()
+                            .map(|f| format!("{} {}", f.name, fmt_bytes(f.bytes)))
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                        ui.add(egui::Label::new(maps).truncate());
+                        ui.end_row();
+                    });
+            });
+            if let Some(tex) = &self.preview_tex {
+                let (pw, ph) = self.preview_dims;
+                if pw > 0 && ph > 0 {
+                    ui.add_space(8.0);
+                    ui.vertical(|ui| {
+                        let avail = ui.available_width().min(scene::PREVIEW_MAX as f32).max(120.0);
+                        let scale = (avail / pw as f32).min(1.0);
+                        let size = egui::vec2(pw as f32 * scale, ph as f32 * scale);
+                        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                        ui.painter().image(tex.id(), rect, uv, Color32::WHITE);
+                        ui.label(
+                            RichText::new("material colours · water depth · hillshade")
+                                .small()
+                                .color(MUTED),
+                        );
+                    });
+                }
+            }
+        });
+    }
+
+    fn ui_out(&mut self, ui: &mut egui::Ui) {
+        section(ui, "2 · Output world", |ui| {
+            ui.horizontal(|ui| {
+                let buttons_w = 268.0;
+                ui.add_sized(
+                    [ui.available_width() - buttons_w, 24.0],
+                    egui::TextEdit::singleline(&mut self.out)
+                        .hint_text("output world folder (gets region/*.mca + level.dat)"),
+                );
+                if ui
+                    .button("Minecraft saves")
+                    .on_hover_text("Set the output to %APPDATA%\\.minecraft\\saves\\<scene> so the world shows up in Minecraft")
+                    .clicked()
+                {
+                    if let Some(saves) = minecraft_saves_dir() {
+                        let name = self.world_folder_name();
+                        self.out = saves.join(name).display().to_string();
+                    }
+                }
+                if ui.button("Browse…").clicked() {
+                    let mut dlg = rfd::FileDialog::new().set_title("Choose output world directory");
+                    if let Some(p) = parent_dir(&self.out) {
+                        dlg = dlg.set_directory(p);
+                    }
+                    if let Some(dir) = dlg.pick_folder() {
+                        self.out = dir.display().to_string();
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.force, "Overwrite existing regions")
+                    .on_hover_text("Without this, regions whose .mca already exists are skipped, so a rerun resumes.");
+                ui.checkbox(&mut self.verify_after, "Verify after export")
+                    .on_hover_text("Check the written world block-for-block against the maps (and the reference world, if set).");
+            });
+            if self.out.trim().is_empty() {
+                ui.label(RichText::new("Tip: pick an empty folder, or use “Minecraft saves” to export straight into the game.").small().color(MUTED));
+            } else if Path::new(self.out.trim()).join("region").is_dir() && !self.force {
+                ui.label(RichText::new("This folder already has region files — existing regions will be skipped unless you enable overwrite.").small().color(AMBER));
+            }
+        });
+    }
+
+    fn ui_options(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        egui::CollapsingHeader::new(RichText::new("3 · Export options").strong())
+            .default_open(true)
+            .show(ui, |ui| {
+                egui::Grid::new("options_grid")
+                    .num_columns(2)
+                    .spacing([14.0, 8.0])
+                    .show(ui, |ui| {
+                        let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0);
+                        ui.label(RichText::new("Threads").color(MUTED));
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.threads)
+                                    .desired_width(70.0)
+                                    .hint_text(format!("auto ({logical})")),
+                            );
+                            ui.label(RichText::new("worker threads; empty = all logical CPUs").small().color(MUTED));
+                        });
+                        ui.end_row();
+
+                        ui.label(RichText::new("Compression").color(MUTED));
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Slider::new(&mut self.compression, 1..=12));
+                            ui.label(RichText::new("libdeflate zlib level (1 fastest · 6 default · 12 smallest)").small().color(MUTED));
+                        });
+                        ui.end_row();
+
+                        ui.label(RichText::new("Seed").color(MUTED));
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.seed)
+                                    .desired_width(180.0)
+                                    .hint_text("default: hash of scene id"),
+                            );
+                            ui.label(RichText::new("written to level.dat").small().color(MUTED));
+                        });
+                        ui.end_row();
+
+                        ui.label(RichText::new("Level name").color(MUTED));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.level_name)
+                                .desired_width(220.0)
+                                .hint_text("default: scene id"),
+                        );
+                        ui.end_row();
+
+                        ui.label(RichText::new("Reference world").color(MUTED));
+                        ui.horizontal(|ui| {
+                            let w = (ui.available_width() - 84.0).max(120.0);
+                            ui.add_sized(
+                                [w, 22.0],
+                                egui::TextEdit::singleline(&mut self.reference)
+                                    .hint_text("optional WorldPainter world to compare against"),
+                            );
+                            if ui.button("Browse…").clicked() {
+                                if let Some(dir) = rfd::FileDialog::new()
+                                    .set_title("Choose WorldPainter reference world")
+                                    .pick_folder()
+                                {
+                                    self.reference = dir.display().to_string();
+                                }
+                            }
+                        });
+                        ui.end_row();
+                    });
+                ui.checkbox(&mut self.no_level, "Do not write level.dat")
+                    .on_hover_text("Only useful when the output folder already has a level.dat you want to keep.");
+            });
+    }
+
+    fn ui_actions(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let busy = self.job.is_some();
+        let ready = !self.maps.trim().is_empty() && !self.out.trim().is_empty();
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!busy && ready, egui::Button::new(RichText::new("Export world").strong()))
+                .on_hover_text("Write region/*.mca and level.dat")
+                .clicked()
+            {
+                self.start_export(ctx);
+            }
+            if ui
+                .add_enabled(!busy && ready, egui::Button::new("Verify only"))
+                .on_hover_text("Check an already exported world against the maps")
+                .clicked()
+            {
+                self.start_verify(ctx);
+            }
+            if busy {
+                let can_cancel = self.job.as_ref().map(|j| j.can_cancel).unwrap_or(false);
+                if ui
+                    .add_enabled(can_cancel, egui::Button::new("Cancel"))
+                    .on_hover_text("Stop after the current region")
+                    .clicked()
+                {
+                    if let Some(j) = &self.job {
+                        j.cancel.cancel();
+                    }
+                }
+            }
+            let out_dir = PathBuf::from(self.out.trim());
+            if !out_dir.as_os_str().is_empty() && out_dir.is_dir() {
+                if ui.button("Open folder").clicked() {
+                    open_folder(&out_dir);
+                }
+            }
+        });
+    }
+
+    fn ui_progress(&mut self, ui: &mut egui::Ui) {
+        let Some(job) = &self.job else { return };
+        ui.add_space(8.0);
+        match job.kind {
+            JobKind::Export => {
+                let frac = self
+                    .progress
+                    .as_ref()
+                    .map(|p| {
+                        if p.regions_total == 0 {
+                            1.0
+                        } else {
+                            (p.regions_done as f32 / p.regions_total as f32).clamp(0.0, 1.0)
+                        }
+                    })
+                    .unwrap_or(0.0);
+                let text = match &self.progress {
+                    Some(p) => format!(
+                        "regions {}/{} · {} chunks · {:.1} MB · {:.2} s",
+                        p.regions_done,
+                        p.regions_total,
+                        p.chunks_done,
+                        p.bytes_written as f64 / (1024.0 * 1024.0),
+                        p.elapsed_ms / 1000.0
+                    ),
+                    None => "starting…".into(),
+                };
+                ui.add(egui::ProgressBar::new(frac).show_percentage().text(text));
+            }
+            JobKind::Verify => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Verifying world against the maps…");
+                });
+            }
+        }
+        if let Some(t0) = self.started {
+            ui.label(RichText::new(format!("elapsed {:.1} s", t0.elapsed().as_secs_f64())).small().color(MUTED));
+        }
+    }
+
+    fn ui_outcome(&mut self, ui: &mut egui::Ui) {
+        let Some(o) = &self.outcome else { return };
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical()
+            .id_salt("outcome_scroll")
+            .max_height(180.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                outcome_body(ui, o);
+            });
+    }
+
+    fn world_folder_name(&self) -> String {
+        let raw = match &self.scene {
+            SceneState::Loaded(info) => info.id.clone(),
+            _ => Path::new(self.maps.trim())
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "merna_world".into()),
+        };
+        sanitize_folder_name(&raw)
+    }
+}
+
+impl eframe::App for MernaApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_scene(ctx);
+        self.poll_job();
+
+        // First frame with a maps path prefilled (e.g. `merna gui --maps DIR`).
+        if matches!(self.scene, SceneState::Empty) && !self.maps.trim().is_empty() && self.last_maps_checked.is_empty() {
+            self.start_scene_load(ctx);
+        }
+
+        // Drag & drop a maps folder onto the window.
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        for p in dropped {
+            if p.is_dir() {
+                self.maps = p.display().to_string();
+                self.start_scene_load(ctx);
+            }
+        }
+
+        egui::TopBottomPanel::top("header")
+            .frame(egui::Frame::default().inner_margin(egui::Margin::symmetric(16, 12)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("merna").heading().strong());
+                    ui.label(RichText::new("map to Minecraft Java world").color(MUTED));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new(format!("v{VERSION}")).small().color(MUTED));
+                    });
+                });
+            });
+
+        egui::TopBottomPanel::bottom("status")
+            .resizable(false)
+            .frame(egui::Frame::default().inner_margin(egui::Margin::symmetric(16, 10)))
+            .show(ctx, |ui| {
+                self.ui_actions(ui, ctx);
+                self.ui_progress(ui);
+                self.ui_outcome(ui);
+            });
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    self.ui_form(ui, ctx);
+                    ui.add_space(12.0);
+                });
+        });
+
+        if self.job.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rendering helpers
+// ---------------------------------------------------------------------------
+
+fn section<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.add_space(8.0);
+    ui.label(RichText::new(title).strong().size(14.0));
+    ui.add_space(2.0);
+    let r = egui::Frame::group(ui.style())
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, add)
+        .inner;
+    ui.add_space(2.0);
+    r
+}
+
+fn outcome_body(ui: &mut egui::Ui, o: &Outcome) {
+    if o.cancelled {
+        ui.label(RichText::new("Cancelled — the export stopped before finishing.").color(AMBER).strong());
+        return;
+    }
+    if let Some(e) = &o.error {
+        ui.label(RichText::new(format!("FAILED: {e}")).color(RED).strong());
+        if let Some(r) = &o.report {
+            // Export succeeded but the follow-up verification could not run.
+            ui.label(
+                RichText::new(format!(
+                    "Exported {} — {} chunks in {} region(s), {:.2} MB, {:.0} ms",
+                    r.scene,
+                    r.chunks,
+                    r.regions_written,
+                    r.bytes_written as f64 / (1024.0 * 1024.0),
+                    r.elapsed_ms
+                ))
+                .color(GREEN),
+            );
+        }
+        return;
+    }
+
+    let mut details: Vec<String> = Vec::new();
+    if let Some(r) = &o.report {
+        ui.label(
+            RichText::new(format!(
+                "Exported {} — {} chunks in {} region(s), {:.2} MB, {:.0} ms ({:.0} chunks/s)  ·  world: {}",
+                r.scene,
+                r.chunks,
+                r.regions_written,
+                r.bytes_written as f64 / (1024.0 * 1024.0),
+                r.elapsed_ms,
+                r.chunks_per_sec,
+                r.out
+            ))
+            .color(GREEN)
+            .strong(),
+        );
+        details.push(format!("spawn: x {}  y {}  z {}", r.spawn.0, r.spawn.1, r.spawn.2));
+        details.push(format!("seed: {}", r.seed));
+        details.push(format!("threads: {}   compression level: {}", r.threads, r.compression));
+        details.push(format!("level.dat: {}", if r.level_dat { "written" } else { "not written" }));
+        if r.regions_skipped > 0 {
+            details.push(format!("{} existing region(s) left untouched (overwrite is off)", r.regions_skipped));
+        }
+    }
+    if let Some(v) = &o.verify {
+        let (color, title) = match (v.ok, o.kind == JobKind::Export) {
+            (true, true) => (GREEN, "Verification passed"),
+            (true, false) => (GREEN, "World verified"),
+            (false, _) => (RED, "Verification FAILED"),
+        };
+        ui.label(
+            RichText::new(format!(
+                "{title} — {} world chunks / {} map chunks, {} missing, {} extra · {} blocks checked, {} mismatches · {} heightmap mismatches · {} biome cells, {} mismatches",
+                v.world_chunks,
+                v.map_chunks,
+                v.missing_chunks,
+                v.extra_chunks,
+                v.blocks_checked,
+                v.block_mismatches,
+                v.heightmap_mismatches,
+                v.biome_cells_checked,
+                v.biome_mismatches
+            ))
+            .color(color)
+            .strong(),
+        );
+        if let Some(rr) = &v.reference {
+            let (rc, verdict) = if rr.ok { (GREEN, "OK") } else { (RED, "FAILED") };
+            ui.label(
+                RichText::new(format!(
+                    "vs WorldPainter reference: {verdict} — {} chunks compared · top height mismatches {} · top block mismatches {} (mesa strata skipped {}) · water top mismatches {} (decorated skipped {}) · biome cell mismatches {} · missing {} / {}",
+                    rr.chunks_compared,
+                    rr.top_height_mismatches,
+                    rr.top_block_mismatches,
+                    rr.mesa_strata_skipped,
+                    rr.water_top_mismatches,
+                    rr.water_top_decorated_skipped,
+                    rr.biome_cell_mismatches,
+                    rr.missing_in_world,
+                    rr.missing_in_reference
+                ))
+                .color(rc),
+            );
+            details.push(format!("reference world chunks: {}", rr.ref_chunks));
+        }
+        details.push(format!("verify time: {:.0} ms", v.elapsed_ms));
+        details.push(format!("total time: {:.0} ms", o.elapsed_ms));
+    }
+
+    if details.is_empty() {
+        return;
+    }
+    let notes = o.verify.as_ref().map(|v| v.meta_errors.len()).unwrap_or(0);
+    let samples = o
+        .verify
+        .as_ref()
+        .and_then(|v| v.reference.as_ref())
+        .map(|r| r.samples.len())
+        .unwrap_or(0);
+    egui::CollapsingHeader::new(format!("Details ({notes} notes, {samples} reference samples)"))
+        .default_open(false)
+        .show(ui, |ui| {
+            for d in &details {
+                ui.label(RichText::new(d).small().color(MUTED));
+            }
+            if let Some(v) = &o.verify {
+                for s in v.meta_errors.iter().take(20) {
+                    ui.label(RichText::new(s).monospace().small());
+                }
+                if let Some(rr) = &v.reference {
+                    for s in rr.samples.iter().take(12) {
+                        ui.label(RichText::new(s).monospace().small());
+                    }
+                }
+            }
+        });
+}
+
+fn fmt_bytes(n: u64) -> String {
+    if n >= 1024 * 1024 {
+        format!("{:.2} MB", n as f64 / (1024.0 * 1024.0))
+    } else if n >= 1024 {
+        format!("{:.1} KB", n as f64 / 1024.0)
+    } else {
+        format!("{n} B")
+    }
+}
+
+fn parent_dir(path: &str) -> Option<PathBuf> {
+    let p = Path::new(path.trim());
+    if p.is_dir() {
+        Some(p.to_path_buf())
+    } else {
+        p.parent().filter(|d| d.is_dir()).map(|d| d.to_path_buf())
+    }
+}
+
+fn sanitize_folder_name(name: &str) -> String {
+    let s: String = name
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let s = s.trim().trim_matches('.').to_string();
+    if s.is_empty() {
+        "merna_world".into()
+    } else {
+        s
+    }
+}
+
+fn minecraft_saves_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(".minecraft").join("saves"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support/minecraft/saves"))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".minecraft").join("saves"))
+    }
+}
+
+fn open_folder(path: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer").arg(path).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(path).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
+}

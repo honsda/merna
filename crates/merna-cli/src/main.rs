@@ -1,288 +1,348 @@
-//! `merna` — headless map -> Minecraft Anvil exporter: CLI + tiny HTTP API.
+//! `merna` — streaming map -> Minecraft Java (Anvil) exporter.
 //!
-//! Subcommands:
-//!   merna export  --maps DIR --out DIR [--threads N] [--compression 1..12] [--region X,Z]
-//!                 [--range X1,Z1,X2,Z2] [--force] [--seed N] [--name NAME] [--no-level]
-//!                 [--verify] [--ref DIR] [--json]
-//!   merna verify  --maps DIR --world DIR [--ref DIR] [--json]
-//!   merna bench   --maps DIR [--threads N] [--levels 1,3,6,9] [--verify] [--ref DIR] [--json]
-//!   merna info    --maps DIR [--json]
-//!   merna serve   [--addr 127.0.0.1:7878]
-//!
-//! The HTTP API exposes `GET /health`, `POST /export`, `GET /status`, `POST /cancel`.
+//! A proper `clap` CLI: `export`, `verify`, `bench`, `info`, `serve`, `gui`, `completions`.
+//! `merna --maps DIR --out DIR` is still accepted as shorthand for `merna export`.
 
+mod serve;
+
+use clap::{Args, CommandFactory, Parser, Subcommand};
+use clap_complete::Shell;
+use indicatif::{ProgressBar, ProgressStyle};
 use merna_core::{
-    export, verify, ExportOptions, ExportReport, Progress, VerifyOptions, VerifyReport, VERSION,
+    export, verify, ExportOptions, ExportReport, Progress, SceneMeta, VerifyOptions, VerifyReport,
+    VERSION,
 };
-use serde_json::{json, Value as Json};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use serde_json::json;
+use std::io::IsTerminal;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const HELP: &str = "\
-merna — streaming map -> Minecraft Java (Anvil) exporter
+// ---------------------------------------------------------------------------
+// Command line definition
+// ---------------------------------------------------------------------------
 
-USAGE:
-  merna export  --maps DIR --out DIR [options]
-  merna verify  --maps DIR --world DIR [--ref DIR] [--json]
-  merna bench   --maps DIR [--threads N] [--levels 1,3,6,9] [--json]
-  merna info    --maps DIR [--json]
-  merna serve   [--addr 127.0.0.1:7878]
-
-EXPORT OPTIONS:
-  --maps DIR            maps directory (height/water/materials/biomes.png + meta.js)
-  --out DIR             output world directory (region/*.mca + level.dat)
-  --threads N           worker threads (default: logical cores)
-  --compression 1..12   libdeflate zlib level (default 6)
-  --region X,Z          export only this region (repeatable)
-  --range X1,Z1,X2,Z2   export only regions in this inclusive range
-  --force               re-export regions whose .mca already exists
-  --seed N              world seed for level.dat (default: FNV-1a of scene id)
-  --name NAME           LevelName for level.dat (default: scene id)
-  --level-template FILE custom level.dat template (gzip NBT)
-  --no-level            do not write level.dat
-  --verify              verify the exported world against the maps afterwards
-  --ref DIR             WorldPainter reference world for verify
-  --json                machine-readable output
-
-HTTP API (merna serve):
-  GET  /health          service info
-  POST /export          JSON ExportOptions body -> starts a job, returns {id, state}
-  GET  /status[?id=N]   job progress / result
-  POST /cancel?id=N     request cancellation
-";
-
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Err(e) = run(&args) {
-        eprintln!("merna: {e}");
-        std::process::exit(1);
-    }
+#[derive(Parser, Debug)]
+#[command(
+    name = "merna",
+    version = VERSION,
+    about = "Streaming map -> Minecraft Java (Anvil) exporter",
+    long_about = "merna turns four per-block raster maps (height, water, materials, biomes) plus a small \
+                  scene descriptor into a playable Minecraft Java Edition world (level.dat + region/*.mca).\n\n\
+                  `merna --maps DIR --out DIR` is shorthand for `merna export --maps DIR --out DIR`.",
+    propagate_version = true,
+    arg_required_else_help = true
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
 }
 
-fn run(args: &[String]) -> Result<(), String> {
-    if args.is_empty() {
-        print!("{HELP}");
-        return Ok(());
-    }
-    let cmd = args[0].as_str();
-    let rest = &args[1..];
-    match cmd {
-        "export" => cmd_export(rest),
-        "verify" => cmd_verify(rest),
-        "bench" => cmd_bench(rest),
-        "info" => cmd_info(rest),
-        "serve" => cmd_serve(rest),
-        "help" | "-h" | "--help" => {
-            print!("{HELP}");
-            Ok(())
-        }
-        "version" | "-V" | "--version" => {
-            println!("merna {VERSION}");
-            Ok(())
-        }
-        // Allow `merna --maps DIR --out DIR ...` as shorthand for export.
-        _ if cmd.starts_with("--") => cmd_export(args),
-        other => Err(format!("unknown subcommand {other:?} (try `merna help`)")),
-    }
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Export a scene into a playable Minecraft Java world
+    Export(ExportArgs),
+    /// Verify an exported world against the input maps (and optionally a WorldPainter reference)
+    Verify(VerifyArgs),
+    /// Benchmark export speed / size at several compression levels
+    Bench(BenchArgs),
+    /// Show scene metadata and map dimensions
+    Info(InfoArgs),
+    /// Run the HTTP API server (GET /health, POST /export, GET /status, POST /cancel)
+    Serve(ServeArgs),
+    /// Open the graphical interface (merna-gui)
+    Gui(GuiArgs),
+    /// Print shell completions
+    Completions(CompletionsArgs),
+}
+
+#[derive(Args, Debug)]
+struct ExportArgs {
+    /// Maps directory (height/water/materials/biomes.png + meta.js or meta.json)
+    #[arg(short, long, value_name = "DIR")]
+    maps: PathBuf,
+
+    /// Output world directory (gets region/*.mca and level.dat)
+    #[arg(short, long, value_name = "DIR")]
+    out: PathBuf,
+
+    /// Worker threads (default: all logical CPUs)
+    #[arg(short = 'j', long, value_name = "N")]
+    threads: Option<usize>,
+
+    /// libdeflate zlib compression level
+    #[arg(short, long, value_name = "1..12", default_value_t = 6,
+          value_parser = clap::value_parser!(i32).range(1..=12))]
+    compression: i32,
+
+    /// Export only this region (repeatable, e.g. --region 0,0 --region 1,0)
+    #[arg(long, value_name = "X,Z", value_parser = parse_pair)]
+    region: Vec<(i32, i32)>,
+
+    /// Export only regions in this inclusive range
+    #[arg(long, value_name = "X1,Z1,X2,Z2", value_parser = parse_quad, conflicts_with = "region")]
+    range: Option<((i32, i32), (i32, i32))>,
+
+    /// Re-export regions whose .mca file already exists (otherwise they are skipped, so a rerun resumes)
+    #[arg(short, long)]
+    force: bool,
+
+    /// World seed written to level.dat (default: FNV-1a of the scene id)
+    #[arg(long, value_name = "N", allow_negative_numbers = true)]
+    seed: Option<i64>,
+
+    /// LevelName written to level.dat (default: scene id)
+    #[arg(long, value_name = "NAME")]
+    name: Option<String>,
+
+    /// Custom level.dat template (gzip-compressed NBT)
+    #[arg(long, value_name = "FILE")]
+    level_template: Option<PathBuf>,
+
+    /// Do not write level.dat
+    #[arg(long)]
+    no_level: bool,
+
+    /// Verify the exported world against the maps after exporting
+    #[arg(long)]
+    verify: bool,
+
+    /// WorldPainter reference world to compare against (implies --verify)
+    #[arg(long, value_name = "DIR")]
+    reference: Option<PathBuf>,
+
+    /// Validate the inputs and print what would be exported, without writing anything
+    #[arg(long)]
+    dry_run: bool,
+
+    /// Print the report as JSON (progress is suppressed)
+    #[arg(long)]
+    json: bool,
+
+    /// Suppress the progress bar
+    #[arg(short, long)]
+    quiet: bool,
+}
+
+#[derive(Args, Debug)]
+struct VerifyArgs {
+    /// Maps directory the world was exported from
+    #[arg(short, long, value_name = "DIR")]
+    maps: PathBuf,
+
+    /// World directory to check (contains region/*.mca)
+    #[arg(short, long, value_name = "DIR")]
+    world: PathBuf,
+
+    /// Optional WorldPainter reference world to compare against
+    #[arg(long, value_name = "DIR")]
+    reference: Option<PathBuf>,
+
+    /// Print the report as JSON
+    #[arg(long)]
+    json: bool,
+
+    /// Suppress the progress spinner
+    #[arg(short, long)]
+    quiet: bool,
+}
+
+#[derive(Args, Debug)]
+struct BenchArgs {
+    /// Maps directory to benchmark
+    #[arg(short, long, value_name = "DIR")]
+    maps: PathBuf,
+
+    /// Worker threads (default: all logical CPUs)
+    #[arg(short = 'j', long, value_name = "N")]
+    threads: Option<usize>,
+
+    /// Compression levels to test, comma separated (default: 1,3,6,9)
+    #[arg(long, value_name = "L1,L2,...", value_delimiter = ',')]
+    levels: Option<Vec<i32>>,
+
+    /// Test only this single compression level
+    #[arg(short, long, value_name = "1..12", conflicts_with = "levels")]
+    compression: Option<i32>,
+
+    /// Verify every benchmarked export
+    #[arg(long)]
+    verify: bool,
+
+    /// WorldPainter reference world for --verify
+    #[arg(long, value_name = "DIR")]
+    reference: Option<PathBuf>,
+
+    /// Keep the benchmark output worlds under the temp directory
+    #[arg(long)]
+    keep: bool,
+
+    /// Print results as JSON
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct InfoArgs {
+    /// Maps directory to inspect
+    #[arg(short, long, value_name = "DIR")]
+    maps: PathBuf,
+
+    /// Print the summary as JSON
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct ServeArgs {
+    /// Address to listen on
+    #[arg(long, value_name = "HOST:PORT", default_value = "127.0.0.1:7878")]
+    addr: String,
+}
+
+#[derive(Args, Debug)]
+struct GuiArgs {
+    /// Maps directory to prefill in the GUI
+    #[arg(short, long, value_name = "DIR")]
+    maps: Option<PathBuf>,
+
+    /// Output world directory to prefill in the GUI
+    #[arg(short, long, value_name = "DIR")]
+    out: Option<PathBuf>,
+
+    /// WorldPainter reference world to prefill in the GUI
+    #[arg(long, value_name = "DIR")]
+    reference: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+struct CompletionsArgs {
+    /// Shell to generate completions for
+    #[arg(value_enum)]
+    shell: Shell,
 }
 
 // ---------------------------------------------------------------------------
-// Argument parsing helpers
+// Value parsers
 // ---------------------------------------------------------------------------
 
-struct Flags {
-    values: Vec<(String, String)>,
-    bools: Vec<String>,
-}
-
-impl Flags {
-    fn parse(args: &[String], with_value: &[&str]) -> Result<Flags, String> {
-        let mut values = Vec::new();
-        let mut bools = Vec::new();
-        let mut i = 0usize;
-        while i < args.len() {
-            let a = &args[i];
-            if !a.starts_with("--") {
-                return Err(format!("unexpected argument {a:?}"));
-            }
-            let (key, inline) = match a.split_once('=') {
-                Some((k, v)) => (k.to_string(), Some(v.to_string())),
-                None => (a.clone(), None),
-            };
-            if with_value.contains(&key.as_str()) {
-                let v = match inline {
-                    Some(v) => v,
-                    None => {
-                        i += 1;
-                        args.get(i)
-                            .cloned()
-                            .ok_or_else(|| format!("{key} needs a value"))?
-                    }
-                };
-                values.push((key, v));
-            } else {
-                bools.push(key);
-            }
-            i += 1;
-        }
-        Ok(Flags { values, bools })
-    }
-
-    fn has(&self, key: &str) -> bool {
-        self.bools.iter().any(|b| b == key) || self.values.iter().any(|(k, _)| k == key)
-    }
-
-    fn get(&self, key: &str) -> Option<&str> {
-        self.values
-            .iter()
-            .rev()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.as_str())
-    }
-
-    fn all(&self, key: &str) -> Vec<&str> {
-        self.values
-            .iter()
-            .filter(|(k, _)| k == key)
-            .map(|(_, v)| v.as_str())
-            .collect()
-    }
-
-    fn allowed(&self, known: &[&str]) -> Result<(), String> {
-        for (k, _) in &self.values {
-            if !known.contains(&k.as_str()) {
-                return Err(format!("unknown option {k}"));
-            }
-        }
-        for k in &self.bools {
-            if !known.contains(&k.as_str()) {
-                return Err(format!("unknown option {k}"));
-            }
-        }
-        Ok(())
-    }
-}
-
-fn parse_i32_pair(s: &str, what: &str) -> Result<(i32, i32), String> {
+fn parse_pair(s: &str) -> Result<(i32, i32), String> {
     let parts: Vec<&str> = s.split(',').collect();
     if parts.len() != 2 {
-        return Err(format!("{what}: expected X,Z but got {s:?}"));
+        return Err(format!("expected X,Z but got {s:?}"));
     }
-    let a = parts[0]
-        .trim()
-        .parse::<i32>()
-        .map_err(|_| format!("{what}: bad number {:?}", parts[0]))?;
-    let b = parts[1]
-        .trim()
-        .parse::<i32>()
-        .map_err(|_| format!("{what}: bad number {:?}", parts[1]))?;
+    let a = parts[0].trim().parse::<i32>().map_err(|_| format!("bad number {:?}", parts[0]))?;
+    let b = parts[1].trim().parse::<i32>().map_err(|_| format!("bad number {:?}", parts[1]))?;
     Ok((a, b))
 }
 
-fn parse_i32_quad(s: &str, what: &str) -> Result<((i32, i32), (i32, i32)), String> {
+fn parse_quad(s: &str) -> Result<((i32, i32), (i32, i32)), String> {
     let parts: Vec<&str> = s.split(',').collect();
     if parts.len() != 4 {
-        return Err(format!("{what}: expected X1,Z1,X2,Z2 but got {s:?}"));
+        return Err(format!("expected X1,Z1,X2,Z2 but got {s:?}"));
     }
     let mut n = [0i32; 4];
     for (i, p) in parts.iter().enumerate() {
-        n[i] = p
-            .trim()
-            .parse::<i32>()
-            .map_err(|_| format!("{what}: bad number {:?}", p))?;
+        n[i] = p.trim().parse::<i32>().map_err(|_| format!("bad number {:?}", p))?;
     }
     Ok(((n[0], n[1]), (n[2], n[3])))
 }
 
-fn parse_options(args: &[String]) -> Result<(ExportOptions, Flags), String> {
-    let known = [
-        "--maps",
-        "--out",
-        "--threads",
-        "--compression",
-        "--region",
-        "--range",
-        "--force",
-        "--seed",
-        "--name",
-        "--level-template",
-        "--no-level",
-        "--verify",
-        "--ref",
-        "--json",
-    ];
-    let f = Flags::parse(
-        args,
-        &[
-            "--maps",
-            "--out",
-            "--threads",
-            "--compression",
-            "--region",
-            "--range",
-            "--seed",
-            "--name",
-            "--level-template",
-            "--ref",
-        ],
-    )?;
-    f.allowed(&known)?;
-    let maps = f.get("--maps").ok_or("missing --maps DIR")?;
-    let out = f.get("--out").ok_or("missing --out DIR")?;
-    let mut o = ExportOptions::new(maps, out);
-    if let Some(t) = f.get("--threads") {
-        o.threads = Some(t.parse().map_err(|_| format!("bad --threads {t:?}"))?);
+impl ExportArgs {
+    fn options(&self) -> ExportOptions {
+        let mut o = ExportOptions::new(&self.maps, &self.out);
+        o.threads = self.threads;
+        o.compression = self.compression;
+        o.force = self.force;
+        o.regions = self.region.clone();
+        o.region_range = self.range;
+        o.seed = self.seed;
+        o.level_name = self.name.clone();
+        o.level_template = self.level_template.clone();
+        o.no_level = self.no_level;
+        o
     }
-    if let Some(c) = f.get("--compression") {
-        o.compression = c.parse().map_err(|_| format!("bad --compression {c:?}"))?;
-    }
-    for r in f.all("--region") {
-        o.regions.push(parse_i32_pair(r, "--region")?);
-    }
-    if let Some(r) = f.get("--range") {
-        o.region_range = Some(parse_i32_quad(r, "--range")?);
-    }
-    if let Some(s) = f.get("--seed") {
-        o.seed = Some(s.parse().map_err(|_| format!("bad --seed {s:?}"))?);
-    }
-    if let Some(n) = f.get("--name") {
-        o.level_name = Some(n.to_string());
-    }
-    if let Some(p) = f.get("--level-template") {
-        o.level_template = Some(PathBuf::from(p));
-    }
-    o.force = f.has("--force");
-    o.no_level = f.has("--no-level");
-    Ok((o, f))
 }
 
 // ---------------------------------------------------------------------------
-// export
+// Entry point
 // ---------------------------------------------------------------------------
 
-fn print_progress(p: &Progress) {
-    if p.phase == "done" {
-        return;
+fn main() {
+    let mut argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    // Backwards-compatible shorthand: `merna --maps DIR --out DIR ...` == `merna export ...`.
+    if argv.len() > 1 {
+        let first = argv[1].to_string_lossy().to_string();
+        if first.starts_with('-') && !matches!(first.as_str(), "-h" | "--help" | "-V" | "--version") {
+            argv.insert(1, "export".into());
+        }
     }
-    let pct = if p.regions_total > 0 {
-        p.regions_done as f64 * 100.0 / p.regions_total as f64
-    } else {
-        100.0
+    let cli = Cli::parse_from(argv);
+    let result = match cli.command {
+        Command::Export(a) => cmd_export(a),
+        Command::Verify(a) => cmd_verify(a),
+        Command::Bench(a) => cmd_bench(a),
+        Command::Info(a) => cmd_info(a),
+        Command::Serve(a) => serve::serve(&a.addr),
+        Command::Gui(a) => cmd_gui(a),
+        Command::Completions(a) => cmd_completions(a),
     };
-    eprintln!(
-        "[{:>5.1}%] regions {}/{} ({} skipped)  chunks {}  {:.1} MB  {:.2} s",
-        pct,
+    if let Err(e) = result {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Progress helpers
+// ---------------------------------------------------------------------------
+
+fn progress_bar(quiet: bool) -> Option<ProgressBar> {
+    if quiet || !std::io::stderr().is_terminal() {
+        return None;
+    }
+    let pb = ProgressBar::new(1000);
+    pb.set_style(
+        ProgressStyle::with_template("{spinner:.green} [{bar:32.cyan/blue}] {percent:>3}%  {wide_msg}")
+            .unwrap()
+            .progress_chars("=> "),
+    );
+    Some(pb)
+}
+
+fn spinner(quiet: bool, msg: &'static str) -> Option<ProgressBar> {
+    if quiet || !std::io::stderr().is_terminal() {
+        return None;
+    }
+    let pb = ProgressBar::new_spinner();
+    pb.set_style(ProgressStyle::with_template("{spinner:.green} {wide_msg}").unwrap());
+    pb.enable_steady_tick(Duration::from_millis(100));
+    pb.set_message(msg);
+    Some(pb)
+}
+
+fn progress_pct(p: &Progress) -> f64 {
+    if p.regions_total == 0 {
+        100.0
+    } else {
+        p.regions_done as f64 * 100.0 / p.regions_total as f64
+    }
+}
+
+fn progress_line(p: &Progress) -> String {
+    format!(
+        "regions {}/{} ({} skipped) · chunks {} · {:.1} MB · {:.2} s",
         p.regions_done,
         p.regions_total,
         p.regions_skipped,
         p.chunks_done,
         p.bytes_written as f64 / (1024.0 * 1024.0),
         p.elapsed_ms / 1000.0
-    );
+    )
 }
+
+// ---------------------------------------------------------------------------
+// export
+// ---------------------------------------------------------------------------
 
 fn print_export_report(r: &ExportReport) {
     println!(
@@ -308,28 +368,46 @@ fn print_export_report(r: &ExportReport) {
     );
 }
 
-fn cmd_export(args: &[String]) -> Result<(), String> {
-    let (o, f) = parse_options(args)?;
-    let json_out = f.has("--json");
-    let do_verify = f.has("--verify");
-    let reference = f.get("--ref").map(PathBuf::from);
-    let cb = |p: &Progress| print_progress(p);
-    let progress: Option<&(dyn Fn(&Progress) + Send + Sync)> = if json_out { None } else { Some(&cb) };
-    let report = export(&o, progress, None).map_err(|e| e.to_string())?;
+fn cmd_export(a: ExportArgs) -> Result<(), String> {
+    let opts = a.options();
+    let do_verify = a.verify || a.reference.is_some();
+
+    if a.dry_run {
+        return export_dry_run(&opts, a.json);
+    }
+
+    let pb = progress_bar(a.quiet || a.json);
+    let cb = |p: &Progress| {
+        if let Some(pb) = &pb {
+            pb.set_position((progress_pct(p) * 10.0).min(1000.0) as u64);
+            pb.set_message(progress_line(p));
+        }
+    };
+    let progress: Option<&(dyn Fn(&Progress) + Send + Sync)> =
+        if pb.is_some() { Some(&cb) } else { None };
+    let result = export(&opts, progress, None);
+    if let Some(pb) = &pb {
+        pb.finish_and_clear();
+    }
+    let report = result.map_err(|e| e.to_string())?;
+
     let vrep = if do_verify {
-        Some(
-            verify(&VerifyOptions {
-                maps: o.maps.clone(),
-                world: o.out.clone(),
-                reference: reference.clone(),
-            })
-            .map_err(|e| e.to_string())?,
-        )
+        let sp = spinner(a.quiet || a.json, "verifying exported world…");
+        let r = verify(&VerifyOptions {
+            maps: opts.maps.clone(),
+            world: opts.out.clone(),
+            reference: a.reference.clone(),
+        })
+        .map_err(|e| e.to_string());
+        if let Some(sp) = &sp {
+            sp.finish_and_clear();
+        }
+        Some(r?)
     } else {
         None
     };
 
-    if json_out {
+    if a.json {
         let mut v = serde_json::to_value(&report).map_err(|e| e.to_string())?;
         if let Some(vr) = &vrep {
             v["verify"] = serde_json::to_value(vr).map_err(|e| e.to_string())?;
@@ -345,6 +423,102 @@ fn cmd_export(args: &[String]) -> Result<(), String> {
         if !vr.ok {
             return Err("verification failed".into());
         }
+    }
+    Ok(())
+}
+
+/// `--dry-run`: validate the maps and print the export plan without writing anything.
+fn export_dry_run(o: &ExportOptions, json_out: bool) -> Result<(), String> {
+    let meta = SceneMeta::load(&o.maps).map_err(|e| e.to_string())?;
+    let mut dims: Option<(u32, u32)> = None;
+    for name in ["height.png", "water.png", "materials.png", "biomes.png"] {
+        let p = o.maps.join(name);
+        let r = merna_core::png::RowReader::open(&p).map_err(|e| e.to_string())?;
+        let d = (r.width(), r.height());
+        if let Some(prev) = dims {
+            if prev != d {
+                return Err(format!(
+                    "{name} is {}x{} but height.png is {}x{}",
+                    d.0, d.1, prev.0, prev.1
+                ));
+            }
+        } else {
+            dims = Some(d);
+        }
+    }
+    let (w, h) = dims.ok_or("no maps found")?;
+    let nrgx = w.div_ceil(512) as usize;
+    let nrgz = h.div_ceil(512) as usize;
+    let ncx = w.div_ceil(16) as usize;
+    let ncz = h.div_ceil(16) as usize;
+    let (regions, chunks, skipped) = if !o.regions.is_empty() || o.region_range.is_some() {
+        let mut planned = Vec::new();
+        for rz in 0..nrgz as i32 {
+            for rx in 0..nrgx as i32 {
+                let hit = o.regions.contains(&(rx, rz))
+                    || o.region_range.map_or(false, |((x1, z1), (x2, z2))| {
+                        rx >= x1.min(x2) && rx <= x1.max(x2) && rz >= z1.min(z2) && rz <= z1.max(z2)
+                    });
+                if hit {
+                    planned.push((rx, rz));
+                }
+            }
+        }
+        let skipped = planned
+            .iter()
+            .filter(|(rx, rz)| !o.force && merna_core::region_path(&o.out, *rx, *rz).is_file())
+            .count();
+        let chunks: usize = planned
+            .iter()
+            .map(|&(rx, rz)| {
+                let cx0 = (rx as usize * 32).min(ncx);
+                let cx1 = ((rx as usize + 1) * 32).min(ncx);
+                let cz0 = (rz as usize * 32).min(ncz);
+                let cz1 = ((rz as usize + 1) * 32).min(ncz);
+                (cx1 - cx0) * (cz1 - cz0)
+            })
+            .sum();
+        (planned.len(), chunks, skipped)
+    } else {
+        let skipped = (0..nrgz as i32)
+            .flat_map(|rz| (0..nrgx as i32).map(move |rx| (rx, rz)))
+            .filter(|(rx, rz)| !o.force && merna_core::region_path(&o.out, *rx, *rz).is_file())
+            .count();
+        (nrgx * nrgz, ncx * ncz, skipped)
+    };
+    let plan = json!({
+        "dry_run": true,
+        "scene": meta.id,
+        "width": w,
+        "height": h,
+        "chunks": chunks,
+        "regions": regions,
+        "regions_skipped": skipped,
+        "out": o.out.display().to_string(),
+        "threads": o.threads.unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0)),
+        "compression": o.compression,
+        "force": o.force,
+    });
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?);
+    } else {
+        println!(
+            "dry run: {}  {}x{} blocks  {} chunks in {} region(s) ({} already exist{})",
+            meta.id,
+            w,
+            h,
+            chunks,
+            regions,
+            skipped,
+            if skipped > 0 && !o.force { ", would be skipped" } else { "" }
+        );
+        println!(
+            "  out: {}  threads: {}  compression: {}",
+            o.out.display(),
+            plan["threads"],
+            o.compression
+        );
+        println!("  nothing was written (--dry-run)");
     }
     Ok(())
 }
@@ -396,23 +570,20 @@ fn print_verify_report(r: &VerifyReport) {
     println!("  elapsed: {:.0} ms", r.elapsed_ms);
 }
 
-fn cmd_verify(args: &[String]) -> Result<(), String> {
-    let known = ["--maps", "--world", "--ref", "--json"];
-    let f = Flags::parse(args, &["--maps", "--world", "--ref"])?;
-    f.allowed(&known)?;
-    let maps = f.get("--maps").ok_or("missing --maps DIR")?;
-    let world = f.get("--world").ok_or("missing --world DIR")?;
+fn cmd_verify(a: VerifyArgs) -> Result<(), String> {
     let opts = VerifyOptions {
-        maps: PathBuf::from(maps),
-        world: PathBuf::from(world),
-        reference: f.get("--ref").map(PathBuf::from),
+        maps: a.maps,
+        world: a.world,
+        reference: a.reference,
     };
-    let rep = verify(&opts).map_err(|e| e.to_string())?;
-    if f.has("--json") {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
-        );
+    let sp = spinner(a.quiet || a.json, "verifying world against maps…");
+    let result = verify(&opts);
+    if let Some(sp) = &sp {
+        sp.finish_and_clear();
+    }
+    let rep = result.map_err(|e| e.to_string())?;
+    if a.json {
+        println!("{}", serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?);
     } else {
         print_verify_report(&rep);
     }
@@ -426,55 +597,43 @@ fn cmd_verify(args: &[String]) -> Result<(), String> {
 // bench
 // ---------------------------------------------------------------------------
 
-fn cmd_bench(args: &[String]) -> Result<(), String> {
-    let known = [
-        "--maps", "--threads", "--levels", "--compression", "--verify", "--ref", "--json", "--keep",
-    ];
-    let f = Flags::parse(args, &["--maps", "--threads", "--levels", "--compression", "--ref"])?;
-    f.allowed(&known)?;
-    let maps = PathBuf::from(f.get("--maps").ok_or("missing --maps DIR")?);
-    let threads: Option<usize> = match f.get("--threads") {
-        Some(t) => Some(t.parse().map_err(|_| format!("bad --threads {t:?}"))?),
-        None => None,
+fn cmd_bench(a: BenchArgs) -> Result<(), String> {
+    let levels: Vec<i32> = match (&a.levels, a.compression) {
+        (Some(l), _) => l.clone(),
+        (None, Some(c)) => vec![c],
+        (None, None) => vec![1, 3, 6, 9],
     };
-    let levels: Vec<i32> = match f.get("--levels") {
-        Some(s) => s
-            .split(',')
-            .map(|x| x.trim().parse::<i32>().map_err(|_| format!("bad level {x:?}")))
-            .collect::<Result<_, _>>()?,
-        None => match f.get("--compression") {
-            Some(c) => vec![c.parse().map_err(|_| format!("bad --compression {c:?}"))?],
-            None => vec![1, 3, 6, 9],
-        },
-    };
-    let json_out = f.has("--json");
-    let do_verify = f.has("--verify");
-    let reference = f.get("--ref").map(PathBuf::from);
-    let keep = f.has("--keep");
+    if levels.is_empty() {
+        return Err("no compression levels given".into());
+    }
+    for &l in &levels {
+        if !(1..=12).contains(&l) {
+            return Err(format!("compression level {l} out of range (1..=12)"));
+        }
+    }
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let base = std::env::temp_dir().join(format!("merna-bench-{stamp}"));
-    let logical = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(0);
+    let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0);
+    let threads_used = a.threads.unwrap_or(logical);
 
-    let mut results: Vec<Json> = Vec::new();
+    let mut results: Vec<serde_json::Value> = Vec::new();
     let mut failed = false;
     for &level in &levels {
         let out = base.join(format!("l{level}"));
-        let mut o = ExportOptions::new(&maps, &out);
-        o.threads = threads;
+        let mut o = ExportOptions::new(&a.maps, &out);
+        o.threads = a.threads;
         o.compression = level;
         o.force = true;
         let report = export(&o, None, None).map_err(|e| e.to_string())?;
         let mut entry = serde_json::to_value(&report).map_err(|e| e.to_string())?;
-        if do_verify {
+        if a.verify {
             let vr = verify(&VerifyOptions {
-                maps: maps.clone(),
+                maps: a.maps.clone(),
                 world: out.clone(),
-                reference: reference.clone(),
+                reference: a.reference.clone(),
             })
             .map_err(|e| e.to_string())?;
             if !vr.ok {
@@ -492,60 +651,43 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             }
         }
         results.push(entry);
-        if !keep {
+        if !a.keep {
             let _ = std::fs::remove_dir_all(&out);
         }
     }
-    if !keep {
+    if !a.keep {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    if json_out {
+    if a.json {
         let v = json!({
-            "scene": results.first().and_then(|r| r.get("scene")).cloned().unwrap_or(Json::Null),
-            "map_width": results.first().and_then(|r| r.get("map_width")).cloned().unwrap_or(Json::Null),
-            "map_height": results.first().and_then(|r| r.get("map_height")).cloned().unwrap_or(Json::Null),
             "logical_cpus": logical,
-            "threads": results.first().and_then(|r| r.get("threads")).cloned().unwrap_or(Json::Null),
-            "runs": results,
+            "threads": threads_used,
+            "scene": a.maps.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+            "results": results,
         });
         println!("{}", serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?);
     } else {
         println!(
-            "logical CPUs: {}  threads: {}",
+            "scene: {}   logical CPUs: {}   threads: {}",
+            a.maps.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
             logical,
-            threads.map(|t| t.to_string()).unwrap_or_else(|| "auto".into())
+            threads_used
         );
         println!(
-            "{:<6} {:>10} {:>12} {:>10} {:>10}",
-            "level", "ms", "chunks/s", "MB", "chunks"
+            "{:>5}  {:>9}  {:>10}  {:>8}  {:>7}  {:>6}",
+            "level", "core ms", "chunks/s", "MB", "chunks", "verify"
         );
         for r in &results {
-            let ms = r["elapsed_ms"].as_f64().unwrap_or(0.0);
-            let chunks = r["chunks"].as_u64().unwrap_or(0);
-            let bytes = r["bytes_written"].as_u64().unwrap_or(0);
-            let cps = r["chunks_per_sec"].as_f64().unwrap_or(0.0);
             println!(
-                "{:<6} {:>10.0} {:>12.0} {:>10.2} {:>10}",
+                "{:>5}  {:>9.1}  {:>10.0}  {:>8.2}  {:>7}  {:>6}",
                 r["compression"].as_i64().unwrap_or(0),
-                ms,
-                cps,
-                bytes as f64 / (1024.0 * 1024.0),
-                chunks,
+                r["elapsed_ms"].as_f64().unwrap_or(0.0),
+                r["chunks_per_sec"].as_f64().unwrap_or(0.0),
+                r["bytes_written"].as_u64().unwrap_or(0) as f64 / (1024.0 * 1024.0),
+                r["chunks"].as_u64().unwrap_or(0),
+                r.get("verify_ok").and_then(|v| v.as_bool()).map(|b| if b { "ok" } else { "FAILED" }).unwrap_or("-"),
             );
-            if do_verify {
-                println!(
-                    "       verify_ok={} block_mismatches={} ref_ok={} (top_h={}, top_b={}, mesa_skipped={}, water={}, biome={})",
-                    r["verify_ok"],
-                    r["block_mismatches"],
-                    r.get("ref_ok").map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
-                    r.get("ref_top_height_mismatches").map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
-                    r.get("ref_top_block_mismatches").map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
-                    r.get("ref_mesa_strata_skipped").map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
-                    r.get("ref_water_top_mismatches").map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
-                    r.get("ref_biome_cell_mismatches").map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
-                );
-            }
         }
     }
     if failed {
@@ -558,33 +700,35 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
 // info
 // ---------------------------------------------------------------------------
 
-fn cmd_info(args: &[String]) -> Result<(), String> {
-    let f = Flags::parse(args, &["--maps"])?;
-    f.allowed(&["--maps", "--json"])?;
-    let dir = PathBuf::from(f.get("--maps").ok_or("missing --maps DIR")?);
-    let meta = merna_core::SceneMeta::load(&dir).map_err(|e| e.to_string())?;
+fn cmd_info(a: InfoArgs) -> Result<(), String> {
+    let meta = SceneMeta::load(&a.maps).map_err(|e| e.to_string())?;
     let mut files = Vec::new();
     for name in ["height.png", "water.png", "materials.png", "biomes.png"] {
-        let p = dir.join(name);
+        let p = a.maps.join(name);
         let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
         let dims = merna_core::png::RowReader::open(&p)
             .map(|r| (r.width(), r.height()))
             .unwrap_or((0, 0));
         files.push(json!({"name": name, "bytes": size, "width": dims.0, "height": dims.1}));
     }
+    let (w, h) = (meta.width, meta.height);
+    let chunks = w.div_ceil(16) as u64 * h.div_ceil(16) as u64;
+    let regions = w.div_ceil(512) as u64 * h.div_ceil(512) as u64;
     let v = json!({
         "id": meta.id,
         "title": meta.title,
-        "width": meta.width,
-        "height": meta.height,
+        "width": w,
+        "height": h,
         "hoff": meta.hoff,
         "hmin": meta.hmin,
         "hmax": meta.hmax,
         "terrain": meta.terrain,
         "biomes": meta.biomes,
+        "chunks": chunks,
+        "regions": regions,
         "files": files,
     });
-    if f.has("--json") {
+    if a.json {
         println!("{}", serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?);
     } else {
         println!("scene: {} ({})", meta.id, meta.title);
@@ -592,6 +736,7 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
             "  size: {}x{}  hoff: {}  hmin: {}  hmax: {}",
             meta.width, meta.height, meta.hoff, meta.hmin, meta.hmax
         );
+        println!("  chunks: {chunks}   regions: {regions}");
         println!("  terrain: {}", meta.terrain.join(", "));
         let bs: Vec<String> = meta
             .biomes
@@ -613,240 +758,48 @@ fn cmd_info(args: &[String]) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
-// HTTP API
+// gui / completions
 // ---------------------------------------------------------------------------
 
-#[derive(Clone)]
-struct Job {
-    id: u64,
-    state: String,
-    opts: ExportOptions,
-    progress: Progress,
-    report: Option<ExportReport>,
-    error: Option<String>,
-    cancel: merna_core::CancelToken,
-}
-
-type Jobs = Arc<Mutex<Vec<Job>>>;
-
-fn job_json(j: &Job) -> Json {
-    json!({
-        "id": j.id,
-        "state": j.state,
-        "scene": j.opts.maps.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
-        "maps": j.opts.maps,
-        "out": j.opts.out,
-        "progress": j.progress,
-        "report": j.report,
-        "error": j.error,
-    })
-}
-
-fn cmd_serve(args: &[String]) -> Result<(), String> {
-    let f = Flags::parse(args, &["--addr"])?;
-    f.allowed(&["--addr"])?;
-    let addr = f.get("--addr").unwrap_or("127.0.0.1:7878");
-    let listener = TcpListener::bind(addr).map_err(|e| format!("cannot bind {addr}: {e}"))?;
-    let local = listener
-        .local_addr()
-        .map(|a| a.to_string())
-        .unwrap_or_else(|_| addr.to_string());
-    eprintln!("merna {VERSION} API listening on http://{local}");
-    eprintln!("  GET  /health   POST /export   GET /status[?id=N]   POST /cancel?id=N");
-
-    let jobs: Jobs = Arc::new(Mutex::new(Vec::new()));
-    let next_id = Arc::new(Mutex::new(1u64));
-
-    for stream in listener.incoming() {
-        let stream = match stream {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("accept error: {e}");
-                continue;
-            }
-        };
-        let jobs = jobs.clone();
-        let next_id = next_id.clone();
-        std::thread::spawn(move || {
-            if let Err(e) = handle_conn(stream, jobs, next_id) {
-                eprintln!("connection error: {e}");
-            }
-        });
+fn cmd_gui(a: GuiArgs) -> Result<(), String> {
+    let exe_name = if cfg!(windows) { "merna-gui.exe" } else { "merna-gui" };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(cur) = std::env::current_exe() {
+        if let Some(dir) = cur.parent() {
+            candidates.push(dir.join(exe_name));
+        }
     }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            candidates.push(dir.join(exe_name));
+        }
+    }
+    let exe = candidates.into_iter().find(|p| p.is_file()).ok_or_else(|| {
+        format!(
+            "{exe_name} was not found next to this executable or on PATH. Build it with `cargo build --release` \
+             (or install it with `cargo install --path crates/merna-gui`)."
+        )
+    })?;
+    let mut cmd = std::process::Command::new(&exe);
+    if let Some(m) = &a.maps {
+        cmd.arg("--maps").arg(m);
+    }
+    if let Some(o) = &a.out {
+        cmd.arg("--out").arg(o);
+    }
+    if let Some(r) = &a.reference {
+        cmd.arg("--reference").arg(r);
+    }
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("cannot start {}: {e}", exe.display()))?;
+    println!("started {} (pid {})", exe.display(), child.id());
     Ok(())
 }
 
-fn handle_conn(mut stream: TcpStream, jobs: Jobs, next_id: Arc<Mutex<u64>>) -> Result<(), String> {
-    let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
-    let mut line = String::new();
-    if reader.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
-        return Ok(());
-    }
-    let parts: Vec<&str> = line.split_whitespace().collect();
-    if parts.len() < 2 {
-        return respond(&mut stream, 400, &json!({"error": "bad request line"}));
-    }
-    let method = parts[0].to_uppercase();
-    let target = parts[1].to_string();
-    let (path, query) = match target.split_once('?') {
-        Some((p, q)) => (p, q),
-        None => (target.as_str(), ""),
-    };
-    let mut content_len = 0usize;
-    loop {
-        line.clear();
-        let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
-        if n == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse().unwrap_or(0);
-            }
-        }
-    }
-    let mut body = vec![0u8; content_len];
-    if content_len > 0 {
-        reader.read_exact(&mut body).map_err(|e| e.to_string())?;
-    }
-
-    match (method.as_str(), path) {
-        ("GET", "/health") => respond(
-            &mut stream,
-            200,
-            &json!({
-                "ok": true,
-                "service": "merna",
-                "version": VERSION,
-                "endpoints": ["GET /health", "POST /export", "GET /status", "POST /cancel"],
-            }),
-        ),
-        ("POST", "/export") => {
-            let opts: ExportOptions = match serde_json::from_slice(&body) {
-                Ok(o) => o,
-                Err(e) => return respond(&mut stream, 400, &json!({"error": format!("invalid JSON options: {e}")})),
-            };
-            if !opts.maps.is_dir() {
-                return respond(
-                    &mut stream,
-                    400,
-                    &json!({"error": format!("maps directory not found: {}", opts.maps.display())}),
-                );
-            }
-            let id = {
-                let mut n = next_id.lock().map_err(|e| e.to_string())?;
-                let id = *n;
-                *n += 1;
-                id
-            };
-            let cancel = merna_core::CancelToken::new();
-            let job = Job {
-                id,
-                state: "running".into(),
-                opts: opts.clone(),
-                progress: Progress {
-                    phase: "queued",
-                    ..Default::default()
-                },
-                report: None,
-                error: None,
-                cancel: cancel.clone(),
-            };
-            jobs.lock().map_err(|e| e.to_string())?.push(job);
-
-            let jobs2 = jobs.clone();
-            std::thread::spawn(move || {
-                let jobs_cb = jobs2.clone();
-                let cb = move |p: &Progress| {
-                    if let Ok(mut list) = jobs_cb.lock() {
-                        if let Some(j) = list.iter_mut().find(|j| j.id == id) {
-                            j.progress = p.clone();
-                        }
-                    }
-                };
-                let res = export(&opts, Some(&cb), Some(&cancel));
-                if let Ok(mut list) = jobs2.lock() {
-                    if let Some(j) = list.iter_mut().find(|j| j.id == id) {
-                        match res {
-                            Ok(rep) => {
-                                j.state = "done".into();
-                                j.report = Some(rep);
-                            }
-                            Err(e) => {
-                                let msg = e.to_string();
-                                j.state = if msg == "cancelled" { "cancelled".into() } else { "error".into() };
-                                j.error = Some(msg);
-                            }
-                        }
-                    }
-                }
-            });
-
-            respond(
-                &mut stream,
-                202,
-                &json!({"id": id, "state": "running", "status_url": format!("/status?id={id}")}),
-            )
-        }
-        ("GET", "/status") => {
-            let id = query_param(query, "id").and_then(|s| s.parse::<u64>().ok());
-            let list = jobs.lock().map_err(|e| e.to_string())?;
-            match id {
-                Some(id) => match list.iter().find(|j| j.id == id) {
-                    Some(j) => respond(&mut stream, 200, &job_json(j)),
-                    None => respond(&mut stream, 404, &json!({"error": format!("no job {id}")})),
-                },
-                None => {
-                    let arr: Vec<Json> = list.iter().map(job_json).collect();
-                    respond(&mut stream, 200, &json!({"jobs": arr}))
-                }
-            }
-        }
-        ("POST", "/cancel") => {
-            let id = query_param(query, "id").and_then(|s| s.parse::<u64>().ok());
-            let mut list = jobs.lock().map_err(|e| e.to_string())?;
-            let Some(id) = id else {
-                return respond(&mut stream, 400, &json!({"error": "missing ?id=N"}));
-            };
-            match list.iter_mut().find(|j| j.id == id) {
-                Some(j) => {
-                    j.cancel.cancel();
-                    respond(&mut stream, 200, &json!({"id": id, "state": j.state, "cancel_requested": true}))
-                }
-                None => respond(&mut stream, 404, &json!({"error": format!("no job {id}")})),
-            }
-        }
-        _ => respond(&mut stream, 404, &json!({"error": "not found"})),
-    }
-}
-
-fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
-    for kv in query.split('&') {
-        if let Some((k, v)) = kv.split_once('=') {
-            if k == key {
-                return Some(v);
-            }
-        }
-    }
-    None
-}
-
-fn respond(stream: &mut TcpStream, status: u16, body: &Json) -> Result<(), String> {
-    let reason = match status {
-        200 => "OK",
-        202 => "Accepted",
-        400 => "Bad Request",
-        404 => "Not Found",
-        500 => "Internal Server Error",
-        _ => "OK",
-    };
-    let text = serde_json::to_string_pretty(body).unwrap_or_else(|_| "{}".into());
-    let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
-        text.len()
-    );
-    stream.write_all(head.as_bytes()).map_err(|e| e.to_string())?;
-    stream.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
-    stream.flush().map_err(|e| e.to_string())?;
+fn cmd_completions(a: CompletionsArgs) -> Result<(), String> {
+    let mut cmd = Cli::command();
+    let name = cmd.get_name().to_string();
+    clap_complete::generate(a.shell, &mut cmd, name, &mut std::io::stdout());
     Ok(())
 }

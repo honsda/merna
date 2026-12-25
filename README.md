@@ -13,10 +13,10 @@ reference comparison) is documented separately in
 [`docs/case-nhdplus-hr.md`](docs/case-nhdplus-hr.md).
 
 > **Status: implemented, verified, benchmarked.** `merna-core` (library), `merna-cli` (`export`,
-> `verify`, `bench`, `info`, `serve`) and the HTTP API work. Verified block-for-block against the input
-> maps on synthetic arbitrary-size scenes and on all seven case scenes, and against WorldPainter
-> reference worlds for the case scenes. See [Verification](#verification) and
-> [Performance](#performance-reference-run).
+> `verify`, `bench`, `info`, `serve`, `gui`, `completions`) and the HTTP API work, plus a native
+> desktop GUI (`merna-gui`). Verified block-for-block against the input maps on synthetic
+> arbitrary-size scenes and on all seven case scenes, and against WorldPainter reference worlds for
+> the case scenes. See [Verification](#verification) and [Performance](#performance-reference-run).
 
 Docs:
 
@@ -34,13 +34,47 @@ cd C:\Users\asus\Desktop\na\merna
 cargo build --release
 ```
 
-The binary is `target\release\merna.exe` (on Linux/macOS: `target/release/merna`). It has no runtime
-dependencies. From here there are three ways to run it:
+That produces two executables in `target\release\` (on Linux/macOS without `.exe`):
 
-**1. Export a world from the command line**
+- `merna.exe` — the command line tool and HTTP API;
+- `merna-gui.exe` — the desktop GUI.
+
+Install both onto your `PATH` (so `merna` and `merna-gui` work from any folder) with:
 
 ```powershell
-.\target\release\merna.exe export --maps C:\path\to\scene --out C:\path\to\world --force
+cargo install --path crates\merna-cli --force
+cargo install --path crates\merna-gui --force
+```
+
+From here there are four ways to run it:
+
+**1. The GUI (desktop window)**
+
+```powershell
+merna-gui
+# or prefill paths:
+merna-gui --maps C:\path\to\scene --out C:\path\to\world
+# or via the CLI (finds merna-gui next to merna.exe or on PATH):
+merna gui --maps C:\path\to\scene --out C:\path\to\world
+```
+
+![merna-gui after an export and reference verification](docs/gui.png)
+
+Pick a maps folder (type it, **Browse…**, or drop a folder on the window) — the scene summary and a
+shaded preview of the terrain load immediately. Choose the output world folder (or click
+**Minecraft saves** to export straight into `%APPDATA%\.minecraft\saves\<scene>`), set threads,
+compression, seed, level name and an optional WorldPainter reference world, then press
+**Export world**. The bottom bar shows the live progress (`regions 18/64 · 18432 chunks · 72.1 MB`)
+with **Cancel** (stops after the current region), then the export report and — when **Verify after
+export** is ticked or a reference is set — the verification result. **Verify only** checks an
+existing world. **Open folder** opens the output in Explorer.
+
+![merna-gui during a 4096x4096 export](docs/gui-progress.png)
+
+**2. Export a world from the command line**
+
+```powershell
+merna export --maps C:\path\to\scene --out C:\path\to\world --force
 ```
 
 `--maps` is a directory with `height.png`, `water.png`, `materials.png`, `biomes.png` and `meta.js`
@@ -48,10 +82,10 @@ dependencies. From here there are three ways to run it:
 the result, copy the output directory into your Minecraft saves folder (e.g.
 `%APPDATA%\.minecraft\saves\<name>`) and open it in Minecraft Java Edition 1.18.2+.
 
-**2. Start the HTTP API server**
+**3. The HTTP API server**
 
 ```powershell
-.\target\release\merna.exe serve --addr 127.0.0.1:7878
+merna serve --addr 127.0.0.1:7878
 ```
 
 Then from another terminal:
@@ -63,47 +97,56 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:7878/export -ContentType ap
 Invoke-RestMethod "http://127.0.0.1:7878/status?id=1"
 ```
 
-**3. Use it as a Rust library**
+**4. As a Rust library**
 
 Add `merna-core = { path = "../merna-core" }` and call `merna_core::export` / `verify` (see
 [Library](#library)).
 
-Other entry points: `merna.exe help` (all flags), `merna.exe info --maps DIR` (scene summary),
-`merna.exe verify --maps DIR --world DIR` (check an exported world), `merna.exe bench --maps DIR`
-(benchmark). `cargo run --release -- export ...` works too if you prefer not to call the binary path.
-
 ## CLI
 
+Built with `clap`; every subcommand has `--help` (examples: `merna export --help`,
+`merna verify --help`). `merna` with no arguments prints the command overview.
+
 ```text
-merna export  --maps DIR --out DIR [options]
-merna verify  --maps DIR --world DIR [--ref DIR] [--json]
-merna bench   --maps DIR [--threads N] [--levels 1,3,6,9] [--verify] [--ref DIR] [--json]
-merna info    --maps DIR [--json]
-merna serve   [--addr 127.0.0.1:7878]
+merna export       --maps DIR --out DIR [options]      Export a scene into a playable world
+merna verify       --maps DIR --world DIR [--ref DIR]  Check an exported world
+merna bench        --maps DIR [--levels 1,3,6,9]       Benchmark compression levels
+merna info         --maps DIR                          Show scene metadata and map dimensions
+merna serve        [--addr 127.0.0.1:7878]             Run the HTTP API server
+merna gui          [--maps DIR] [--out DIR]            Open the desktop GUI
+merna completions  <shell>                             Print shell completions (bash, zsh, fish, powershell, elvish)
 merna help | version
 ```
 
-`export` options:
+`export` options (`--help` shows the same list):
 
 | flag | meaning |
 |---|---|
-| `--maps DIR` | maps directory (`height.png`, `water.png`, `materials.png`, `biomes.png`, `meta.js`/`meta.json`) |
-| `--out DIR` | output world directory (`region/*.mca` + `level.dat`) |
-| `--threads N` | worker threads (default: all logical CPUs) |
-| `--compression 1..12` | libdeflate zlib level (default 6) |
+| `-m, --maps DIR` | maps directory (`height.png`, `water.png`, `materials.png`, `biomes.png`, `meta.js`/`meta.json`) |
+| `-o, --out DIR` | output world directory (`region/*.mca` + `level.dat`) |
+| `-j, --threads N` | worker threads (default: all logical CPUs) |
+| `-c, --compression 1..12` | libdeflate zlib level (default 6) |
 | `--region X,Z` | export only this region (repeatable) |
 | `--range X1,Z1,X2,Z2` | export only regions in this inclusive range |
-| `--force` | re-export regions whose `.mca` already exists (otherwise they are skipped, so a rerun resumes) |
+| `-f, --force` | re-export regions whose `.mca` already exists (otherwise they are skipped, so a rerun resumes) |
 | `--seed N` | world seed for `level.dat` (default: FNV-1a of the scene id) |
 | `--name NAME` | `LevelName` (default: scene id) |
 | `--level-template FILE` | custom `level.dat` template (gzip NBT) |
 | `--no-level` | do not write `level.dat` |
-| `--verify` / `--ref DIR` | verify after export, optionally against a WorldPainter reference world |
-| `--json` | machine-readable output |
+| `--verify` / `--reference DIR` | verify after export, optionally against a WorldPainter reference world |
+| `--dry-run` | validate the inputs and print the export plan without writing anything |
+| `--json` | machine-readable output (progress suppressed) |
+| `-q, --quiet` | suppress the progress bar |
 
-Bare flags (`merna --maps ... --out ...`) are accepted as shorthand for `export`. Output directories
-are partitioned by region (512 × 512 blocks): only regions that intersect the map are written, so a
-non-square or non-aligned map produces only the regions/chunks it needs.
+- On a terminal, `export` shows a progress bar (regions, chunks, MB, elapsed) and `verify` a spinner;
+  when piped or redirected the bar is omitted automatically. `--json` gives a single JSON document
+  on stdout (export report, with a `verify` object when requested).
+- `merna --maps DIR --out DIR ...` is still accepted as shorthand for `merna export ...`.
+- `merna verify` exits non-zero when verification fails; `export --verify` does the same.
+- `merna completions powershell` (or `bash`, `zsh`, `fish`, `elvish`) prints a completion script.
+- `merna bench` prints `logical CPUs`, `threads` and a table (level, core ms, chunks/s, MB, verify).
+- Output directories are partitioned by region (512 × 512 blocks): only regions that intersect the
+  map are written, so a non-square or non-aligned map produces only the regions/chunks it needs.
 
 ## HTTP API
 
@@ -305,7 +348,7 @@ WorldPainter's startup and single-threaded region dominate), ~50× less wall clo
 ## Repository
 
 - Remote: <https://github.com/honsda/merna>
-- Workspace: `crates/merna-core` (library), `crates/merna-cli` (binary + HTTP API)
+- Workspace: `crates/merna-core` (library), `crates/merna-cli` (CLI + HTTP API), `crates/merna-gui` (egui/eframe desktop GUI)
 - Reference implementation for comparison: <https://github.com/Captain-Chaos/WorldPainter> (GPL-3.0;
   analyzed at commit `8e3329a`, version 2.27.2-SNAPSHOT — analysis only, no code copied; mesa/Perlin
   arithmetic was ported from the published algorithm and verified against the installed jars as an
