@@ -161,14 +161,26 @@ pub(crate) fn push_quad_uv(
 ) {
     let mut pts = [Pos2::ZERO; 4];
     let mut depth = 0.0;
+    let (mut min_x, mut max_x) = (f32::MAX, f32::MIN);
+    let (mut min_y, mut max_y) = (f32::MAX, f32::MIN);
     for (i, v) in corners.iter().enumerate() {
         match basis.project(*v, rect) {
             Some((sp, z)) => {
                 pts[i] = sp;
                 depth += z;
+                min_x = min_x.min(sp.x);
+                max_x = max_x.max(sp.x);
+                min_y = min_y.min(sp.y);
+                max_y = max_y.max(sp.y);
             }
             None => return, // partially behind the camera: drop the cell rather than wrap it
         }
+    }
+    // Screen-space culling: drop a quad that lies entirely past one edge of the viewport. The
+    // four "all on one side" tests keep a huge quad that surrounds the viewport from being
+    // dropped (the camera-inside-a-block case).
+    if max_x < rect.left() || min_x > rect.right() || max_y < rect.top() || min_y > rect.bottom() {
+        return;
     }
     quads.push(Quad {
         depth: depth * 0.25,
@@ -772,10 +784,42 @@ mod tests {
         Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(800.0, 600.0))
     }
 
+    /// Zoomed out so every test world fits inside the viewport (screen-space culling would
+    /// otherwise trim the near edge, changing the face counts these tests assert).
+    fn test_cam() -> Camera3d {
+        Camera3d {
+            dist: 4.0,
+            ..Camera3d::default()
+        }
+    }
+
+    #[test]
+    fn culls_quads_past_a_viewport_edge() {
+        let basis = Basis::new(&Camera3d::default());
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 400.0));
+        let corners = |cx: f32| {
+            [
+                V3::new(cx - 0.5, -0.5, -0.5),
+                V3::new(cx + 0.5, -0.5, -0.5),
+                V3::new(cx + 0.5, 0.5, -0.5),
+                V3::new(cx - 0.5, 0.5, -0.5),
+            ]
+        };
+        // Far along -x: in front of the default camera but far past the right edge.
+        let mut far = Vec::new();
+        push_quad(&mut far, &basis, rect, corners(-400.0), Color32::WHITE);
+        assert!(far.is_empty(), "off-screen quad should be culled");
+
+        // At the centre it stays.
+        let mut near = Vec::new();
+        push_quad(&mut near, &basis, rect, corners(0.0), Color32::WHITE);
+        assert_eq!(near.len(), 1, "centre quad should be kept");
+    }
+
     #[test]
     fn flat_world_projects_to_visible_quads() {
         let w = WorldMap::new_flat("t", "Test", 64, 48, 64, 0, 0);
-        let mut quads = build_quads(&w, &Camera3d::default(), view_rect());
+        let mut quads = build_quads(&w, &test_cam(), view_rect());
         assert!(!quads.is_empty(), "expected a non-empty terrain mesh");
         assert!(quads.iter().all(|q| q.depth > 0.0));
         // A flat 64x48 world keeps one cell per block: one top quad each, no walls or water.
@@ -797,7 +841,7 @@ mod tests {
                 w.heights[i] = 70.0;
             }
         }
-        let quads = build_quads(&w, &Camera3d::default(), view_rect());
+        let quads = build_quads(&w, &test_cam(), view_rect());
         // 1024 blocks / 256 samples = 4-block cells -> 256x256 ground quads, plus water.
         assert!(quads.len() > 256 * 256);
         assert!(quads.len() <= 2 * 256 * 256);
@@ -808,7 +852,7 @@ mod tests {
         // Equal neighbours mean the side walls are hidden: a flat world is exactly one quad per
         // cell, so hidden-face culling costs nothing on flat terrain.
         let w = WorldMap::new_flat("t", "Test", 64, 48, 64, 0, 0);
-        let quads = build_quads(&w, &Camera3d::default(), view_rect());
+        let quads = build_quads(&w, &test_cam(), view_rect());
         assert_eq!(quads.len(), 64 * 48);
     }
 
@@ -817,12 +861,12 @@ mod tests {
         let mut w = WorldMap::new_flat("t", "Test", 64, 48, 64, 0, 0);
         let i = w.index(10, 10);
         w.heights[i] = 74.0;
-        let quads = build_quads(&w, &Camera3d::default(), view_rect());
+        let quads = build_quads(&w, &test_cam(), view_rect());
         // Four exposed walls, but the default camera sees just the +x and -z pair.
         assert_eq!(quads.len(), 64 * 48 + 2);
 
         // Turning the camera around reveals the opposite pair and still hides the near ones.
-        let mut cam = Camera3d::default();
+        let mut cam = test_cam();
         cam.yaw += std::f32::consts::PI;
         let quads = build_quads(&w, &cam, view_rect());
         assert_eq!(quads.len(), 64 * 48 + 2);
@@ -833,7 +877,7 @@ mod tests {
         let mut w = WorldMap::new_flat("t", "Test", 64, 48, 64, 0, 0);
         let i = w.index(20, 20);
         w.tree[i] = 1; // oak
-        let quads = build_quads(&w, &Camera3d::default(), view_rect());
+        let quads = build_quads(&w, &test_cam(), view_rect());
         // Trunk: two visible sides. Lower canopy: two sides and a top. Upper canopy: two sides
         // and a top. (Faces turned away from the camera are culled.)
         assert_eq!(quads.len(), 64 * 48 + 8);
@@ -872,7 +916,7 @@ mod tests {
             z: 10,
             offset: 0,
         });
-        let quads = build_quads(&w, &Camera3d::default(), view_rect());
+        let quads = build_quads(&w, &test_cam(), view_rect());
         // Top plus the two sides facing the default camera; the back sides are culled.
         assert_eq!(quads.len(), 64 * 48 + 3);
 
@@ -881,7 +925,7 @@ mod tests {
         w.schematics.push(block_model("pine", "tree"));
         let i = w.index(20, 20);
         w.tree[i] = 5;
-        let quads = build_quads(&w, &Camera3d::default(), view_rect());
+        let quads = build_quads(&w, &test_cam(), view_rect());
         assert_eq!(quads.len(), 64 * 48 + 3);
 
         // The same code pointing at a structure model is ignored: only `kind = "tree"` models
@@ -890,7 +934,7 @@ mod tests {
         w.schematics.push(block_model("hut", "structure"));
         let i = w.index(20, 20);
         w.tree[i] = 5;
-        let quads = build_quads(&w, &Camera3d::default(), view_rect());
+        let quads = build_quads(&w, &test_cam(), view_rect());
         assert_eq!(quads.len(), 64 * 48);
     }
 
@@ -931,7 +975,7 @@ mod tests {
             z: 10,
             offset: 0,
         });
-        let quads = build_quads(&w, &Camera3d::default(), view_rect());
+        let quads = build_quads(&w, &test_cam(), view_rect());
         assert_eq!(quads.len(), 64 * 48 + 5);
     }
 

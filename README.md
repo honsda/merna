@@ -718,12 +718,14 @@ or drop a folder containing `height.png` on the window) and paint it:
 **Model review** — a separate tab with a rotatable, textured 3D view of an imported structure or tree
 (`.schem`, `.nbt`, `.schematic` or `.litematic`; use **Open model...** or drop the file on the tab).
 It uses the viewer's looser size limits, so a build far larger than the 256-block stamping cap can be
-inspected (very large models are drawn at reduced detail, shown in the overlay). **Pack zip...** or
-**Pack folder...** loads a Minecraft resource pack; block faces are textured from
+inspected (very large models are drawn at reduced detail, shown in the overlay). It uses your installed
+vanilla Minecraft textures automatically (**Use vanilla** reloads them, or **Pack zip...** /
+**Pack folder...** for a resource pack): block faces are textured from
 `assets/minecraft/textures/block`, with `_top` textures for logs and a material fallback for
 stairs/slabs/walls. **Textures** switches between the pack and averaged colours, and blocks the pack
-does not cover keep the editor's flat colours. Drag to orbit, wheel or pinch to zoom, double-click or
-`R` resets the camera.
+does not cover keep the editor's flat colours. Faces are hidden-face culled when the model loads,
+backface culled while drawing, and off-screen quads are culled each frame (the overlay shows how many
+faces survive). Drag to orbit, wheel or pinch to zoom, double-click or `R` resets the camera.
 
 **Export a maps folder** — the classic front end for an existing scene: pick a maps folder (type it,
 **Browse…**, or drop it on the window) and the scene summary and shaded preview load immediately.

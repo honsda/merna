@@ -230,6 +230,17 @@ impl Editor {
         self.pack_error = None;
     }
 
+    /// Load the installed vanilla client textures (not shipped with merna).
+    pub fn begin_vanilla(&mut self) {
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::textures::load_vanilla());
+        });
+        self.pack_source = None;
+        self.pack_rx = Some(rx);
+        self.pack_error = None;
+    }
+
     /// Pick a pack zip or folder with a file dialog.
     pub fn pick_pack(&mut self, zip: bool) {
         let dialog = rfd::FileDialog::new().set_title(if zip {
@@ -1724,6 +1735,13 @@ fn editor_world_ui(ui: &mut egui::Ui, ed: &mut Editor, actions: &mut Vec<Act>) {
             .clicked()
         {
             ed.pick_pack(false);
+        }
+        if ui
+            .button("Use vanilla")
+            .on_hover_text("Tint imported blocks from your installed Minecraft client textures")
+            .clicked()
+        {
+            ed.begin_vanilla();
         }
         if ed.pack.is_some() && ui.button("Unload pack").clicked() {
             ed.unload_pack();

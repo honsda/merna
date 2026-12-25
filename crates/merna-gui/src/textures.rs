@@ -14,7 +14,7 @@ use egui::{Color32, ColorImage, Pos2, Rect};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Which texture a voxel face uses.
 #[derive(Clone, Copy)]
@@ -220,7 +220,7 @@ pub fn load_pack(path: &Path) -> Result<TexturePack, String> {
     let mut files: HashMap<String, Vec<u8>> = HashMap::new();
     let is_zip = path
         .extension()
-        .map(|e| e.eq_ignore_ascii_case("zip"))
+        .map(|e| e.eq_ignore_ascii_case("zip") || e.eq_ignore_ascii_case("jar"))
         .unwrap_or(false);
     if is_zip {
         let f = std::fs::File::open(path)
@@ -272,7 +272,9 @@ pub fn load_pack(path: &Path) -> Result<TexturePack, String> {
     let mut max_dim = 16usize;
     for (stem, bytes) in files {
         if let Some((w, h, rgba)) = decode_png_rgba(&bytes) {
-            max_dim = max_dim.max(w.max(h).min(64));
+            // Size tiles from the frame width, so an animated vertical strip (e.g. water,
+            // 16x512) does not blow the atlas up to 64 px tiles.
+            max_dim = max_dim.max(w.min(64));
             decoded.push((stem, w, h, rgba));
         }
     }
@@ -330,6 +332,121 @@ pub fn load_pack(path: &Path) -> Result<TexturePack, String> {
         by_name,
         avg_by_slot,
         cache: RefCell::new(HashMap::new()),
+    })
+}
+
+/// Load the user's vanilla Minecraft block textures from the newest installed client jar.
+///
+/// Looks for `%APPDATA%\.minecraft` (Windows), `~/.minecraft` (Linux) or
+/// `~/Library/Application Support/minecraft` (macOS), then opens the newest release version jar
+/// whose `assets/minecraft/textures/block` folder has PNGs. Returns a pack named
+/// `vanilla <version>` so the UI can show where the textures came from.
+pub fn load_vanilla() -> Result<TexturePack, String> {
+    let root = minecraft_dir()
+        .ok_or_else(|| "no Minecraft folder found; load a resource pack instead".to_string())?;
+    load_vanilla_from(&root)
+}
+
+/// `load_vanilla` against an explicit Minecraft folder (also used by the tests).
+pub fn load_vanilla_from(root: &Path) -> Result<TexturePack, String> {
+    let jars = vanilla_jars(root);
+    if jars.is_empty() {
+        return Err("no release Minecraft version jars found; load a resource pack instead".into());
+    }
+    let mut last = String::new();
+    for jar in jars {
+        if !jar_has_block_textures(&jar) {
+            continue;
+        }
+        match load_pack(&jar) {
+            Ok(mut pack) => {
+                pack.name = format!("vanilla {}", pack.name);
+                return Ok(pack);
+            }
+            Err(e) => last = e,
+        }
+    }
+    if last.is_empty() {
+        Err("no Minecraft client jar with vanilla block textures found".into())
+    } else {
+        Err(last)
+    }
+}
+
+/// The platform Minecraft folder, if it exists.
+fn minecraft_dir() -> Option<PathBuf> {
+    let candidates = [
+        std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join(".minecraft")),
+        std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".minecraft")),
+        std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join(".minecraft")),
+        std::env::var_os("HOME")
+            .map(|p| PathBuf::from(p).join("Library/Application Support/minecraft")),
+    ];
+    candidates.into_iter().flatten().find(|p| p.is_dir())
+}
+
+/// Release version jars under `<root>/versions`, newest first. Snapshots and modded loaders are
+/// skipped, since their jars are not plain vanilla.
+fn vanilla_jars(root: &Path) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(root.join("versions")) else {
+        return Vec::new();
+    };
+    let mut found: Vec<((u32, u32, u32), PathBuf)> = Vec::new();
+    for entry in rd.flatten() {
+        if !entry.path().is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let lower = name.to_ascii_lowercase();
+        if [
+            "snapshot",
+            "pre",
+            "rc",
+            "forge",
+            "fabric",
+            "quilt",
+            "optifine",
+            "liteloader",
+            "neoforge",
+        ]
+        .iter()
+        .any(|k| lower.contains(k))
+        {
+            continue;
+        }
+        let Some(key) = version_key(&name) else {
+            continue;
+        };
+        let jar = entry.path().join(format!("{name}.jar"));
+        if jar.is_file() {
+            found.push((key, jar));
+        }
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.into_iter().map(|(_, jar)| jar).collect()
+}
+
+/// `1.21.11` -> `(1, 21, 11)`, `26.3` -> `(26, 3, 0)`; `None` for a non-numeric name.
+fn version_key(name: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = name.split('.').map(|p| p.parse::<u32>().ok());
+    let a = parts.next()??;
+    let b = parts.next().unwrap_or(Some(0))?;
+    let c = parts.next().unwrap_or(Some(0))?;
+    Some((a, b, c))
+}
+
+/// True if the jar has at least one `textures/block/*.png` entry.
+fn jar_has_block_textures(path: &Path) -> bool {
+    let Ok(f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(mut zip) = zip::ZipArchive::new(f) else {
+        return false;
+    };
+    (0..zip.len()).any(|i| {
+        zip.by_index(i)
+            .map(|e| block_texture_stem(e.name()).is_some())
+            .unwrap_or(false)
     })
 }
 
@@ -517,5 +634,40 @@ mod tests {
         assert_ne!(stone.side, u32::MAX);
         assert_eq!(stone.avg, [120, 120, 120]);
         let _ = std::fs::remove_file(&path);
+    }
+
+    fn version_jar(root: &Path, version: &str, rgba: [u8; 4]) {
+        let dir = root.join("versions").join(version);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = std::fs::File::create(dir.join(format!("{version}.jar"))).unwrap();
+        let mut zw = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default();
+        zw.start_file("assets/minecraft/textures/block/stone.png", opts)
+            .unwrap();
+        zw.write_all(&png_bytes(rgba)).unwrap();
+        zw.finish().unwrap();
+    }
+
+    #[test]
+    fn versions_sort_numerically_and_skip_snapshots() {
+        assert!(version_key("26.3") > version_key("1.21.11"));
+        assert!(version_key("1.21.11") > version_key("1.21.5"));
+        assert_eq!(version_key("1.7.10"), Some((1, 7, 10)));
+        assert_eq!(version_key("snapshot"), None);
+    }
+
+    #[test]
+    fn loads_vanilla_from_the_newest_release_jar() {
+        let root = std::env::temp_dir().join(format!("merna_mc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        version_jar(&root, "1.20.1", [10, 20, 30, 255]);
+        version_jar(&root, "1.21.11", [200, 120, 60, 255]);
+        // A newer snapshot must be ignored even though it sorts higher.
+        version_jar(&root, "26.4-snapshot-10", [1, 2, 3, 255]);
+
+        let pack = load_vanilla_from(&root).unwrap();
+        assert_eq!(pack.name, "vanilla 1.21.11");
+        assert_eq!(pack.face("minecraft:stone").avg, [200, 120, 60]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

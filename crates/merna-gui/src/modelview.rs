@@ -125,6 +125,10 @@ pub struct ModelViewer {
     pack_rx: Option<Receiver<Result<TexturePack, String>>>,
     pub pack_error: Option<String>,
     pub pack_source: Option<PathBuf>,
+    /// Try the installed vanilla client jar once, on first use of the tab.
+    vanilla_tried: bool,
+    /// Show a vanilla-loading failure (set only for a manual "Use vanilla", not the auto try).
+    vanilla_report: bool,
     atlas: Option<egui::TextureHandle>,
     face_tex: Vec<FaceTex>,
     pub show_textures: bool,
@@ -143,6 +147,8 @@ impl Default for ModelViewer {
             pack_rx: None,
             pack_error: None,
             pack_source: None,
+            vanilla_tried: false,
+            vanilla_report: false,
             atlas: None,
             face_tex: Vec::new(),
             show_textures: true,
@@ -175,6 +181,19 @@ impl ModelViewer {
         self.pack_source = Some(path);
         self.pack_rx = Some(rx);
         self.pack_error = None;
+        self.vanilla_report = false;
+    }
+
+    /// Load the installed vanilla client textures (they are not shipped with merna).
+    fn begin_vanilla(&mut self, report: bool) {
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(textures::load_vanilla());
+        });
+        self.pack_source = None;
+        self.pack_rx = Some(rx);
+        self.pack_error = None;
+        self.vanilla_report = report;
     }
 
     fn pick_model(&mut self) {
@@ -208,6 +227,12 @@ impl ModelViewer {
 
     /// Drain the background loaders and upload a freshly decoded pack as a nearest-sampled atlas.
     fn poll(&mut self, ctx: &egui::Context) {
+        // Vanilla textures are the default: try the installed client jar once, when this tab is
+        // first drawn. If none is found, the flat colours stay and no error is shown.
+        if !self.vanilla_tried && self.pack.is_none() && self.pack_rx.is_none() {
+            self.vanilla_tried = true;
+            self.begin_vanilla(false);
+        }
         if let Some(rx) = self.model_rx.take() {
             match rx.try_recv() {
                 Ok(Ok(m)) => {
@@ -233,9 +258,15 @@ impl ModelViewer {
                     ));
                     self.pack = Some(pack);
                     self.pack_error = None;
+                    self.vanilla_report = false;
                     self.rebuild_faces();
                 }
-                Ok(Err(e)) => self.pack_error = Some(e),
+                Ok(Err(e)) => {
+                    if self.vanilla_report || self.pack_source.is_some() {
+                        self.pack_error = Some(e);
+                    }
+                    self.vanilla_report = false;
+                }
                 Err(TryRecvError::Empty) => self.pack_rx = Some(rx),
                 Err(TryRecvError::Disconnected) => {
                     self.pack_error = Some("the pack loader stopped unexpectedly".into())
@@ -279,6 +310,13 @@ impl ModelViewer {
             if ui.button("Pack folder...").clicked() {
                 self.pick_pack_dir();
             }
+            if ui
+                .button("Use vanilla")
+                .on_hover_text("Use the block textures from your installed Minecraft client")
+                .clicked()
+            {
+                self.begin_vanilla(true);
+            }
             ui.add_enabled(
                 self.pack.is_some(),
                 egui::Checkbox::new(&mut self.show_textures, "Textures"),
@@ -291,6 +329,14 @@ impl ModelViewer {
                 self.rebuild_faces();
             }
         });
+
+        if self.pack_rx.is_some() && self.model.is_some() {
+            ui.label(
+                RichText::new("Loading textures...")
+                    .small()
+                    .color(crate::MUTED),
+            );
+        }
 
         if let Some(m) = &self.model {
             ui.horizontal_wrapped(|ui| {
@@ -513,6 +559,7 @@ impl ModelViewer {
             );
         }
 
+        let drawn = flat.len() + textured.len();
         if !flat.is_empty() {
             painter.add(Shape::mesh(view3d::mesh_from(
                 &mut flat,
@@ -523,7 +570,7 @@ impl ModelViewer {
             painter.add(Shape::mesh(view3d::mesh_from(&mut textured, id)));
         }
 
-        overlay(&painter, rect, m);
+        overlay(&painter, rect, m, drawn);
     }
 }
 
@@ -541,7 +588,7 @@ fn flat_face(name: &str) -> FaceTex {
     }
 }
 
-fn overlay(p: &egui::Painter, rect: Rect, m: &RenderModel) {
+fn overlay(p: &egui::Painter, rect: Rect, m: &RenderModel, drawn: usize) {
     p.text(
         rect.left_top() + Vec2::new(10.0, 8.0),
         Align2::LEFT_TOP,
@@ -553,7 +600,8 @@ fn overlay(p: &egui::Painter, rect: Rect, m: &RenderModel) {
         rect.left_top() + Vec2::new(10.0, 26.0),
         Align2::LEFT_TOP,
         format!(
-            "{} faces - drag to orbit - wheel zooms - double-click or R resets",
+            "{} of {} faces after culling - drag to orbit - wheel zooms - double-click or R resets",
+            drawn,
             m.faces.len()
         ),
         FontId::proportional(11.0),
