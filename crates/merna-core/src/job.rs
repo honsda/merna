@@ -6,9 +6,10 @@
 use crate::chunk::{build_chunk_nbt, ChunkColumns, ChunkScratch};
 use crate::level::{patch_level_dat, LevelPatch, DEFAULT_LEVEL_TEMPLATE};
 use crate::meta::SceneMeta;
+use crate::palette::Palette;
 use crate::png::RowReader;
 use crate::region::write_region;
-use crate::terrain::{layer_depth, majority_biome_id, mesa_offset, BiomeTable, MAT_MESA};
+use crate::terrain::{majority_biome_id, mesa_offset, BiomeTable, MAT_MESA};
 use crate::MernaError;
 use libdeflater::{CompressionError, CompressionLvl, Compressor};
 use rayon::prelude::*;
@@ -48,9 +49,12 @@ pub struct ExportOptions {
     /// World seed written to `level.dat` (default: derived from the scene id).
     #[serde(default)]
     pub seed: Option<i64>,
-    /// Level name written to `level.dat` (default: scene id).
+    /// Level name written to `level.dat` (default: the scene title, else the scene id).
     #[serde(default)]
     pub level_name: Option<String>,
+    /// Spawn point `(x, y, z)`; overrides `meta.spawn` and the automatic pick.
+    #[serde(default)]
+    pub spawn: Option<(i32, i32, i32)>,
     /// Custom `level.dat` template (default: the bundled verified 1.18 template).
     #[serde(default)]
     pub level_template: Option<PathBuf>,
@@ -71,6 +75,7 @@ impl ExportOptions {
             region_range: None,
             seed: None,
             level_name: None,
+            spawn: None,
             level_template: None,
             no_level: false,
         }
@@ -203,6 +208,7 @@ fn fill_columns(
     band: &Band,
     hoff: i32,
     biomes: &BiomeTable,
+    pal: &Palette,
 ) {
     let width = band.width as usize;
     let biome_n = biomes.len().max(1);
@@ -227,7 +233,7 @@ fn fill_columns(
             cols.mat[ci] = mat;
             // Per-column terrain profile, computed from the *clamped* world coordinates so
             // padding columns in a partial edge chunk exactly replicate the edge pixel.
-            cols.depth[ci] = layer_depth(mat, wx as i32, wz, h) as i8;
+            cols.depth[ci] = pal.layer_depth(mat, wx as i32, wz, h) as i8;
             cols.mesa_off[ci] = if mat == MAT_MESA {
                 mesa_offset(wx as i32, wz)
             } else {
@@ -261,6 +267,7 @@ fn build_region(
     band: &Band,
     meta: &SceneMeta,
     biomes: &BiomeTable,
+    pal: &Palette,
     threads: usize,
     level: i32,
     now_secs: u32,
@@ -292,8 +299,8 @@ fn build_region(
             let mut w = Worker::new(level);
             let mut out = Vec::with_capacity(slice.len());
             for &(li, cx, cz) in slice {
-                fill_columns(&mut w.cols, cx, cz, band, hoff, biomes);
-                build_chunk_nbt(cx, cz, &w.cols, biomes, &mut w.cscratch, &mut w.nbt);
+                fill_columns(&mut w.cols, cx, cz, band, hoff, biomes, pal);
+                build_chunk_nbt(cx, cz, &w.cols, biomes, pal, &mut w.cscratch, &mut w.nbt);
                 let raw_len = w.nbt.len() as u64;
                 let clen = w.compress();
                 out.push((li, w.comp[..clen].to_vec(), raw_len));
@@ -310,7 +317,8 @@ fn build_region(
             chunks.push((li, payload));
         }
     }
-    let bytes = write_region(&region_path(out, rx, rz), &chunks, now_secs).map_err(MernaError::msg)?;
+    let bytes =
+        write_region(&region_path(out, rx, rz), &chunks, now_secs).map_err(MernaError::msg)?;
     let payload_total: u64 = chunks.iter().map(|(_, p)| p.len() as u64).sum();
     Ok((chunks.len(), bytes, raw_total, payload_total))
 }
@@ -349,10 +357,12 @@ pub fn export(
     }
 
     let biomes = BiomeTable::from_meta(&meta);
-    let threads = opts
-        .threads
-        .filter(|&t| t > 0)
-        .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4));
+    let pal = Palette::from_meta(&meta).map_err(MernaError::msg)?;
+    let threads = opts.threads.filter(|&t| t > 0).unwrap_or_else(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+    });
     let nrx = ((width + 511) / 512) as i32;
     let nrz = ((height + 511) / 512) as i32;
 
@@ -382,7 +392,17 @@ pub fn export(
     let seed = opts
         .seed
         .unwrap_or_else(|| (fnv1a64(meta.id.as_bytes()) & 0x0000_FFFF_FFFF_FFFF) as i64);
-    let level_name = opts.level_name.clone().unwrap_or_else(|| meta.id.clone());
+    // Prefer the scene's human-readable title for the world name; fall back to the id.
+    let level_name = opts.level_name.clone().unwrap_or_else(|| {
+        if meta.title.trim().is_empty() {
+            meta.id.clone()
+        } else {
+            meta.title.trim().to_string()
+        }
+    });
+    // `meta.spawn` (written by `merna build` from `[scene] spawn`) pins the spawn
+    // point; an explicit option still wins.
+    let spawn_override = opts.spawn.or_else(|| meta_spawn(&meta));
 
     let mut report = ExportReport {
         scene: meta.id.clone(),
@@ -414,7 +434,15 @@ pub fn export(
     let now_secs = (now_ms / 1000) as u32;
 
     let any_planned = planned.iter().any(|&p| p);
-    let mut spawn: Option<(i32, i32, i32)> = None;
+    // A pinned spawn (`meta.spawn` or the option) is `(x, y, z)`; `y <= 0` asks for
+    // the surface height at that column.
+    let mut spawn: Option<(i32, i32, i32)> = spawn_override.map(|(x, y, z)| {
+        (
+            x.clamp(0, width as i32 - 1),
+            y,
+            z.clamp(0, height as i32 - 1),
+        )
+    });
 
     if any_planned {
         let pool = rayon::ThreadPoolBuilder::new()
@@ -456,8 +484,15 @@ pub fn export(
                 }
             }
 
-            if spawn.is_none() && center_row >= row0 && center_row < row0 + rows {
-                spawn = Some(find_spawn(&band, (center_row - row0) as usize, meta.hoff));
+            let want_row = spawn.map(|s| s.2).unwrap_or(center_row as i32);
+            let needs_pick = spawn.map(|s| s.1 <= 0).unwrap_or(true);
+            if needs_pick && want_row >= row0 as i32 && want_row < (row0 + rows) as i32 {
+                spawn = Some(find_spawn(
+                    &band,
+                    (want_row - row0 as i32) as usize,
+                    meta.hoff,
+                    spawn.map(|s| s.0),
+                ));
             }
 
             for rx in 0..nrx {
@@ -476,6 +511,7 @@ pub fn export(
                         &band,
                         &meta,
                         &biomes,
+                        &pal,
                         threads,
                         opts.compression,
                         now_secs,
@@ -532,8 +568,9 @@ pub fn export(
                 },
             )
             .map_err(MernaError::msg)?;
-            fs::write(&level_path, &gz)
-                .map_err(|e| MernaError::msg(format!("cannot write {}: {e}", level_path.display())))?;
+            fs::write(&level_path, &gz).map_err(|e| {
+                MernaError::msg(format!("cannot write {}: {e}", level_path.display()))
+            })?;
             report.level_dat = true;
         }
     }
@@ -559,10 +596,29 @@ pub fn export(
     Ok(report)
 }
 
-fn find_spawn(band: &Band, row_idx: usize, hoff: i32) -> (i32, i32, i32) {
+/// Pick a spawn on the given row: nearest dry column to `at` (or the map centre), one block above
+/// the surface.
+/// `meta.spawn` (`{x, y, z}` or `[x, y, z]`), written by `merna build` from `[scene] spawn`.
+/// A missing `y` means "use the surface".
+fn meta_spawn(meta: &SceneMeta) -> Option<(i32, i32, i32)> {
+    let v = meta.extra.get("spawn")?;
+    let get = |k: &str, i: usize| -> Option<i32> {
+        match v {
+            serde_json::Value::Object(o) => o.get(k).and_then(|n| n.as_i64()).map(|n| n as i32),
+            serde_json::Value::Array(a) => a.get(i).and_then(|n| n.as_i64()).map(|n| n as i32),
+            _ => None,
+        }
+    };
+    match (get("x", 0), get("z", 2)) {
+        (Some(x), Some(z)) => Some((x, get("y", 1).unwrap_or(0), z)),
+        _ => None,
+    }
+}
+
+fn find_spawn(band: &Band, row_idx: usize, hoff: i32, at: Option<i32>) -> (i32, i32, i32) {
     let width = band.width as i32;
     let row = row_idx * band.width as usize;
-    let cx = width / 2;
+    let cx = at.map(|x| x.clamp(0, width - 1)).unwrap_or(width / 2);
     for d in 0..=width / 2 {
         for &x in &[cx + d, cx - d] {
             if x < 0 || x >= width {
@@ -577,7 +633,11 @@ fn find_spawn(band: &Band, row_idx: usize, hoff: i32) -> (i32, i32, i32) {
         }
     }
     let i = row + cx as usize;
-    (cx, band.h[i] as i32 - hoff + 1, band.row0 as i32 + row_idx as i32)
+    (
+        cx,
+        band.h[i] as i32 - hoff + 1,
+        band.row0 as i32 + row_idx as i32,
+    )
 }
 
 /// FNV-1a 64-bit (used for the default seed derived from the scene id).

@@ -42,6 +42,8 @@ struct Cli {
 enum Command {
     /// Export a scene into a playable Minecraft Java world
     Export(ExportArgs),
+    /// Build the four maps from a declarative scene descriptor (scene.toml)
+    Build(BuildArgs),
     /// Verify an exported world against the input maps (and optionally a WorldPainter reference)
     Verify(VerifyArgs),
     /// Benchmark export speed / size at several compression levels
@@ -91,9 +93,14 @@ struct ExportArgs {
     #[arg(long, value_name = "N", allow_negative_numbers = true)]
     seed: Option<i64>,
 
-    /// LevelName written to level.dat (default: scene id)
+    /// LevelName written to level.dat (default: the scene title, else the scene id)
     #[arg(long, value_name = "NAME")]
     name: Option<String>,
+
+    /// Spawn point `X,Z` (default: `meta.spawn`, else a dry column on the middle row).
+    /// The surface height is picked automatically.
+    #[arg(long, value_name = "X,Z", value_parser = parse_pair)]
+    spawn: Option<(i32, i32)>,
 
     /// Custom level.dat template (gzip-compressed NBT)
     #[arg(long, value_name = "FILE")]
@@ -122,6 +129,37 @@ struct ExportArgs {
     /// Suppress the progress bar
     #[arg(short, long)]
     quiet: bool,
+}
+
+#[derive(Args, Debug)]
+struct BuildArgs {
+    /// Scene descriptor (scene.toml)
+    #[arg(value_name = "SCENE")]
+    scene: PathBuf,
+
+    /// Maps output directory (default: <descriptor dir>/<scene id>)
+    #[arg(short, long, value_name = "DIR")]
+    out: Option<PathBuf>,
+
+    /// Overwrite an existing build (the four PNGs and meta.json)
+    #[arg(short, long)]
+    force: bool,
+
+    /// Also export the built maps into this world directory
+    #[arg(short, long, value_name = "DIR")]
+    world: Option<PathBuf>,
+
+    /// Verify the exported world (requires --world)
+    #[arg(long)]
+    verify: bool,
+
+    /// Suppress progress lines
+    #[arg(short, long)]
+    quiet: bool,
+
+    /// Print the report as JSON (progress is suppressed)
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args, Debug)]
@@ -231,8 +269,14 @@ fn parse_pair(s: &str) -> Result<(i32, i32), String> {
     if parts.len() != 2 {
         return Err(format!("expected X,Z but got {s:?}"));
     }
-    let a = parts[0].trim().parse::<i32>().map_err(|_| format!("bad number {:?}", parts[0]))?;
-    let b = parts[1].trim().parse::<i32>().map_err(|_| format!("bad number {:?}", parts[1]))?;
+    let a = parts[0]
+        .trim()
+        .parse::<i32>()
+        .map_err(|_| format!("bad number {:?}", parts[0]))?;
+    let b = parts[1]
+        .trim()
+        .parse::<i32>()
+        .map_err(|_| format!("bad number {:?}", parts[1]))?;
     Ok((a, b))
 }
 
@@ -243,7 +287,10 @@ fn parse_quad(s: &str) -> Result<((i32, i32), (i32, i32)), String> {
     }
     let mut n = [0i32; 4];
     for (i, p) in parts.iter().enumerate() {
-        n[i] = p.trim().parse::<i32>().map_err(|_| format!("bad number {:?}", p))?;
+        n[i] = p
+            .trim()
+            .parse::<i32>()
+            .map_err(|_| format!("bad number {:?}", p))?;
     }
     Ok(((n[0], n[1]), (n[2], n[3])))
 }
@@ -258,6 +305,7 @@ impl ExportArgs {
         o.region_range = self.range;
         o.seed = self.seed;
         o.level_name = self.name.clone();
+        o.spawn = self.spawn.map(|(x, z)| (x, 0, z));
         o.level_template = self.level_template.clone();
         o.no_level = self.no_level;
         o
@@ -287,13 +335,15 @@ fn main() {
     // Backwards-compatible shorthand: `merna --maps DIR --out DIR ...` == `merna export ...`.
     if argv.len() > 1 {
         let first = argv[1].to_string_lossy().to_string();
-        if first.starts_with('-') && !matches!(first.as_str(), "-h" | "--help" | "-V" | "--version") {
+        if first.starts_with('-') && !matches!(first.as_str(), "-h" | "--help" | "-V" | "--version")
+        {
             argv.insert(1, "export".into());
         }
     }
     let cli = Cli::parse_from(argv);
     let result = match cli.command {
         Command::Export(a) => cmd_export(a),
+        Command::Build(a) => cmd_build(a),
         Command::Verify(a) => cmd_verify(a),
         Command::Bench(a) => cmd_bench(a),
         Command::Info(a) => cmd_info(a),
@@ -346,9 +396,11 @@ fn progress_bar(quiet: bool) -> Option<ProgressBar> {
     }
     let pb = ProgressBar::new(1000);
     pb.set_style(
-        ProgressStyle::with_template("{spinner:.green} [{bar:32.cyan/blue}] {percent:>3}%  {wide_msg}")
-            .unwrap()
-            .progress_chars("=> "),
+        ProgressStyle::with_template(
+            "{spinner:.green} [{bar:32.cyan/blue}] {percent:>3}%  {wide_msg}",
+        )
+        .unwrap()
+        .progress_chars("=> "),
     );
     Some(pb)
 }
@@ -402,7 +454,11 @@ fn print_export_report(r: &ExportReport) {
     println!(
         "  world: {}  (level.dat: {})  spawn: ({}, {}, {})  seed: {}  threads: {}  compression: {}",
         r.out,
-        if r.level_dat { "written" } else { "not written" },
+        if r.level_dat {
+            "written"
+        } else {
+            "not written"
+        },
         r.spawn.0,
         r.spawn.1,
         r.spawn.2,
@@ -466,7 +522,10 @@ fn cmd_export(a: ExportArgs) -> Result<(), String> {
         if let Some(vr) = &vrep {
             v["verify"] = serde_json::to_value(vr).map_err(|e| e.to_string())?;
         }
-        println!("{}", serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?
+        );
     } else {
         print_export_report(&report);
         if let Some(vr) = &vrep {
@@ -479,6 +538,127 @@ fn cmd_export(a: ExportArgs) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// build
+// ---------------------------------------------------------------------------
+
+fn cmd_build(a: BuildArgs) -> Result<(), String> {
+    if a.verify && a.world.is_none() {
+        return Err("build: --verify needs --world DIR".into());
+    }
+    let scene = merna_build::SceneFile::load(&a.scene)?;
+    let out = a.out.clone().unwrap_or_else(|| {
+        a.scene
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .join(&scene.scene.id)
+    });
+    let opts = merna_build::BuildOptions {
+        out: out.clone(),
+        force: a.force,
+        quiet: a.quiet || a.json,
+        base: PathBuf::new(),
+    };
+    let report = merna_build::build_scene(&scene, &opts)?;
+
+    let vrep = if let Some(world) = &a.world {
+        let eopts = ExportOptions::new(&out, world);
+        let pb = progress_bar(a.quiet || a.json);
+        let cb = |p: &Progress| {
+            if let Some(pb) = &pb {
+                pb.set_position((progress_pct(p) * 10.0).min(1000.0) as u64);
+                pb.set_message(progress_line(p));
+            }
+        };
+        let progress: Option<&(dyn Fn(&Progress) + Send + Sync)> =
+            if pb.is_some() { Some(&cb) } else { None };
+        let result = export(&eopts, progress, None);
+        if let Some(pb) = &pb {
+            pb.finish_and_clear();
+        }
+        let exp = result.map_err(|e| e.to_string())?;
+        if a.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "build": report,
+                    "export": exp,
+                }))
+                .map_err(|e| e.to_string())?
+            );
+        } else {
+            println!("maps:  {}", out.display());
+            print_build_report(&report);
+            print_export_report(&exp);
+        }
+        if a.verify {
+            let sp = spinner(a.quiet || a.json, "verifying exported world…");
+            let r = verify(&VerifyOptions {
+                maps: out.clone(),
+                world: world.clone(),
+                reference: None,
+            })
+            .map_err(|e| e.to_string());
+            if let Some(sp) = &sp {
+                sp.finish_and_clear();
+            }
+            let vr = r?;
+            if !a.json {
+                print_verify_report(&vr);
+            }
+            Some(vr)
+        } else {
+            None
+        }
+    } else {
+        if a.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+            );
+        } else {
+            println!("maps:  {}", out.display());
+            print_build_report(&report);
+        }
+        None
+    };
+    if let Some(vr) = &vrep {
+        if !vr.ok {
+            return Err("verification failed".into());
+        }
+    }
+    Ok(())
+}
+
+fn print_build_report(r: &merna_build::BuildReport) {
+    println!(
+        "built {} in {} band(s): {}x{} blocks, height {}..{} (hoff {}), water {}..{}, {} water cells, {} nodata cells",
+        r.title.is_empty().then(|| r.id.clone()).unwrap_or_else(|| r.title.clone()),
+        r.bands,
+        r.width,
+        r.height,
+        r.hmin,
+        r.hmax,
+        r.hoff,
+        r.wse_min,
+        r.wse_max,
+        r.water_cells,
+        r.nodata_cells
+    );
+    if r.height_clamped > 0 {
+        println!(
+            "  warning: {} height pixels were clamped to the 8-bit range; set a larger scene.hoff or a datum",
+            r.height_clamped
+        );
+    }
+    println!("  {} vector features, {:.1} s", r.vectors, r.seconds);
+    println!(
+        "  water: {} channel, {} lake/area, {} sea; dry bank {} / shore {} cells",
+        r.river_cells, r.lake_cells, r.sea_cells, r.bank_cells, r.shore_cells
+    );
 }
 
 /// `--dry-run`: validate the maps and print the export plan without writing anything.
@@ -554,7 +734,10 @@ fn export_dry_run(o: &ExportOptions, json_out: bool) -> Result<(), String> {
         "force": o.force,
     });
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?
+        );
     } else {
         println!(
             "dry run: {}  {}x{} blocks  {} chunks in {} region(s) ({} already exist{})",
@@ -564,7 +747,11 @@ fn export_dry_run(o: &ExportOptions, json_out: bool) -> Result<(), String> {
             chunks,
             regions,
             skipped,
-            if skipped > 0 && !o.force { ", would be skipped" } else { "" }
+            if skipped > 0 && !o.force {
+                ", would be skipped"
+            } else {
+                ""
+            }
         );
         println!(
             "  out: {}  threads: {}  compression: {}",
@@ -637,7 +824,10 @@ fn cmd_verify(a: VerifyArgs) -> Result<(), String> {
     }
     let rep = result.map_err(|e| e.to_string())?;
     if a.json {
-        println!("{}", serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).map_err(|e| e.to_string())?
+        );
     } else {
         print_verify_report(&rep);
     }
@@ -670,7 +860,9 @@ fn cmd_bench(a: BenchArgs) -> Result<(), String> {
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let base = std::env::temp_dir().join(format!("merna-bench-{stamp}"));
-    let logical = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0);
+    let logical = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(0);
     let threads_used = a.threads.unwrap_or(logical);
 
     let mut results: Vec<serde_json::Value> = Vec::new();
@@ -720,11 +912,17 @@ fn cmd_bench(a: BenchArgs) -> Result<(), String> {
             "scene": a.maps.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
             "results": results,
         });
-        println!("{}", serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?
+        );
     } else {
         println!(
             "scene: {}   logical CPUs: {}   threads: {}",
-            a.maps.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+            a.maps
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default(),
             logical,
             threads_used
         );
@@ -735,7 +933,11 @@ fn cmd_bench(a: BenchArgs) -> Result<(), String> {
         for r in &results {
             let bytes = r["bytes_written"].as_u64().unwrap_or(0) as f64;
             let payload = r["payload_bytes"].as_u64().unwrap_or(0) as f64;
-            let pad_pct = if bytes > 0.0 { (1.0 - payload / bytes) * 100.0 } else { 0.0 };
+            let pad_pct = if bytes > 0.0 {
+                (1.0 - payload / bytes) * 100.0
+            } else {
+                0.0
+            };
             println!(
                 "{:>5}  {:>9.1}  {:>10.0}  {:>8.2}  {:>6.2} MB  {:>5.1}%  {:>7}  {:>6}",
                 r["compression"].as_i64().unwrap_or(0),
@@ -745,7 +947,10 @@ fn cmd_bench(a: BenchArgs) -> Result<(), String> {
                 payload / (1024.0 * 1024.0),
                 pad_pct,
                 r["chunks"].as_u64().unwrap_or(0),
-                r.get("verify_ok").and_then(|v| v.as_bool()).map(|b| if b { "ok" } else { "FAILED" }).unwrap_or("-"),
+                r.get("verify_ok")
+                    .and_then(|v| v.as_bool())
+                    .map(|b| if b { "ok" } else { "FAILED" })
+                    .unwrap_or("-"),
             );
         }
     }
@@ -788,7 +993,10 @@ fn cmd_info(a: InfoArgs) -> Result<(), String> {
         "files": files,
     });
     if a.json {
-        println!("{}", serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?
+        );
     } else {
         println!("scene: {} ({})", meta.id, meta.title);
         println!(
@@ -821,7 +1029,11 @@ fn cmd_info(a: InfoArgs) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 
 fn find_gui() -> Option<PathBuf> {
-    let exe_name = if cfg!(windows) { "merna-gui.exe" } else { "merna-gui" };
+    let exe_name = if cfg!(windows) {
+        "merna-gui.exe"
+    } else {
+        "merna-gui"
+    };
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(cur) = std::env::current_exe() {
         if let Some(dir) = cur.parent() {
@@ -837,7 +1049,11 @@ fn find_gui() -> Option<PathBuf> {
 }
 
 fn cmd_gui(a: GuiArgs) -> Result<(), String> {
-    let exe_name = if cfg!(windows) { "merna-gui.exe" } else { "merna-gui" };
+    let exe_name = if cfg!(windows) {
+        "merna-gui.exe"
+    } else {
+        "merna-gui"
+    };
     let exe = find_gui().ok_or_else(|| {
         format!(
             "{exe_name} was not found next to this executable or on PATH. Build it with `cargo build --release` \

@@ -11,7 +11,16 @@ use std::path::{Path, PathBuf};
 
 /// Terrain material indices as produced by the scene builder (`materials.png`).
 pub const DEFAULT_TERRAIN: [&str; 10] = [
-    "GRASS", "PODZOL", "STONE", "SAND", "DEEP_SNOW", "GRAVEL", "MUD", "DESERT", "MESA", "RED_SAND",
+    "GRASS",
+    "PODZOL",
+    "STONE",
+    "SAND",
+    "DEEP_SNOW",
+    "GRAVEL",
+    "MUD",
+    "DESERT",
+    "MESA",
+    "RED_SAND",
 ];
 
 pub const TERRAIN_LABELS: [&str; 10] = [
@@ -166,6 +175,7 @@ impl WorldMap {
                     hmax: 0,
                     terrain: DEFAULT_TERRAIN.iter().map(|s| s.to_string()).collect(),
                     biomes: Vec::new(),
+                    palette: Vec::new(),
                     extra: serde_json::Value::Null,
                 }
             }
@@ -441,7 +451,8 @@ pub fn biome_tint(key: &str) -> [f32; 3] {
         [0.20, 0.38, 0.70]
     } else if k.contains("desert") || k.contains("badlands") {
         [0.86, 0.72, 0.42]
-    } else if k.contains("snow") || k.contains("frozen") || k.contains("ice") || k.contains("peaks") {
+    } else if k.contains("snow") || k.contains("frozen") || k.contains("ice") || k.contains("peaks")
+    {
         [0.82, 0.88, 0.95]
     } else if k.contains("taiga")
         || k.contains("forest")
@@ -523,7 +534,11 @@ pub fn render_preview(w: &WorldMap, max_side: u32) -> Preview {
             let hz = (w.heights[zr * width + x] - w.heights[zl * width + x]) / (2.0 * sx);
             let shade = (0.96 - hx * 0.55 - hz * 0.55).clamp(0.45, 1.30);
             let o = (pz * pw + px) * 4;
-            let (r, g, b) = (rgb[0] * shade * 255.0, rgb[1] * shade * 255.0, rgb[2] * shade * 255.0);
+            let (r, g, b) = (
+                rgb[0] * shade * 255.0,
+                rgb[1] * shade * 255.0,
+                rgb[2] * shade * 255.0,
+            );
             pixels[o] = r.clamp(0.0, 255.0) as u8;
             pixels[o + 1] = g.clamp(0.0, 255.0) as u8;
             pixels[o + 2] = b.clamp(0.0, 255.0) as u8;

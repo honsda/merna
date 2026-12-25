@@ -1,247 +1,283 @@
-# Building a scene: what works today, where the time goes, what is missing
+# Building a scene from data: `merna build`
 
-Stage 1 of the pipeline — datasets → four 8-bit maps + `meta.js` — is *not* part of merna. It is a
-Python script (`NHDPlusHR\voxel\build_scenes.py` for the 256 × 256 scenes,
-`build_band_map.py` for the 34–37 °N regional map) wired to two specific sources: a 3DEP GeoTIFF and
-the NHDPlus HR GeoPackage, with the column names, FTypes, filters and palette hard-coded. This page
-records what that process does, what it costs, and what a generic builder inside merna would need so a
-map can be made from *any* dataset with real control.
+`merna export` turns four 8-bit maps into a world. `merna build` is the stage before it: it reads a
+data description (`scene.toml`) and writes the four maps plus `meta.json` / `meta.js`. Nothing about
+the data source is compiled in — rasters, vectors, hydrology, rules and the block palette are all
+descriptor fields.
+
+The reference use case is `examples/band_34_37/scene.toml`: a 3DEP DEM and the NHDPlus HR GeoPackage
+in EPSG:3857, 11596 × 3420 blocks of 120 m, classified the way the original Python script
+(`NHDPlusHR/voxel/build_band_map.py`) did. The Python script is untouched; the descriptor reproduces
+its rules.
 
 ![the 34-37 N scene](band-34-37.png)
 
-## 1. What stage 1 does today
+## 1. Quick start
 
-| step | input | output |
-|---|---|---|
-| DEM read | `merged_dem_us_only.tif`, one window, bilinear | elevation per block; nodata (`-9999`) and NaN flagged into a cached mask, stored as 0 m until the sea stage |
-| vertical encode | `Y = round((elev + 100) / 20)`, clip 1…250 | terrain height grid |
-| flowlines | GeoPackage `flowlines`, `StreamOrde >= 4`, no dry washes | centre grid + width, WSE, depth per station |
-| water surface | DEM transect ±1 block, cumulative min downstream, bank ring cap | `wse`, parabolic bed |
-| wide rivers | `NHDArea` FType 460, draped over the flowline | channel cells, shared WSE |
-| lakes | `NHDWaterbody` FType 390/436 | flat pool, bowl depth, shore ring cut |
-| cleanup | fill enclosed slivers / concave notches | continuous water mask |
-| sea shelf | 0 m sea cells (terrain ≤ 5, incl. all DEM nodata) | graded bed 1…9 blocks deep from the distance to the nearest cell above 0 m |
-| raised sea | every cell below sea datum | ocean, shore ring, drowned overlays |
-| materials + biomes | elevation, slope, distance-to-water, noise | `materials.png`, `biomes.png` |
-| previews + export | — | 4 PNGs + `meta.js` + `stats.json` |
-
-Everything downstream of the four PNGs is already generic: merna does not know what NHDPlus HR is, and
-sizes, aspect ratio and chunk alignment are free.
-
-## 2. Where the time went (39.7 M cells, 16 threads)
-
-Measured on `band_34_37` before any change:
-
-| | time | share |
-|---|---|---|
-| per-polygon work on the **full 39.7 M-cell grid** (287 features) | 1,437 s | 77 % |
-| water-mask cleanup on the full grid (8 passes) | 403 s | 22 % |
-| flowlines → stamped centres (1.28 M stations, pure Python) | 18 s | 1 % |
-| everything else (DEM, rivers, sea, cover, previews, PNGs) | ~27 s | 1 % |
-
-The lesson is not "Python is slow", it is **work per feature on the whole map instead of around the
-feature**:
-
-* `rasterize` was called with `out_shape=(H, W)` for every lake and every wide-river polygon, and
-  every dilation / EDT / flood fill / `oid == i` scan was full-grid too. A 0.4 km² reservoir paid for
-  39.7 M cells. Cropping each feature to `bbox + pad` made the polygon stage 170× faster
-  (1,437 s → 8.5 s) and the cleanup 38× faster (403 s → 11 s), with bit-identical output.
-* The pad matters and is feature-specific: lakes need only enough for the 24-step flood fill
-  (`POLY_PAD = 40` blocks); `NHDArea` polygons need a long crop (`FLOW_PAD = 400`) because their leak
-  loop follows the whole reach — with 40 blocks, 4 of 39.7 M cells ended up 1 block shallower.
-* The 2-cell sediment apron was built with a flood fill over the full grid; a
-  `distance_transform_edt` + threshold gives the same mask in one pass.
-* The noise field in `preview_materials` is a per-cell Python double loop; ported to row-blocked
-  numpy (`terrain_noise_grid` in `build_scenes.py`) it is ~11 s at 39.7 M cells and bit-identical to
-  the scalar version (worth doing because it scales with area, unlike everything else in the cover
-  stage).
-
-Rules of thumb that generalise: **crop every per-feature operation, vectorise every per-cell loop,
-replace iterative neighbourhood fills with a distance transform, and measure the pad each algorithm
-needs** (flood fills and leak loops have different horizons).
-
-## 3. What is still expensive
-
-| cost | why | fix |
-|---|---|---|
-| 3.42 GB peak RSS cold (2.69 GB with caches) | full-grid build: the water stage holds several 39.7 M-cell arrays; it was ~6 GB before int16/uint16 grids, releasing the padded EDT copies, preallocating the leak-loop buffers, freeing elevation/nodata after the water stage and shading previews in place | tile the build (see §4.6); still a single-process, whole-grid design |
-| 674 MB `water.npz` cache write, included in the 40.5 s water stage | full-resolution arrays saved between stages (`h`, `wse`, `kind`, `rid`, `oid`, `bank`, `shore`, `depth`; int16 where the range allows) | tile the cache, or keep going in one process |
-| `DemSampler` reads one window into RAM | 15,663 × 4,646 at 1/2 res here, no overviews in the DEM | windowed/tiled reads, build overviews, read per output tile |
-| flowline stage: 18.6 s | GeoPackage geometry reads + pyproj reprojection dominate; stamping itself is vectorised (lexsort per cell, same `crid`/`cdmax`/`n_stamped` as the per-station loop) | read geometries once / per tile, drop the Python round trip |
-| sea shelf: 3.1 s, +320 MB transient | full-grid `distance_transform_edt(terrain <= 5)` plus the shelf grid | EDT per tile with a halo; memory is already bounded after the fix |
-| rivers all look alike at 120 m | width quantises to 1 block for everything below Q ≈ 506 m³/s, depth floors at 2 blocks (`clip(round(1 + 0.8·√w), 2, 12)`) | depth / sub-block width model, or 30 m detail scenes (see §4.4) |
-
-Fixed since the first regional run: verify streams one region at a time (3.06 GB → 200–230 MB RSS,
-20–28 s), `ExportReport`/`Progress`/`bench` report compressed payload bytes next to the region-file
-size (141.32 MiB = 23.3 % at level 6), flowline stamping is vectorised, and the noise field is ~11 s
-instead of a per-cell double loop.
-
-The exporter itself is not the bottleneck: 155 k chunks in 3.2 s on a quiet machine (48 k chunks/s at
-level 6, 47 MB RSS; 6.1–6.7 s when other apps loaded the 16 logical CPUs). A 38,000 × 56,000 world is
-~55× this scene and would still export in about three minutes.
-
-## 4. What is missing for full control over arbitrary datasets
-
-Ordered by how much they unlock. None of it is required for the four-map contract; all of it is
-required to stop writing a bespoke script per dataset.
-
-### 4.1 A scene descriptor (the keystone)
-
-`meta.js` describes the *output* (size, offset, palette, biome table). There is no description of the
-*input*: which rasters, which bands, which vectors, which filters, which rules. A `merna build`
-command reading a versioned descriptor would turn stage 1 into data, not code:
-
-```toml
-[scene]
-id      = "band_34_37"
-crs     = "EPSG:3857"
-bounds  = [-13747957, 4028707, -12356437, 4439107]   # or a GeoJSON polygon
-block_m = 120.0
-vert_m  = 20.0
-sea_m   = 0.0
-datum_y = 10
-blanket_biome = "plains"
-
-[[layer]]                       # anything raster -> one of the four maps
-map     = "height"
-source  = "DEM/merged_dem_us_only.tif"
-resample = "bilinear"
-scale   = 1.0                   # m per unit
-offset  = 100.0
-nodata  = { mode = "fixed", value = 0.0 }   # or "nearest", "mask:<layer>", "skip"
-
-[[layer]]                       # materials from a categorical raster
-map     = "materials"
-source  = "nlcd.tif"
-[[layer.table]]                 # value -> palette index
-11 = "STONE"; 31 = "STONE"; 41 = "PODZOL"; 42 = "PODZOL"; 52 = "DESERT"; 71 = "GRASS"
-
-[[vector]]
-source  = "hydro.gpkg:flowlines"
-filter  = "StreamOrde >= 4 AND FCode NOT IN (46003, 46007)"
-width   = "max(max(1, round(2 * 30 / block_m)), round(8 * sqrt(QBMA * 0.0283168) / block_m))"
-q_field = "QBMA"
-
-[[rule]]                        # biome / material rules, in priority order
-when  = "elev < 1800 and east_of_crest"
-biome = "desert"
-material = "DESERT"
+```bash
+merna build examples/band_34_37/scene.toml --out out/band      # four PNGs + meta.json
+merna export --maps out/band --out saves/band                   # the world
+# or both, with verification:
+merna build examples/band_34_37/scene.toml --out out/band --world saves/band --verify
 ```
 
-That schema is the missing product: once it exists, adding a dataset is editing a file, and the
-builder (Rust or Python) can be shared instead of forked.
+`build` writes `height.png`, `water.png`, `materials.png`, `biomes.png`, `meta.json` and `meta.js`
+into `--out` (default: the descriptor's directory plus the scene id). `--force` rebuilds over an
+existing folder; `--json` prints the report as JSON; `--quiet` drops the progress lines.
 
-### 4.2 Raster ingestion in the exporter's language
+A minimal descriptor — a DEM plus two rules, no vectors:
 
-* windowed reads with overviews (GeoTIFF via the `tiff` crate, or GDAL/`gdal` bindings if the
-  dependency is acceptable), any band count, any dtype, any CRS;
-* resampling policy per layer (nearest for categorical, bilinear/average for continuous) and an
-  explicit **nodata policy**: the band builder has one hard-coded (dataset nodata → 0 m, then a
-  distance-graded shelf at the sea stage, which is what turned the old rectangular Pacific edge into
-  a coastline); a descriptor needs it as data — `fixed(value)` / `nearest` / `mask:<layer>` /
-  `skip` / a shelf rule — and the same for any other nodata raster;
-* vertical datum and unit handling (`scale`/`offset` above), so "metres above EGM96" is a field, not
-  a constant in the script;
-* multi-source compositing (e.g. lidar DEM over a coarse DEM, hydro-flattened WSE over the DEM).
+```toml
+version = 1
 
-### 4.3 Vector ingestion
+[scene]
+id      = "island"
+title   = "Island test"
+crs     = "EPSG:3857"
+bounds  = [-20000.0, -15000.0, 20000.0, 15000.0]   # xmin, ymin, xmax, ymax
+block_m = 30.0
+vert_m  = 20.0
+datum_y = 10                    # world Y for datum_m (0 m here)
+sea_m   = 0.0
+blanket_biome    = "plains"
+blanket_material = "GRASS"
 
-* read GeoPackage (SQLite + rtree — the case already does this with plain `sqlite3`), Shapefile,
-  GeoJSON, GeoParquet;
-* attribute filters as expressions, not hard-coded FType/FCode lists;
-* CRS reprojection (currently `pyproj` in Python; in Rust `proj`/`proj4rs`);
-* geometry → grid rasterisation with per-feature bbox cropping (the optimisation above), holes
-  handled, `all_touched` exposed;
-* per-feature semantics: "this polygon is a flat pool", "this line is a channel with Q from field X",
-  "this is a boundary mask" — today these are three hard-coded branches in `process_polygons`.
+[[layer]]
+map      = "height"
+source   = "dem.tif"
+resample = "bilinear"
+nodata   = "sea"                # nodata cells are 0 m; the sea stage grades them
 
-### 4.4 A real hydrology model
+[[rule]]
+when     = "elev < 5 and slope < 0.05"
+material = "SAND"
+biome    = "beach"
+```
 
-The current model is good enough for looks but has two limits:
+## 2. Descriptor reference
 
-* **scale**. Width and depth were tuned for 30 m blocks. Width is now scale-aware
-  (`max(max(1, round(2·30/BLOCK)), round(8·√Q/BLOCK))` in `build_scenes.py`), so at 120 m the
-  network is 1 block wide and only rivers above Q ≈ 506 m³/s (here the Colorado) reach 2 — the
-  ordering is visible, but barely. Depth is still `clip(round(1 + 0.8·√w), 2, 12)`, which floors at
-  2 blocks (40 m) for every channel at 120 m. A full hydraulic-geometry model
-  (`w = a·Q^b`, `d = c·Q^f` in metres, then quantised, with sub-block depth or 30 m detail scenes)
-  would keep both visible at any block size;
-* **surface**. WSE comes from a DEM transect and a monotone-min sweep. A hydro-flattened WSE layer
-  (NHDPlus already carries one for many reaches), a flow-accumulation/hand raster, or a
-  lake/reservoir pool level from the vector attributes would be both more accurate and simpler.
+### 2.1 `[scene]`
 
-### 4.5 A declarative biome / material rule engine (incl. ecology maps)
+| key | default | meaning |
+|---|---|---|
+| `id` | required | scene id; also the default seed source (`FNV-1a`) and world name |
+| `title` | `""` | human-readable name; becomes the `level.dat` `LevelName` when set |
+| `crs` | `EPSG:3857` | CRS of `bounds` and of the grid. WGS84/NAD83 (`4326`, `4269`), Web Mercator (`3857`), UTM `326xx`/`327xx`, or a WKT naming Web Mercator / a UTM zone |
+| `bounds` | required | `[xmin, ymin, xmax, ymax]` in `crs`; the grid is `ceil((xmax-xmin)/block_m)` blocks wide |
+| `block_m` | `30.0` | metres per block, horizontal |
+| `vert_m` | `20.0` | metres per block, vertical |
+| `datum_m` | `0.0` | real elevation (m) that maps to `datum_y` |
+| `datum_y` | `10` | world Y of `datum_m` |
+| `sea_m` | `0.0` | sea level in metres; cells encoded below it become ocean |
+| `hoff` | auto | PNG offset (`worldY = png - hoff`); auto = `max(16, 2 - hmin)` |
+| `tile_rows` | `256` | rows per build band (memory is `O(width × tile_rows)`) |
+| `halo` | `24` | extra rows materialised around a band for neighbourhood work |
+| `blanket_material` | `GRASS` | material for cells no rule matches |
+| `blanket_biome` | `plains` | biome for cells no rule matches |
+| `root` | descriptor dir | where relative `source` paths resolve |
+| `size` | from bounds | explicit `[width, height]` override (rare) |
+| `spawn` | centre | `[x, z]` in map cells; the exporter picks the surface height there |
 
-Today the biome logic is a hand-written branch per preset (`temperate|arid|alpine`) plus a hand-written
-`classify_band` for this map. There is no way to say "use this land-cover raster, map class → biome,
-override with elevation bands, keep rivers". What it needs:
+`[scene.noise]` selects the 0..1 field that rules read as `noise`:
 
-* ordered rules over named layers (`elev`, `slope`, `dist_water`, `lon`, `lat`, `noise`, any imported
-  raster, any vector mask) with `when` expressions, `first-match` or `priority` semantics;
-* categorical table import (NLCD / ESA WorldCover / custom) — exactly the "I don't have an ecology map"
-  gap: with a `[[layer]] map = "biomes" source = "worldcover.tif"` + a value→biome table the whole
-  climate proxy is unnecessary;
-* derived layers first-class: slope, aspect, relief, distance-to-water, watershed id, rain shadow
-  (needs precipitation or a crest line), so rules can be written in map terms;
-* per-biome palette entries with a stable numeric id (this map needed `savanna = 35`, added through
-  `meta.biomes`; the exporter already handles any table).
+| key | default | meaning |
+|---|---|---|
+| `style` | perlin | `value` = two-octave hashed lattice value noise (bit-identical to the Python builder); anything else = merna's Perlin |
+| `seed` | id hash | `value` defaults to `sum(id bytes) × 7919 mod 100000`, the Python seed |
 
-### 4.6 Tiled / streaming build
+### 2.2 Height and water encoding
 
-The band map is 39.7 M cells and the builder still holds every grid at once (3.42 GB peak cold,
-2.69 GB with caches; the water stage alone ~3.1 GB). The 30 m version of the same band is 634 M
-cells, and the target world 2.13 G — neither fits. A tiled builder (build 2048 × 2048 tiles with a
-halo, stitch, then export) is the difference between "regional test maps" and "the whole western
-US". Every algorithm above is already local except the reach-following leak loop, which needs a halo
-as wide as the longest reach or a two-pass (global WSE field, then local carve), and the sea shelf
-distance transform (a halo as wide as its 17-block saturation distance).
+* `Y(elev) = round((elev - datum_m) / vert_m + datum_y)`. Heights are rounded to **integer block
+  steps** when a layer is read, so 90 m at 20 m/block is Y 10, not 9.5 — a fractional grid would put
+  every cell in `[90, 100)` m below a 100 m sea.
+* `height.png = clamp(Y - 1 + hoff, 1, 255)`, `worldY = png - hoff`.
+* `water.png = clamp(round(WSE) - 1 + hoff, 1, 255)` where WSE > 0; `0` means dry.
+* The sea stage runs after vectors: every cell with `terrain < sea_y` becomes water at `sea_y`;
+  cells at or below `encode_y(0)` are shelved 1–9 blocks deep by their distance to the nearest cell
+  above 0 m; dry cells below the sea and dry cells touching the sea (one 4-neighbour dilation, the
+  shore ring) are cut flush to sea level.
 
-### 4.7 Palette and block-set extensibility
+### 2.3 `[[layer]]` — rasters
 
-The material table is 10 entries (`GRASS … RED_SAND`) and the exporter's block profile table is
-written for exactly those. Scenes with e.g. deepslate, mud bricks, moss, calcite or custom block ids
-need the profile/palette to come from `meta` (a `blocks` table with top/sub/bed per material) instead
-of `terrain.rs`. `meta.terrain` already carries the names; the *behaviour* is still compiled in.
+| key | default | meaning |
+|---|---|---|
+| `map` | `height` | `height`, `water`, `materials`, `biomes`, `mask` |
+| `source` | required | GeoTIFF (tiled or striped, any dtype, predictors 1/2/3, overviews) |
+| `name` | file stem | identifier used by `mask:<name>` and by `[[vector]] mask` |
+| `band` | `1` | raster band |
+| `resample` | `nearest` | `nearest`, `bilinear`, `average` |
+| `scale`, `offset` | `1.0`, `0` | `value × scale + offset` (metres for height/water) |
+| `nodata` | `skip` | `skip`, `nearest`, `sea` (0 m, graded by the sea stage), `zero`, `fixed:<m>`, `mask:<layer>`, or a number |
+| `table` / `default` | — | `value → name` for categorical maps (`[[layer.table]] value=11 to="STONE"`) |
+| `min`, `max` | — | clamp the scaled value |
+| `use_overviews` | `true` | read from overviews when the source has them |
 
-### 4.8 Georeferencing round-trip
+Layers are applied in file order; the first valid value per cell wins for height/water/materials/
+biomes, and masks are OR-ed. A raster's CRS must equal the scene CRS (reprojection is done with
+`gdalwarp`/`ogr2ogr` if needed — merna refuses instead of guessing).
 
-`meta.js` for this scene carries `bounds`, `block_m` and `epsg` — merna ignores them. Using them would
-give: a spawn point chosen in lat/lon, a `level.dat` name that says where the map is, and GUI support
-for "go to 36.1 °N, 114.5 °W" or overlaying a lat/lon graticule. Cheap and very useful for iterating
-on a real region.
+### 2.4 `[[vector]]` — GeoPackage, GeoJSON, Shapefile
 
-### 4.9 GUI: import and rules
+| key | default | meaning |
+|---|---|---|
+| `kind` | required | `channel` (line, carved), `pool` (polygon, flat WSE), `mask` (sets a rule variable), `boundary` (clip mask) |
+| `source` | required | `path.gpkg:table`, `path.geojson`, `path.shp` |
+| `filter` | — | SQL-like filter on attributes (`StreamOrde >= 4 AND FCode NOT IN (46003, 46007)`) |
+| `q_field`, `q_scale` | `QBMA`, `1` | discharge (m³/s after scaling) |
+| `elev_field` | — | pool elevation (m); without it the DEM median inside the polygon is used |
+| `width_coeff`, `depth_coeff`, `depth_exp` | `8`, `0.4`, `0.4` | hydraulic geometry: `w = c·√Q`, `d = c·Q^e` |
+| `width_m` | — | fixed width instead of the hydraulic model |
+| `min_width_m`, `max_width_m`, `max_depth_m` | `60`, —, — | clamps |
+| `water` | `terrain` | `sea` pins a pool to the sea level |
+| `mask` | layer name | mask variable for `kind = "mask"` |
+| `buffer_m` | — | mask buffer |
+| `material`, `biome` | — | override applied to the feature footprint |
+| `all_touched`, `priority` | `false`, `0` | rasterisation and overlap order |
 
-The editor can paint heights, water, materials and biomes on a 39.7 M-cell map (508 MB RSS) and
-export it — but it can only open an existing scene. Importing a raster/vector and editing a rule stack
-in the GUI is the natural next step once §4.1–4.5 exist as data.
+Vector work happens **once, globally** (`hydro::prepare`) before the tiled build: every feature is
+read, filtered, reprojected and turned into stations/pools/masks, so bands only rasterise what
+overlaps them. Channels are carved with a parabolic bed, a cumulative-minimum water surface
+downstream, a cap at the surrounding bank terrain, and a dry bank shelf (`bw = clip(floor(half ×
+0.35 + 1.5), 1, 4)` cells) whose biome is `river`. Pools set a flat WSE and a bowl; a pool that
+would flood more than a quarter of its own area is lowered one block at a time (the Python builder's
+flood loop).
 
-## 5. Suggested order
+### 2.5 `[[rule]]` — materials and biomes
 
-| priority | item | size | why |
+Rules run in two passes over every cell:
+
+1. **material / water** — `material`, `material` and `water` fields;
+2. **biome** — evaluated against the final `material`, so a rule can test it.
+
+Within a pass the first matching rule wins (`continue = true` keeps evaluating). That is the natural
+way to write "most specific first"; the Python reference assigns in the opposite order in a few
+places, so its mask groups are written in reverse here (e.g. arid `SAND` before `GRAVEL`).
+
+| key | meaning |
+|---|---|
+| `when` | expression; empty/absent = always |
+| `material` | material name (`GRASS`, `MESA`, or a `[[palette]]` name) |
+| `biome` | biome key (`plains`, `badlands`, …) |
+| `water` | force water / no water (`true` / `false`) |
+| `continue` | keep evaluating later rules |
+
+Expression variables:
+
+| group | names |
+|---|---|
+| position | `x`, `z` (block centres), `lon`, `lat` |
+| height | `elev` / `elev_m` / `height_m` (surface, m), `y` / `height` (block Y), `terrain` / `terrain_m` (pre-carve DEM, m) |
+| shape | `slope` (m per block), `relief` (m over 7×7), `dd` (distance to water in blocks), `wwi` (distance to water + depth) |
+| water | `water`, `sea` / `ocean`, `river` / `channel`, `lake` / `pool`, `depth` (blocks) |
+| land | `bank`, `shore` / `beach`, `nodata` |
+| fields | `noise` (0..1), `material`, `biome`, plus any `[[layer]]`/`[[vector]]` mask name |
+
+Material and biome names can be written bare: `material == MESA`, `biome == badlands`. Operators:
+`+ - * / % ^`, `= == != < <= > >=`, `and`/`or`/`not`, `in`, `between`, `is null`. Functions: `abs`,
+`sqrt`, `floor`, `ceil`, `round`, `log`, `exp`, `pow`, `min`, `max`, `clamp`, `if`, `isnull`,
+`coalesce`.
+
+Slope and relief are measured on the rounded surface, so a 20 m step is `slope == 1.0`; thresholds
+that come from a reference that compares integer steps are written as the midpoint between them
+(`slope > 0.25` is "2 steps or more", `slope > 0.08` is "1 step or more").
+
+### 2.6 `[[palette]]` and `[[biome]]`
+
+`materials.png` holds indices into a table: the ten built-ins (`GRASS`, `PODZOL`, `STONE`, `SAND`,
+`DEEP_SNOW`, `GRAVEL`, `MUD`, `DESERT`, `MESA`, `RED_SAND`) followed by any extra `[[palette]]`
+entry, to a maximum of 63 blocks.
+
+```toml
+[[palette]]
+name    = "MOSS"                # a new material (rules: material = "MOSS")
+top     = "minecraft:moss_block"
+sub     = "minecraft:dirt"
+profile = "grass"               # grass, stone/bare, sand, snow, gravel, mud, mesa/terracotta
+
+[[palette]]
+name    = "GRASS"               # rename an existing one: override its blocks
+top     = "minecraft:grass_block"
+sub     = "minecraft:coarse_dirt"
+
+[[biome]]
+key  = "cloud_forest"
+id   = 28
+name = "Cloud forest"
+```
+
+`meta.terrain` carries the names in index order and `meta.palette` the block overrides;
+`merna export` resolves both (`merna_core::Palette`), so a scene can use any block set without
+touching `terrain.rs`.
+
+## 3. What `meta.json` carries
+
+Beyond the exporter's own fields (`width`, `height`, `hoff`, `terrain`, `biomes`, `palette`):
+
+* `bounds` — `{xmin, ymin, xmax, ymax, epsg}` in the scene CRS;
+* `georef` — `{epsg: 4326, lonMin, latMin, lonMax, latMax}` when the CRS can be transformed;
+* `spawn` — `{x, z}` from `[scene] spawn`; the exporter adds the surface `y`;
+* `block_m`, `blockV_m`, `datum_m`, `datumBlock`, `seaLevelBlock`, `seaLevelM`, `waterCells`,
+  `nodataCells`, `title`, `generator`.
+
+`merna export` uses `title` for `LevelName` (falling back to `id`), `spawn` for the spawn point
+(falling back to a dry column on the middle row), and `--spawn X,Z` overrides both.
+
+## 4. Tiled build
+
+Bands of `tile_rows` rows are built in order with a `halo` of extra rows above and below, then
+trimmed to their core rows. Memory is `O(width × tile_rows)` per temporary grid, independent of map
+height: the 39.7 M-cell band map builds in 14 bands with well under 1 GB, and the same descriptor
+scales to a 634 M-cell (30 m) map without changing a line — that extent is 46,383 columns wide, so
+expect a few hundred MB per band and roughly an hour of wall clock on 16 threads, against a machine
+that could not hold the whole map at once. Two stages are global by design: the vector prepass (so a
+reach is never cut by a tile edge) and the DEM scan that derives `hoff`.
+
+Neighbourhood operations inside a band are bounded by `halo`: the sea shelf saturates at 17 blocks,
+the shore ring is one cell, the bank shelf is at most `half + 4` cells, and rules see slope (1),
+relief (3) and water distance (`wwi`, 24 in the reference). A `halo` smaller than the widest of
+those would show seams — `merna build` warns rather than silently cutting.
+
+## 5. Parity with the Python reference (`band_34_37`)
+
+The example descriptor reproduces `build_band_map.py`: same palette, same masks, same thresholds.
+Build time 292 s for 39.7 M cells (11596 × 3420, 14 bands, 32,902 vector features), 0 nodata cells.
+
+| | merna | Python | delta |
 |---|---|---|---|
-| 1 | scene descriptor + `merna build` for raster-only layers (height/water/material/biome from GeoTIFFs, nodata policy, tiling) | medium | makes the common case ("I have maps, not vectors") fully declarative |
-| 2 | categorical import (land cover → materials/biomes via a table) | small | closes the "no ecology map" gap without any rule engine |
-| 3 | rule engine for derived layers + ordered rules | medium | replaces `classify_band`/`compute_biomes` presets |
-| 4 | vector ingestion (GeoPackage + filter + CRS + cropped rasterise) | large | removes the last hard-coded dataset |
-| 5 | hydraulic geometry: depth (and sub-block width) at 60/120 m — widths are scale-aware now | small | at 120 m everything but the Colorado is 1 block wide and every channel 2 blocks deep |
-| 6 | tiled build | medium | 30 m regional and full-world builds |
-| 7 | palette from `meta`, georeferenced spawn/graticule | small | polish |
+| water cells | 10,051,459 | 10,071,430 | −0.2 % |
+| GRASS | 3,962,198 | 4,109,914 | −3.6 % |
+| PODZOL | 2,639,799 | 2,775,415 | −4.9 % |
+| STONE | 5,420,535 | 5,001,760 | +8.4 % |
+| SAND | 2,947,342 | 2,967,666 | −0.7 % |
+| DESERT | 9,172,022 | 9,333,546 | −1.7 % |
+| MESA | 5,701,915 | 5,621,122 | +1.4 % |
+| RED_SAND | 154,275 | 138,064 | +11.7 % |
+| ocean + deep | 9,769,171 | 9,768,583 | +0.01 % |
+| beach biome | 48,873 | 47,639 | +2.6 % |
+| desert biome | 12,052,511 | 12,082,414 | −0.25 % |
 
-## 6. What this map already proves
+The residual is a DEM-reading difference, not a rule difference: the Python builder reads the DEM
+window at half resolution (`BandDem(..., down=2)` → 88.9 m pixels) and interpolates that, while
+`merna build` interpolates the 44.5 m source directly. About 16 % of land cells land on a different
+integer height (±1), which flips `slope` on 13 % of cells and pushes `STONE` up (stone is the
+`slope ≥ 2` material) and `GRASS`/`PODZOL` down. Reading the source at half resolution (`scale` and
+a decimated window) is a descriptor change away if byte-parity ever matters more than detail.
 
-* The four-map contract scales: 161 regions, 155,150 chunks, 636.8 MB world (141.3 MiB = 23.3 %
-  compressed payload, the rest Anvil sector padding) from one scene folder.
-* `merna export` + `merna verify` are ready for real regions: 3.2 s export (6.1–6.7 s under load),
-  20.7–27.8 s full streaming verification (15.25 G blocks, 59.6 M biome cells, 0 mismatches), 47 MB
-  export RSS, 200–230 MB verify RSS.
-* The builder fits in one process at 120 m: 101.8 s cold (was ~32 min), 36.7 s with caches, 3.42 GB /
-  2.69 GB peak RSS (was ~6 GB in the water stage), with byte-identical output across rebuilds.
-* The nodata policy works: the 4.73 M nodata blocks offshore become a graded shelf, so `ocean` /
-  `deep_ocean` follow the coastline instead of the DEM rectangle.
-* The GUI opens the result as an editable world.
-* Rivers are complete (33 k NHDPlus HR features, 19,000 km, 1.28 M stamped stations; scale-aware
-  widths: 28,410 features 1 block and the Colorado 2 blocks wide at 120 m) and the water polygons,
-  banks and shores survive cleanup and export.
-* The only things that were actually *hard-coded to this dataset* are the input wiring and the biome
-  rules — i.e. §4.1–4.5.
+Two smaller differences: the channel network is ~11 % thinner (142,569 channel cells against
+160,071, stamped on a 48 m step, with a 231,876-cell dry bank shelf against 321,677), so the `river`
+biome comes out at 514 k against 623 k — the missing bank cells are classified as the surrounding
+biome instead; and beaches are one block wide (the shore ring is a single 4-neighbour dilation, like
+the reference).
+
+## 6. What is still missing
+
+* **Hydraulic detail at coarse blocks.** Widths are metres-in-blocks (`w/block_m`), so at 120 m a
+  27 m creek and a 200 m river are both ~1 block wide; the reference snaps to whole blocks
+  (`max(1, round(w_m/block))`), which makes big rivers visibly wider. A `min_width_blocks` /
+  `round_width` pair of knobs would close it.
+* **Reach-following leak loop.** Channel WSE is capped per band with a halo; a set of features whose
+  water surface spans more than `halo` cells could in principle step at a band edge.
+* **GUI import and rule editing.** The editor can paint and export a 39.7 M-cell scene but cannot
+  yet import a raster/vector pair or edit a rule stack; the descriptor is the data model it needs.
+* **GeoParquet** is refused with an `ogr2ogr` hint; GeoPackage/GeoJSON/Shapefile are read natively.
+* **Graticule / go-to-coordinate** in the GUI, now that `meta.georef` exists.

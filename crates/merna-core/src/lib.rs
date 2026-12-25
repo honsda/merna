@@ -34,6 +34,7 @@ pub mod job;
 pub mod level;
 pub mod meta;
 pub mod nbt;
+pub mod palette;
 pub mod png;
 pub mod region;
 pub mod terrain;
@@ -41,10 +42,9 @@ pub mod verify;
 
 use std::fmt;
 
-pub use job::{
-    export, region_path, CancelToken, ExportOptions, ExportReport, Progress,
-};
-pub use meta::SceneMeta;
+pub use job::{export, region_path, CancelToken, ExportOptions, ExportReport, Progress};
+pub use meta::{PaletteDef, SceneMeta};
+pub use palette::Palette;
 pub use verify::{verify, VerifyOptions, VerifyReport};
 
 /// Source cell size in metres for the NHDPlus HR case (informational; the exporter works in blocks

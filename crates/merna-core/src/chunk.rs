@@ -8,6 +8,7 @@
 //! * `block_entities` empty, no `fluid_ticks`.
 
 use crate::nbt::*;
+use crate::palette::Palette;
 use crate::terrain::*;
 
 pub const DATA_VERSION: i32 = 2860;
@@ -46,6 +47,7 @@ pub struct ChunkScratch {
     top: [u16; 256],
     sub: [u16; 256],
     depth: [i8; 256],
+    mesa: [u8; 256],
     mesa_off: [f32; 256],
 }
 
@@ -57,6 +59,7 @@ impl ChunkScratch {
             top: [0u16; 256],
             sub: [0u16; 256],
             depth: [0i8; 256],
+            mesa: [0u8; 256],
             mesa_off: [0.0f32; 256],
         }
     }
@@ -86,7 +89,7 @@ pub fn block_at(
     top: u16,
     sub: u16,
     depth: i32,
-    mat: u8,
+    mesa: bool,
     mesa_off: f32,
 ) -> u16 {
     if y > h {
@@ -96,13 +99,13 @@ pub fn block_at(
             B_AIR
         }
     } else if y == h {
-        if mat == MAT_MESA {
+        if mesa {
             mesa_block(h as f32, mesa_off)
         } else {
             top
         }
     } else if y >= h - depth + 1 {
-        if mat == MAT_MESA {
+        if mesa {
             mesa_block(y as f32, mesa_off)
         } else {
             sub
@@ -118,8 +121,9 @@ pub fn block_at(
     }
 }
 
-fn write_block_entry(out: &mut Vec<u8>, b: u16) {
-    let (name, props) = BLOCKS[b as usize];
+fn write_block_entry(out: &mut Vec<u8>, pal: &Palette, b: u16) {
+    let def = pal.block(b);
+    let (name, props) = (def.name.as_str(), def.props.as_slice());
     // Compound payload only: list elements carry no tag byte or name.
     out.push(TAG_STRING);
     w_str(out, "Name");
@@ -137,12 +141,12 @@ fn write_block_entry(out: &mut Vec<u8>, b: u16) {
     out.push(TAG_END);
 }
 
-fn write_palette_list(out: &mut Vec<u8>, pal: &[u16]) {
+fn write_palette_list(out: &mut Vec<u8>, table: &Palette, pal: &[u16]) {
     w_tag(out, TAG_LIST, "palette");
     out.push(TAG_COMPOUND);
     w_i32(out, pal.len() as i32);
     for &b in pal {
-        write_block_entry(out, b);
+        write_block_entry(out, table, b);
     }
 }
 
@@ -198,6 +202,7 @@ fn write_section_blocks(
     out: &mut Vec<u8>,
     sy: i32,
     cols: &ChunkColumns,
+    table: &Palette,
     sc: &mut ChunkScratch,
     min_layer_bottom: i32,
     max_top: i32,
@@ -208,7 +213,7 @@ fn write_section_blocks(
 
     // --- fast path: section is entirely air ---
     if ymin > max_top {
-        write_palette_list(out, &[B_AIR]);
+        write_palette_list(out, table, &[B_AIR]);
         out.push(TAG_END);
         return;
     }
@@ -217,7 +222,7 @@ fn write_section_blocks(
     if ymax < min_layer_bottom {
         if sy == MIN_SECTION {
             // Y = -64 is bedrock, -63..-49 is deepslate: 2 palette entries, 256 longs.
-            write_palette_list(out, &[B_BEDROCK, B_DEEPSLATE]);
+            write_palette_list(out, table, &[B_BEDROCK, B_DEEPSLATE]);
             w_tag(out, TAG_LONG_ARRAY, "data");
             w_i32(out, 256);
             w_i64(out, 0); // ly = 0: all bedrock (palette index 0) for lz = 0..15
@@ -231,12 +236,12 @@ fn write_section_blocks(
             return;
         }
         if ymax < 0 {
-            write_palette_list(out, &[B_DEEPSLATE]);
+            write_palette_list(out, table, &[B_DEEPSLATE]);
             out.push(TAG_END);
             return;
         }
         if ymin >= 0 {
-            write_palette_list(out, &[B_STONE]);
+            write_palette_list(out, table, &[B_STONE]);
             out.push(TAG_END);
             return;
         }
@@ -253,12 +258,11 @@ fn write_section_blocks(
             let top = sc.top[ci];
             let sub = sc.sub[ci];
             let depth = sc.depth[ci] as i32;
-            let mat = cols.mat[ci];
             let mesa_off = sc.mesa_off[ci];
             let base = (lz << 4) | lx;
             for ly in 0..16usize {
                 let y = ymin + ly as i32;
-                let b = block_at(y, h, w, top, sub, depth, mat, mesa_off);
+                let b = block_at(y, h, w, top, sub, depth, sc.mesa[ci] != 0, mesa_off);
                 blocks[(ly << 8) | base] = b;
                 mask |= 1u64 << b;
             }
@@ -267,7 +271,7 @@ fn write_section_blocks(
 
     let k = mask.count_ones() as usize;
     if k == 1 {
-        write_palette_list(out, &[mask.trailing_zeros() as u16]);
+        write_palette_list(out, table, &[mask.trailing_zeros() as u16]);
         out.push(TAG_END);
         return;
     }
@@ -313,7 +317,7 @@ fn write_section_blocks(
         }
     }
 
-    write_palette_list(out, &pal[..kk]);
+    write_palette_list(out, table, &pal[..kk]);
     w_tag(out, TAG_LONG_ARRAY, "data");
     w_i32(out, n as i32);
     for v in data.iter() {
@@ -348,6 +352,7 @@ pub fn build_chunk_nbt(
     cz: i32,
     cols: &ChunkColumns,
     biomes: &BiomeTable,
+    pal: &Palette,
     sc: &mut ChunkScratch,
     out: &mut Vec<u8>,
 ) {
@@ -360,13 +365,15 @@ pub fn build_chunk_nbt(
         let h = cols.h[ci];
         let w = cols.w[ci];
         let mat = cols.mat[ci];
-        let (top, sub) = profile(mat);
+        let (top, sub) = pal.profile(mat);
+        let mesa = pal.is_mesa(mat);
         // Depth and mesa offsets are precomputed per *clamped* map column in `fill_columns`
         // (the padding columns of a partial edge chunk replicate the edge pixel).
         let depth = cols.depth[ci] as i32;
         sc.top[ci] = top;
         sc.sub[ci] = sub;
         sc.depth[ci] = depth as i8;
+        sc.mesa[ci] = mesa as u8;
         sc.mesa_off[ci] = cols.mesa_off[ci];
         let t = h.max(w);
         if t > max_top {
@@ -405,7 +412,7 @@ pub fn build_chunk_nbt(
         w_tag(out, TAG_BYTE, "Y");
         out.push(sy as u8);
         write_section_biomes(out, cols, biomes);
-        write_section_blocks(out, sy, cols, sc, min_layer_bottom, max_top);
+        write_section_blocks(out, sy, cols, pal, sc, min_layer_bottom, max_top);
         out.push(TAG_END);
     }
 

@@ -60,7 +60,11 @@ fn make_scene(dir: &Path, id: &str, w: u32, h: u32) {
             {"key": "badlands", "id": 37, "name": "badlands"}
         ]
     });
-    fs::write(dir.join("meta.json"), serde_json::to_string_pretty(&meta).unwrap()).unwrap();
+    fs::write(
+        dir.join("meta.json"),
+        serde_json::to_string_pretty(&meta).unwrap(),
+    )
+    .unwrap();
 }
 
 fn check_world(maps: &Path, out: &Path) -> merna_core::VerifyReport {
@@ -108,7 +112,10 @@ fn exports_unaligned_non_square_scene() {
 
     // A second run without --force resumes: existing regions are skipped.
     let rep2 = export(&o, None, None).unwrap();
-    assert_eq!((rep2.regions_written, rep2.regions_skipped, rep2.chunks), (0, 1, 0));
+    assert_eq!(
+        (rep2.regions_written, rep2.regions_skipped, rep2.chunks),
+        (0, 1, 0)
+    );
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -129,7 +136,9 @@ fn exports_multi_region_scene_and_region_filter() {
     assert_eq!((rep.regions_total, rep.regions_written), (4, 4));
     for (rx, rz) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
         assert!(
-            out.join("region").join(format!("r.{rx}.{rz}.mca")).is_file(),
+            out.join("region")
+                .join(format!("r.{rx}.{rz}.mca"))
+                .is_file(),
             "missing region ({rx},{rz})"
         );
     }
@@ -149,6 +158,46 @@ fn exports_multi_region_scene_and_region_filter() {
     assert_eq!(rep2.chunks, 2);
     assert!(out2.join("region").join("r.1.1.mca").is_file());
     assert!(!out2.join("region").join("r.0.0.mca").exists());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// `meta.title` names the world and `meta.spawn` pins the spawn point (the surface height is
+/// resolved from `height.png`).
+#[test]
+fn honours_meta_title_and_spawn() {
+    let root = scratch("spawn");
+    let maps = root.join("maps");
+    let (w, h) = (40u32, 24u32);
+    make_scene(&maps, "spawny", w, h);
+
+    // Add a title and a spawn on a known dry column (x=7, z=5).
+    let text = fs::read_to_string(maps.join("meta.json")).unwrap();
+    let mut meta: serde_json::Value = serde_json::from_str(&text).unwrap();
+    meta["title"] = serde_json::json!("Spawn Test World");
+    meta["spawn"] = serde_json::json!({ "x": 7, "z": 5 });
+    fs::write(
+        maps.join("meta.json"),
+        serde_json::to_string(&meta).unwrap(),
+    )
+    .unwrap();
+
+    let out = root.join("out");
+    let mut o = ExportOptions::new(&maps, &out);
+    o.threads = Some(2);
+    o.compression = 1;
+    let rep = export(&o, None, None).unwrap();
+    assert_eq!((rep.spawn.0, rep.spawn.2), (7, 5), "pinned column/row");
+    let vr = check_world(&maps, &out);
+    assert!(vr.ok);
+
+    // The template is patched with the title as LevelName.
+    let raw = fs::read(out.join("level.dat")).unwrap();
+    let nbt = merna_core::level::gzip_decompress(&raw, 64 << 20).unwrap();
+    assert!(
+        nbt.windows(16).any(|win| win == b"Spawn Test World"),
+        "LevelName not written"
+    );
 
     let _ = fs::remove_dir_all(&root);
 }

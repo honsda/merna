@@ -7,6 +7,7 @@ use crate::chunk::{block_at, DATA_VERSION};
 use crate::level::gzip_decompress;
 use crate::meta::SceneMeta;
 use crate::nbt::{self, Value};
+use crate::palette::Palette as BlockPalette;
 use crate::png::RowReader;
 use crate::region::read_region_raw;
 use crate::terrain::*;
@@ -104,13 +105,21 @@ impl Palette {
             return 0;
         }
         let sh = (idx % per) * self.bits as usize;
-        let mask = if self.bits >= 64 { u64::MAX } else { (1u64 << self.bits) - 1 };
+        let mask = if self.bits >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << self.bits) - 1
+        };
         (((self.data[li] as u64) >> sh) & mask) as usize
     }
 }
 
 fn bits_for(k: usize, min_bits: u32) -> u32 {
-    let b = if k <= 1 { 0 } else { 32 - ((k as u32) - 1).leading_zeros() };
+    let b = if k <= 1 {
+        0
+    } else {
+        32 - ((k as u32) - 1).leading_zeros()
+    };
     b.max(min_bits)
 }
 
@@ -131,7 +140,11 @@ pub struct ChunkView {
 impl ChunkView {
     pub fn from_nbt(v: &Value) -> Result<ChunkView, String> {
         let data_version = v.get("DataVersion").and_then(|x| x.as_i32()).unwrap_or(0);
-        let status = v.get("Status").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let status = v
+            .get("Status")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
         let mut sections: Vec<Option<SectionView>> = (0..SECTION_COUNT).map(|_| None).collect();
         if let Some(list) = v.get("sections").and_then(|x| x.as_list()) {
             for s in list {
@@ -142,7 +155,11 @@ impl ChunkView {
                 }
                 // block_states
                 let mut block_names = Vec::new();
-                let mut blocks = Palette { data: Vec::new(), bits: 4, single: true };
+                let mut blocks = Palette {
+                    data: Vec::new(),
+                    bits: 4,
+                    single: true,
+                };
                 if let Some(bs) = s.get("block_states") {
                     if let Some(pal) = bs.get("palette").and_then(|x| x.as_list()) {
                         for p in pal {
@@ -163,7 +180,11 @@ impl ChunkView {
                 }
                 // biomes
                 let mut biome_names = Vec::new();
-                let mut biomes = Palette { data: Vec::new(), bits: 1, single: true };
+                let mut biomes = Palette {
+                    data: Vec::new(),
+                    bits: 1,
+                    single: true,
+                };
                 if let Some(b) = s.get("biomes") {
                     if let Some(pal) = b.get("palette").and_then(|x| x.as_list()) {
                         for p in pal {
@@ -266,8 +287,12 @@ fn list_regions(world: &Path) -> Result<Vec<(i32, i32, PathBuf)>, String> {
         if parts.len() != 3 || parts[0] != "r" {
             continue;
         }
-        let rx: i32 = parts[1].parse().map_err(|_| format!("bad region name {name}"))?;
-        let rz: i32 = parts[2].parse().map_err(|_| format!("bad region name {name}"))?;
+        let rx: i32 = parts[1]
+            .parse()
+            .map_err(|_| format!("bad region name {name}"))?;
+        let rz: i32 = parts[2]
+            .parse()
+            .map_err(|_| format!("bad region name {name}"))?;
         files.push((rx, rz, e.path()));
     }
     files.sort();
@@ -426,10 +451,10 @@ fn expected_block(
     top: u16,
     sub: u16,
     depth: i32,
-    mat: u8,
+    mesa: bool,
     mesa_off: f32,
 ) -> u16 {
-    block_at(y, h, w, top, sub, depth, mat, mesa_off)
+    block_at(y, h, w, top, sub, depth, mesa, mesa_off)
 }
 
 fn push_capped(samples: &mut Vec<String>, s: String) {
@@ -457,6 +482,7 @@ fn check_chunk(
     cv: &ChunkView,
     maps: &MapData,
     biomes: &BiomeTable,
+    pal: &BlockPalette,
     biome_n: usize,
     width: usize,
     height: usize,
@@ -543,7 +569,10 @@ fn check_chunk(
         }
         if !hm_ok {
             heightmap_mismatches += 1;
-            push_capped(&mut samples, format!("chunk ({cx},{cz}): heightmap {hm_name} mismatch"));
+            push_capped(
+                &mut samples,
+                format!("chunk ({cx},{cz}): heightmap {hm_name} mismatch"),
+            );
         }
     }
 
@@ -556,19 +585,21 @@ fn check_chunk(
             let h = maps.h[idx] as i32 - hoff;
             let w = maps.w[idx] as i32 - hoff;
             let mat = maps.m[idx];
-            let mesa_off = if mat == MAT_MESA { mesa_offset(wx, wz) } else { 0.0 };
-            let (top, sub) = profile(mat);
-            let depth = layer_depth(mat, wx, wz, h);
+            let mesa = pal.is_mesa(mat);
+            let mesa_off = if mesa { mesa_offset(wx, wz) } else { 0.0 };
+            let (top, sub) = pal.profile(mat);
+            let depth = pal.layer_depth(mat, wx, wz, h);
             let mut bad = 0u64;
-            let mut first_bad: Option<(i32, &'static str, &str)> = None;
+            let mut first_bad: Option<(i32, String, String)> = None;
             for y in MIN_Y..MAX_Y {
-                let want = expected_block(y, h, w, top, sub, depth, mat, mesa_off);
+                let want = expected_block(y, h, w, top, sub, depth, mesa, mesa_off);
                 let got = cv.block(x as i32, y, z as i32);
                 blocks_checked += 1;
-                if got != BLOCKS[want as usize].0 {
+                let want_name = pal.name(want);
+                if got != want_name {
                     bad += 1;
                     if first_bad.is_none() {
-                        first_bad = Some((y, BLOCKS[want as usize].0, got));
+                        first_bad = Some((y, want_name.to_string(), got.to_string()));
                     }
                 }
             }
@@ -618,6 +649,7 @@ fn check_world(
     world: &Path,
     maps: &MapData,
     biomes: &BiomeTable,
+    pal: &BlockPalette,
     biome_n: usize,
     hoff: i32,
     nchunks_x: usize,
@@ -647,7 +679,16 @@ fn check_world(
                 if cx >= 0 && cz >= 0 && (cx as usize) < nchunks_x && (cz as usize) < nchunks_z {
                     rc.in_extent += 1;
                     let c = check_chunk(
-                        cx, cz, &cv, maps, biomes, biome_n, maps.width, maps.height, hoff,
+                        cx,
+                        cz,
+                        &cv,
+                        maps,
+                        biomes,
+                        pal,
+                        biome_n,
+                        maps.width,
+                        maps.height,
+                        hoff,
                     );
                     rc.meta_errors.extend(c.meta_errors);
                     rc.biome_cells_checked += c.biome_cells_checked;
@@ -673,6 +714,7 @@ pub fn verify(opts: &VerifyOptions) -> Result<VerifyReport, MernaError> {
     let t0 = std::time::Instant::now();
     let meta = SceneMeta::load(&opts.maps)?;
     let biomes = BiomeTable::from_meta(&meta);
+    let pal = BlockPalette::from_meta(&meta).map_err(MernaError::msg)?;
     let biome_n = biomes.len().max(1);
     let t_load = std::time::Instant::now();
     let maps = load_maps(&opts.maps)?;
@@ -684,7 +726,14 @@ pub fn verify(opts: &VerifyOptions) -> Result<VerifyReport, MernaError> {
     let nchunks_z = (height + 15) / 16;
     let t_scan = std::time::Instant::now();
     let region_checks = check_world(
-        &opts.world, &maps, &biomes, biome_n, hoff, nchunks_x, nchunks_z,
+        &opts.world,
+        &maps,
+        &biomes,
+        &pal,
+        biome_n,
+        hoff,
+        nchunks_x,
+        nchunks_z,
     )
     .map_err(MernaError::msg)?;
     let t_world = t_scan.elapsed();
@@ -787,7 +836,9 @@ pub fn verify(opts: &VerifyOptions) -> Result<VerifyReport, MernaError> {
                                 ));
                             }
                             if rname != our_top_block {
-                                if is_mesa_strata_block(rname) && is_mesa_strata_block(our_top_block) {
+                                if is_mesa_strata_block(rname)
+                                    && is_mesa_strata_block(our_top_block)
+                                {
                                     rr.mesa_strata_skipped += 1;
                                 } else {
                                     rr.top_block_mismatches += 1;
@@ -892,5 +943,7 @@ pub fn check_level_dat(path: &Path, expect_name: &str) -> Result<String, String>
     if name != expect_name {
         return Err(format!("level.dat LevelName {name:?} != {expect_name:?}"));
     }
-    Ok(format!("LevelName={name} spawn=({spawn_x},{spawn_y},{spawn_z})"))
+    Ok(format!(
+        "LevelName={name} spawn=({spawn_x},{spawn_y},{spawn_z})"
+    ))
 }

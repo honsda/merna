@@ -153,6 +153,7 @@ Built with `clap`; every subcommand has `--help` (examples: `merna export --help
 and otherwise prints the command overview.
 
 ```text
+merna build        scene.toml [--out DIR]              Build the four maps from data (rasters, vectors, rules)
 merna export       --maps DIR --out DIR [options]      Export a scene into a playable world
 merna verify       --maps DIR --world DIR [--ref DIR]  Check an exported world
 merna bench        --maps DIR [--levels 1,3,6,9]       Benchmark compression levels
@@ -175,7 +176,8 @@ merna help | version
 | `--range X1,Z1,X2,Z2` | export only regions in this inclusive range |
 | `-f, --force` | re-export regions whose `.mca` already exists (otherwise they are skipped, so a rerun resumes) |
 | `--seed N` | world seed for `level.dat` (default: FNV-1a of the scene id) |
-| `--name NAME` | `LevelName` (default: scene id) |
+| `--name NAME` | `LevelName` (default: the scene title, else the scene id) |
+| `--spawn X,Z` | spawn point (default: `meta.spawn`, else a dry column on the middle row) |
 | `--level-template FILE` | custom `level.dat` template (gzip NBT) |
 | `--no-level` | do not write `level.dat` |
 | `--verify` / `--reference DIR` | verify after export, optionally against a WorldPainter reference world |
@@ -233,6 +235,22 @@ assert!(check.ok);
 Public API: `export`, `verify`, `ExportOptions`, `ExportReport`, `Progress`, `CancelToken`,
 `VerifyOptions`, `VerifyReport`, `SceneMeta`, `MernaError`.
 
+## Building a scene from data
+
+`merna build` turns a data description into the four maps, so a new dataset is a TOML file instead of
+a script. It reads GeoTIFF rasters, GeoPackage/GeoJSON/Shapefile vectors, and declarative
+material/biome rules, and writes `height.png`, `water.png`, `materials.png`, `biomes.png`,
+`meta.json` and `meta.js`:
+
+```powershell
+merna build examples\band_34_37\scene.toml --out out\band
+merna export --maps out\band --out saves\band
+```
+
+The example descriptor rebuilds the 34–37 °N regional map (DEM + NHDPlus HR rivers, lakes, rules,
+palette) from scratch; `docs/scene-building.md` is the schema reference and lists the parity with the
+original Python builder. Every stage is tiled: memory is bounded by the map width, not the area.
+
 ## Input contract
 
 Any scene directory with these five files:
@@ -289,7 +307,8 @@ Per chunk (16 × 16 columns, 24 sections Y = −4..19), 1.18.2 layout (`DataVers
 - `Status: "full"`, `block_entities: []`, no `fluid_ticks`, `isLightOn: 0` (singleplayer relights on
   load; WorldPainter writes light arrays and pays for a 16-pass lighting computation);
 - `level.dat` from a bundled, verified 1.18 template (`crates/merna-core/assets/level.dat`, DataVersion
-  3837) patched with `LevelName`, seed, spawn (first dry column on the centre row) and `LastPlayed`.
+  3837) patched with `LevelName` (the scene title, else the id), seed, spawn (a dry column on the
+  centre row, or `meta.spawn` / `--spawn X,Z`) and `LastPlayed`.
 
 Terrain profile (a clean deterministic version of WorldPainter's, not a copy of its object model):
 

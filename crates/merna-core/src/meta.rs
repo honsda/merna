@@ -12,6 +12,23 @@ pub struct BiomeDef {
     pub name: String,
 }
 
+/// One `meta.palette` entry: a material override or an extra material.
+#[derive(Debug, Clone, Serialize, serde::Deserialize, Default)]
+pub struct PaletteDef {
+    /// Material name (`GRASS`, `MESA`, or a new name).
+    #[serde(default)]
+    pub name: String,
+    /// Top block id, e.g. `minecraft:moss_block` (empty = keep the built-in one).
+    #[serde(default)]
+    pub top: String,
+    /// Layer block under the top (empty = same as `top`).
+    #[serde(default)]
+    pub sub: Option<String>,
+    /// Profile hint: `grass`, `stone`/`bare`, `sand`, `snow`, `gravel`, `mud`, `mesa`.
+    #[serde(default)]
+    pub profile: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SceneMeta {
     pub id: String,
@@ -31,6 +48,9 @@ pub struct SceneMeta {
     pub terrain: Vec<String>,
     #[serde(default)]
     pub biomes: Vec<BiomeDef>,
+    /// Optional material/block overrides (gap 7): resolved by `palette::Palette`.
+    #[serde(default)]
+    pub palette: Vec<PaletteDef>,
     /// `waterCells` etc. are kept out of the struct on purpose.
     #[serde(skip)]
     pub extra: serde_json::Value,
@@ -89,6 +109,10 @@ impl SceneMeta {
             .get("biomes")
             .and_then(|v| serde_json::from_value::<Vec<BiomeDef>>(v.clone()).ok())
             .unwrap_or_default();
+        let palette = value
+            .get("palette")
+            .and_then(|v| serde_json::from_value::<Vec<PaletteDef>>(v.clone()).ok())
+            .unwrap_or_default();
         Ok(SceneMeta {
             id,
             title,
@@ -99,6 +123,7 @@ impl SceneMeta {
             hmax,
             terrain,
             biomes,
+            palette,
             extra: value,
         })
     }

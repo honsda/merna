@@ -7,6 +7,8 @@ scene, any size); this page keeps the values, scenes and reference comparison sp
 
 - Stage 1 (not part of merna): NHDPlus HR + 3DEP rasters → four per-block PNG maps + `meta.js` via
   `build_scenes.py`. Each scene lives in `NHDPlusHR\voxel\worldpainter\exports\<scene>\`.
+  `merna build` can produce the same four maps from a descriptor instead
+  (`examples/band_34_37/scene.toml`; see [`scene-building.md`](scene-building.md)).
 - Stage 2 (what merna replaces): map → playable Minecraft Java world. Previously done by the installed
   WorldPainter 2.26 script host running `NHDPlusHR\voxel\worldpainter\apply_scene.js` with
   `wpscript.exe`. That script and path are untouched; it stays the way to open a scene in the
