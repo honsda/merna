@@ -330,9 +330,22 @@ impl MernaApp {
         for m in msgs {
             match m {
                 SceneMsg::Info(Ok(info)) => {
-                    if self.out.trim().is_empty() {
-                        // Suggest an output folder next to nothing in particular: just the scene id.
-                        self.out = info.id.clone();
+                    // Suggest an output folder in the Minecraft saves directory (the world shows
+                    // up in the game's world list) unless the user typed their own path.
+                    let is_auto = self.out_auto.as_deref() == Some(self.out.trim());
+                    if self.out.trim().is_empty() || is_auto {
+                        self.out_auto = None;
+                        match minecraft_saves_dir().filter(|d| d.is_dir()) {
+                            Some(saves) => {
+                                let suggested = saves
+                                    .join(sanitize_folder_name(&info.id))
+                                    .display()
+                                    .to_string();
+                                self.out = suggested.clone();
+                                self.out_auto = Some(suggested);
+                            }
+                            None => self.out = info.id.clone(),
+                        }
                     }
                     self.scene = SceneState::Loaded(info);
                 }
