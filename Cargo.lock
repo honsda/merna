@@ -1634,6 +1634,7 @@ dependencies = [
  "eframe",
  "egui",
  "merna-core",
+ "png 0.17.16",
  "rfd",
  "serde_json",
 ]

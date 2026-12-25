@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/mernaicontext.png" alt="merna" width="320">
+</p>
+
 # merna
 
 A from-scratch, streaming **raster maps → Minecraft Java (Anvil) exporter** written in Rust. Feed it
@@ -7,41 +11,36 @@ WorldPainter `.world` files. A native desktop app (`merna-gui`) wraps the same e
 WorldPainter-style **world editor**: start a flat world, paint heights, water, materials and biomes,
 save it as a scene folder, and export it straight into your Minecraft saves.
 
+`merna build` also covers the step before the maps: give it a scene descriptor (`scene.toml`) and
+your data — GeoTIFF rasters, GeoPackage/GeoJSON/Shapefile vectors, material and biome rules — and it
+writes the four maps, so a new dataset is a configuration file instead of a one-off script.
+
 It works for **any map shape**: square or rectangular, aligned or unaligned to chunks and regions,
 single-region or hundreds of regions. Memory is bounded by the map *width* (one band of rows at a
-time), never by the map area or height. It is a fast, headless replacement for the WorldPainter export
-step; the specific pipeline this repo was built for (NHDPlus HR / 3DEP, seven sample scenes, WorldPainter
-reference comparison) is documented separately in
-[`docs/case-nhdplus-hr.md`](docs/case-nhdplus-hr.md).
+time), never by the map area or height.
 
-> **Status: implemented, verified, benchmarked.** `merna-core` (library), `merna-cli` (`export`,
-> `verify`, `bench`, `info`, `serve`, `gui`, `completions`) and the HTTP API work, plus a native
-> desktop GUI (`merna-gui`: world editor and exporter). Verified block-for-block against the input
-> maps on synthetic arbitrary-size scenes and on all seven case scenes, and against WorldPainter
-> reference worlds for the case scenes. See [Verification](#verification) and
-> [Performance](#performance-reference-run).
+> **Status.** `merna-core` (library), `merna-build` (data → maps), `merna-cli` (`build`, `export`,
+> `verify`, `bench`, `info`, `serve`, `gui`, `completions`), the HTTP API and the desktop GUI
+> (`merna-gui`) all work. Exports are verified block-for-block against the input maps on synthetic
+> arbitrary-size scenes and against WorldPainter reference worlds. See [Verification](#verification)
+> and [Performance](#performance).
 
 Docs:
 
-- [`docs/case-nhdplus-hr.md`](docs/case-nhdplus-hr.md) — the NHDPlus HR / 3DEP case: scenes, input
-  values, WorldPainter reference comparison, per-scene results and benchmarks.
-- [`docs/band-34-37.md`](docs/band-34-37.md) — the regional 34–37 °N test map: 11,596 × 3,420 blocks,
-  161 regions, NHDPlus HR rivers, rule-based biomes, build/export/verify timings at that size.
-- [`docs/scene-building.md`](docs/scene-building.md) — how a scene is built today, its measured cost
-  profile, and what a generic dataset → scene builder inside merna still needs.
+- [`docs/scene-building.md`](docs/scene-building.md) — building a scene from data: descriptor
+  reference for rasters, vectors, hydrology, rules, palette and biomes.
 - [`docs/worldpainter-analysis.md`](docs/worldpainter-analysis.md) — what WorldPainter does, why it is
   slow, what merna does instead, the mesa/noise port notes and fold calculations.
 
 ## Start it
 
-Requirements: a stable Rust toolchain (edition 2021; developed with 1.101). Build once:
+Requirements: a stable Rust toolchain (edition 2021; developed with 1.101). From the repository root:
 
 ```powershell
-cd C:\Users\asus\Desktop\na\merna
 cargo build --release
 ```
 
-That produces two executables in `target\release\` (on Linux/macOS without `.exe`):
+That produces the executables in `target\release\` (on Linux/macOS without `.exe`):
 
 - `merna.exe` — the command line tool and HTTP API;
 - `merna-gui.exe` — the desktop GUI.
@@ -53,7 +52,7 @@ cargo install --path crates\merna-cli --force
 cargo install --path crates\merna-gui --force
 ```
 
-From here there are four ways to run it:
+From here there are four ways to run it.
 
 **1. The desktop app (`merna-gui`) — world editor and exporter**
 
@@ -185,6 +184,9 @@ merna help | version
 | `--json` | machine-readable output (progress suppressed) |
 | `-q, --quiet` | suppress the progress bar |
 
+`build` options: `--out DIR` (default `<descriptor dir>/<scene id>`), `--force`, `--world DIR` (also
+export the built maps), `--verify` (with `--world`), `--quiet`, `--json`.
+
 - On a terminal, `export` shows a progress bar (regions, chunks, MB, elapsed) and `verify` a spinner;
   when piped or redirected the bar is omitted automatically. `--json` gives a single JSON document
   on stdout (export report, with a `verify` object when requested).
@@ -214,9 +216,9 @@ merna help | version
 
 `ExportOptions` fields (snake_case, same as the CLI): `maps`, `out`, `threads`, `compression`,
 `force`, `regions` (`[[x,z],...]`), `region_range` (`[[x1,z1],[x2,z2]]`), `seed`, `level_name`,
-`level_template`, `no_level`. Each job runs on its own thread; jobs are kept in memory for the
-lifetime of the process. Errors are JSON `{"error": "..."}` with 400 (bad options/maps directory) or
-404 (unknown job).
+`level_template`, `no_level`, `spawn`. Each job runs on its own thread; jobs are kept in memory for
+the lifetime of the process. Errors are JSON `{"error": "..."}` with 400 (bad options/maps directory)
+or 404 (unknown job).
 
 ## Library
 
@@ -227,13 +229,13 @@ let report = export(&ExportOptions::new("maps/my_scene", "out/my_scene"), None, 
 let check = verify(&VerifyOptions {
     maps: "maps/my_scene".into(),
     world: "out/my_scene".into(),
-    reference: None, // or Some("wp_out/saves/my_scene".into())
+    reference: None, // or Some("reference/saves/my_scene".into())
 })?;
 assert!(check.ok);
 ```
 
 Public API: `export`, `verify`, `ExportOptions`, `ExportReport`, `Progress`, `CancelToken`,
-`VerifyOptions`, `VerifyReport`, `SceneMeta`, `MernaError`.
+`VerifyOptions`, `VerifyReport`, `SceneMeta`, `Palette`, `PaletteDef`, `MernaError`.
 
 ## Building a scene from data
 
@@ -243,13 +245,54 @@ material/biome rules, and writes `height.png`, `water.png`, `materials.png`, `bi
 `meta.json` and `meta.js`:
 
 ```powershell
-merna build examples\band_34_37\scene.toml --out out\band
-merna export --maps out\band --out saves\band
+merna build scene.toml --out out\my_scene
+merna export --maps out\my_scene --out saves\my_scene --verify
 ```
 
-The example descriptor rebuilds the 34–37 °N regional map (DEM + NHDPlus HR rivers, lakes, rules,
-palette) from scratch; `docs/scene-building.md` is the schema reference and lists the parity with the
-original Python builder. Every stage is tiled: memory is bounded by the map width, not the area.
+A minimal descriptor — a DEM plus one rule, no vectors:
+
+```toml
+version = 1
+
+[scene]
+id      = "island"
+title   = "Island test"
+crs     = "EPSG:3857"
+bounds  = [-20000.0, -15000.0, 20000.0, 15000.0]   # xmin, ymin, xmax, ymax
+block_m = 30.0
+vert_m  = 20.0
+datum_y = 10                    # world Y for datum_m (0 m here)
+sea_m   = 0.0
+blanket_biome    = "plains"
+blanket_material = "GRASS"
+
+[[layer]]
+map      = "height"
+source   = "dem.tif"
+resample = "bilinear"
+nodata   = "sea"                # nodata cells are 0 m; the sea stage grades them
+
+[[rule]]
+when     = "elev < 5 and slope < 0.05"
+material = "SAND"
+biome    = "beach"
+```
+
+What the descriptor controls:
+
+| area | knobs |
+|---|---|
+| scene | CRS (WGS84/NAD83, Web Mercator, UTM), bounds, block size (horizontal/vertical), datum, sea level, `hoff`, band height (`tile_rows`) and `halo`, spawn point, title, noise field (Perlin or value noise) |
+| rasters | any number of GeoTIFF layers (tiled/striped, any dtype, predictors, overviews): nearest/bilinear/average, `scale`/`offset`, `min`/`max`, nodata policy (`skip`, `nearest`, `sea`, `zero`, `fixed:<m>`, `mask:<layer>`), value → name tables |
+| vectors | GeoPackage, GeoJSON, Shapefile; attribute filters; native reprojection; channels (hydraulic width/depth model, fixed width, whole-block snapping), pools (flat water surface), masks, boundaries; material/biome overrides; priorities |
+| hydrology | cumulative-minimum water surface downstream, bank shelves, pool flood guard, sea shelf and shore ring, terraced bed shapes |
+| rules | two-pass material then biome, first-match-wins with `continue`, expressions over position, elevation, slope, relief, water distance, masks, noise, material and biome; `in`, `between`, `is null`, and `abs`/`sqrt`/`floor`/`round`/`clamp`/`if`/`coalesce`/… |
+| palette | override the top/sub blocks and depth profile of the ten built-in materials, or append new materials (up to 63 blocks) |
+| biomes | add or rename biome entries (key, numeric id, display name) |
+
+The full reference — every key, expression variable and worked example — is in
+[`docs/scene-building.md`](docs/scene-building.md). Every stage is tiled: memory is bounded by the
+map width, not the area.
 
 ## Input contract
 
@@ -261,7 +304,7 @@ Any scene directory with these five files:
 | `water.png` | 8-bit grey; stored water level `= worldY + hoff` on water columns, `0` on dry land |
 | `materials.png` | 8-bit grey; material index `0..9` → block palette below |
 | `biomes.png` | 8-bit grey; index into `meta.biomes` (Minecraft numeric biome id), 1 px per block |
-| `meta.js` / `meta.json` | JSON object (in `meta.js` it may be wrapped in JS); used fields: `id`, `hoff`, `biomes[{key,id,name}]`; optional `title`, `size`, `terrain[]` |
+| `meta.js` / `meta.json` | JSON object (in `meta.js` it may be wrapped in JS); used fields: `id`, `hoff`, `biomes[{key,id,name}]`; optional `title`, `size`, `terrain[]`, `palette[]`, `spawn`, `georef` |
 
 - Size comes from the PNGs themselves; `meta` may also state it as `"size": 256` (square),
   `"size": [width, height]`, or explicit `"width"`/`"height"` keys.
@@ -270,7 +313,7 @@ Any scene directory with these five files:
   RGB/RGBA and 16-bit are accepted and reduced to the first channel).
 - `hoff` is an offset that keeps the 8-bit map values positive (`worldY = png - hoff`). If a
   height/water value maps below the world floor it is clamped by the normal block rules.
-- Material palette (indices as written by the scene builder):
+- Material palette (indices as written by the scene builder, overridable via `meta.palette`):
 
   | index | material | terrain |
   |---|---|---|
@@ -285,6 +328,9 @@ Any scene directory with these five files:
   | 8 | mesa | layered terracotta strata (WorldPainter `Terrain.MESA`) |
   | 9 | red sand | `red_sand` |
 
+- `meta.palette` can replace any material's top/sub block ids and depth profile (`grass`, `stone`,
+  `sand`, `snow`, `gravel`, `mud`, `mesa`), and `meta.terrain` can append new material names past
+  index 9. `merna export` resolves both, so a scene is not limited to the ten built-in materials.
 - Water columns: `water` fills from terrain top + 1 up to the water level when the water level is
   above the terrain; dry columns (`water.png` = 0) get no water. Where the bank is cut to the water
   level the terrain is flush with the top water block, so players can climb out.
@@ -333,35 +379,32 @@ tunnels, ores, biome schemes, pre-1.18 platforms, plugins/scripts, lighting.
 2. **world vs WorldPainter reference** (optional, `--ref DIR`): terrain top height, top block, water
    top and biome cells of the reference chunks. Mesa columns where both worlds have a valid mesa
    strata material can be counted as `mesa_strata_skipped` (WorldPainter's import seed is random and
-   not stored in the exported world — see the case doc).
+   not stored in the exported world).
 
 Verification streams one region at a time: regions run in parallel (results merged in chunk order),
 each chunk is decompressed, compared and dropped before the next one, so RSS depends on the thread
-count and one chunk rather than on the world size. The 155,150-chunk band map takes 20–28 s instead
+count and one chunk rather than on the world size. A 155,150-chunk world verifies in 20–28 s instead
 of 110 s serially and peaks at 200–230 MB RSS (it used to keep every decompressed chunk, 3.06 GB).
 `MERNA_VERIFY_TIMING=1` prints the per-phase split (`load maps`, `scan world`) to stderr.
 
-Generic tests (`cargo test --release`):
+Tests (`cargo test --release`):
 
 - `crates/merna-core/tests/generic.rs` — synthetic scenes of arbitrary size: a 37 × 21 unaligned
   non-square scene (all ten materials, water, three biomes) and a 530 × 520 scene spanning 2 × 2
   regions with a partial last band (1,122 chunks); exports, verifies, checks resume and a
-  single-region filter;
+  single-region filter, and that `meta.title` / `meta.spawn` are honoured;
 - `crates/merna-core/tests/worldpainter.rs` — mesa strata / column / top-layer-depth oracle tests
   against the WorldPainter jars;
+- `crates/merna-build` unit tests — TIFF predictors, CRS transforms, expression parser, rules,
+  terrain noise, shoreline and channel-width logic;
 - doctest in `crates/merna-core/src/lib.rs`.
 
-Case results for the seven NHDPlus HR scenes (0 mismatches against the maps; 0 reference mismatches
-except the random-seed mesa columns and one decorated water column) are in
-[`docs/case-nhdplus-hr.md`](docs/case-nhdplus-hr.md#verification).
-
-## Performance (reference run)
+## Performance
 
 Reference machine: 8-core / 16-thread x86-64 desktop (16 logical CPUs), 16+ GB RAM, Windows, SSD,
 release build. "Core" = the export report's own elapsed time; "wall" = wall clock around the process
 including process start. These are measurements on one machine for representative workload shapes,
 not a hardware guarantee — see [How the numbers vary by machine](#how-the-numbers-vary-by-machine).
-Per-scene case measurements are in [`docs/case-nhdplus-hr.md`](docs/case-nhdplus-hr.md#benchmarks).
 
 | workload | threads | level | core time | wall | throughput | output | peak RSS |
 |---|---|---|---|---|---|---|---|
@@ -390,7 +433,7 @@ compressed chunks — it does not grow with map height, and only linearly (4 byt
 with width. The band buffers are 8 MB at 4096 wide (~112 MB at 56,000 wide); on the reference machine
 peak RSS for the 4096² scene was 26–29 MB.
 
-**Against WorldPainter** (baseline measured on the same reference machine: 2.48 s no-op startup;
+**Against WorldPainter** (baseline measured on the same machine: 2.48 s no-op startup;
 6.36–7.70 s wall for a 256 × 256 scene, single-threaded, ~17 ms CPU/chunk):
 
 | dimension | WorldPainter | merna | fold |
@@ -402,11 +445,10 @@ peak RSS for the 4096² scene was 26–29 MB.
 | 38,000 × 56,000 (8.31 M chunks, 8,250 regions, ~32 GB output) | ~39 CPU-hours → ~2.5 h on 16 cores, **and cannot load** (needs ~20–40 GB+ for tiles and 250 MB per export thread) | ~3.0 min on 16 threads (extrapolated from 46.7 k chunks/s), ~100–200 MB RAM | feasible vs infeasible; **~50× wall** if WP could run |
 | RAM for a 4096² map | ≥250 MB per export thread + world/tile objects | **29 MB** measured peak RSS | **~10–30× less** (more on the full map) |
 
-**Honest verdict on "1000×":** the literal 1000× wall-clock fold is not reached. What the architecture
-does deliver is ~800× less CPU time per chunk, ~350–450× less wall clock on small scenes (where
-WorldPainter's startup and single-threaded region dominate), ~50× less wall clock on large maps
-(extrapolated, if WorldPainter had the RAM and 16 cores), and a memory footprint that turns a
-38k × 56k map from "cannot load" into a ~3-minute, ~150 MB batch job on the reference machine.
+In short: roughly **800× less CPU per chunk**, **350–450× less wall clock on small scenes** (where
+WorldPainter's startup and single-threaded region dominate) and **~50× less wall clock on large
+maps** (extrapolated, if WorldPainter had the RAM and 16 cores), with a memory footprint that turns
+a 38k × 56k map from "cannot load" into a ~3-minute, ~150 MB batch job on the reference machine.
 
 ### How the numbers vary by machine
 
@@ -432,13 +474,23 @@ WorldPainter's startup and single-threaded region dominate), ~50× less wall clo
   plus world/tile objects) and applies to any normal PC.
 - **Measure your own machine:** `merna bench --maps DIR --threads N --levels 1,3,6,9 --json` reports
   `logical_cpus`, `threads`, and per-level timings, throughput and output bytes; time `merna export`
-  for wall clock and compare against `wpscript` on the same box.
+  for wall clock and compare against WorldPainter on the same machine.
 
 ## Repository
 
+<p align="left">
+  <img src="docs/mernaiconnotext.png" alt="merna icon" width="72">
+</p>
+
 - Remote: <https://github.com/honsda/merna>
-- Workspace: `crates/merna-core` (library), `crates/merna-cli` (CLI + HTTP API), `crates/merna-gui` (egui/eframe desktop GUI)
+- Workspace:
+  - `crates/merna-core` — the streaming exporter library (PNG maps + metadata → Anvil world);
+  - `crates/merna-build` — data → maps: GeoTIFF/vector ingestion, hydrology, rules, tiled builder;
+  - `crates/merna-cli` — command line tool and HTTP API;
+  - `crates/merna-gui` — egui/eframe desktop world editor and exporter.
+- Icons: `docs/mernaicontext.png` (wordmark) and `docs/mernaiconnotext.png` (mark).
 - Reference implementation for comparison: <https://github.com/Captain-Chaos/WorldPainter> (GPL-3.0;
   analyzed at commit `8e3329a`, version 2.27.2-SNAPSHOT — analysis only, no code copied; mesa/Perlin
   arithmetic was ported from the published algorithm and verified against the installed jars as an
-  oracle)
+  oracle).
+- License: MIT.
