@@ -112,6 +112,49 @@ impl TreeSpec {
             k => k,
         };
         hs /= 3;
+        Some(Tree::for_kind(kind, hs))
+    }
+}
+
+impl TreeKind {
+    /// Brush/scene code: 0 none, 1 oak, 2 birch, 3 spruce, 4 mixed.
+    pub fn code(self) -> u8 {
+        match self {
+            TreeKind::Oak => 1,
+            TreeKind::Birch => 2,
+            TreeKind::Spruce => 3,
+            TreeKind::Mixed => 4,
+        }
+    }
+
+    pub fn from_code(code: u8) -> Option<TreeKind> {
+        match code {
+            1 => Some(TreeKind::Oak),
+            2 => Some(TreeKind::Birch),
+            3 => Some(TreeKind::Spruce),
+            4 => Some(TreeKind::Mixed),
+            _ => None,
+        }
+    }
+}
+
+/// A tree painted at `(x, z)` regardless of the terrain suitability rules.
+pub fn painted(kind: TreeKind, seed: u64, x: i32, z: i32) -> Tree {
+    let mut hs = hash(seed, x, z);
+    let kind = match kind {
+        TreeKind::Mixed => match hs % 3 {
+            0 => TreeKind::Oak,
+            1 => TreeKind::Birch,
+            _ => TreeKind::Spruce,
+        },
+        k => k,
+    };
+    hs /= 3;
+    Tree::for_kind(kind, hs)
+}
+
+impl Tree {
+    fn for_kind(kind: TreeKind, hs: u64) -> Tree {
         let trunk = match kind {
             TreeKind::Spruce => 5 + (hs % 3) as i32,
             TreeKind::Birch => 5 + (hs % 2) as i32,
@@ -122,11 +165,9 @@ impl TreeSpec {
             TreeKind::Spruce => (B_SPRUCE_LOG, B_SPRUCE_LEAVES),
             _ => (B_OAK_LOG, B_OAK_LEAVES),
         };
-        Some(Tree { log, leaves, trunk })
+        Tree { log, leaves, trunk }
     }
-}
 
-impl Tree {
     /// Visit every block of the tree (trunk, then canopy).
     pub fn blocks(&self, x: i32, y: i32, z: i32, mut f: impl FnMut(i32, i32, i32, u16)) {
         for dy in 1..=self.trunk {

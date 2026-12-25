@@ -35,6 +35,7 @@ pub enum Tool {
     Water,
     Material,
     Biome,
+    Tree,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -57,6 +58,7 @@ struct Snapshot {
     water: Vec<f32>,
     mat: Vec<u8>,
     biome: Vec<u8>,
+    tree: Vec<u8>,
 }
 
 struct StrokeState {
@@ -82,6 +84,8 @@ pub struct Editor {
     water_level: f32,
     material: usize,
     biome: usize,
+    /// Tree brush value: 0 erases, 1 oak, 2 birch, 3 spruce.
+    tree_kind: u8,
 
     preview_tex: Option<egui::TextureHandle>,
     preview_dims: (usize, usize),
@@ -141,6 +145,7 @@ impl Editor {
             water_level,
             material: 0,
             biome: 0,
+            tree_kind: 1,
             preview_tex: None,
             preview_dims: (0, 0),
             preview_dirty: true,
@@ -177,6 +182,7 @@ impl Editor {
             water: self.world.water.clone(),
             mat: self.world.mat.clone(),
             biome: self.world.biome.clone(),
+            tree: self.world.tree.clone(),
         }
     }
 
@@ -185,6 +191,7 @@ impl Editor {
         self.world.water = s.water;
         self.world.mat = s.mat;
         self.world.biome = s.biome;
+        self.world.tree = s.tree;
         self.dirty = true;
         self.preview_dirty = true;
     }
@@ -246,6 +253,7 @@ impl Editor {
         let water_level = self.water_level;
         let material = self.material;
         let biome = self.biome;
+        let tree_kind = self.tree_kind;
         let w = &mut self.world;
         let (ww, wh) = (w.width as i32, w.height as i32);
         if ww == 0 || wh == 0 {
@@ -364,6 +372,16 @@ impl Editor {
                             continue;
                         }
                         w.biome[idx(x, z)] = b;
+                    }
+                }
+            }
+            Tool::Tree => {
+                for z in z0..=z1 {
+                    for x in x0..=x1 {
+                        if falloff(x, z).is_none() {
+                            continue;
+                        }
+                        w.tree[idx(x, z)] = tree_kind;
                     }
                 }
             }
@@ -979,6 +997,7 @@ impl MernaApp {
                     Tool::Water => Color32::from_rgb(120, 190, 255),
                     Tool::Material => Color32::from_rgb(170, 240, 150),
                     Tool::Biome => Color32::from_rgb(225, 165, 255),
+                    Tool::Tree => Color32::from_rgb(120, 220, 130),
                 };
                 painter.circle_filled(
                     c,
@@ -1484,6 +1503,8 @@ fn editor_tools_ui(ui: &mut egui::Ui, ed: &mut Editor, _actions: &mut Vec<Act>) 
             .on_hover_text("Paint the surface material");
         ui.selectable_value(&mut ed.tool, Tool::Biome, "Biome")
             .on_hover_text("Paint the biome");
+        ui.selectable_value(&mut ed.tool, Tool::Tree, "Trees")
+            .on_hover_text("Plant or erase trees; pick the kind below");
     });
     ui.add_space(4.0);
     ui.label(RichText::new("Brush radius").small().color(MUTED));
@@ -1614,6 +1635,34 @@ fn editor_tools_ui(ui: &mut egui::Ui, ed: &mut Editor, _actions: &mut Vec<Act>) 
                     }
                 });
             }
+        }
+        Tool::Tree => {
+            ui.label(RichText::new("Tree to plant").small().color(MUTED));
+            for (code, name, rgb) in [
+                (0u8, "Eraser (no tree)", [0.55, 0.55, 0.55]),
+                (1, "Oak", [0.28, 0.52, 0.22]),
+                (2, "Birch", [0.62, 0.72, 0.42]),
+                (3, "Spruce", [0.16, 0.36, 0.24]),
+            ] {
+                let col = Color32::from_rgb(
+                    (rgb[0] * 255.0) as u8,
+                    (rgb[1] * 255.0) as u8,
+                    (rgb[2] * 255.0) as u8,
+                );
+                ui.horizontal(|ui| {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                    ui.painter().rect_filled(rect, 2.0, col);
+                    if ui.selectable_label(ed.tree_kind == code, name).clicked() {
+                        ed.tree_kind = code;
+                    }
+                });
+            }
+            ui.label(
+                RichText::new("Painted trees win over the export's scatter setting and are planted on any material. The brush sets one tree per column; a radius of 1-2 gives a sapling-sized dot, larger radii give a small grove.")
+                    .small()
+                    .color(MUTED),
+            );
         }
     }
 }

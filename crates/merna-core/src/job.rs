@@ -10,7 +10,7 @@ use crate::palette::Palette;
 use crate::png::RowReader;
 use crate::region::write_region;
 use crate::terrain::{majority_biome_id, mesa_offset, BiomeTable, MAT_MESA};
-use crate::tree::{self, TreeSpec, TREE_DY};
+use crate::tree::{self, TreeKind, TreeSpec, TREE_DY};
 use crate::MernaError;
 use libdeflater::{CompressionError, CompressionLvl, Compressor};
 use rayon::prelude::*;
@@ -164,6 +164,9 @@ struct Band {
     w: Vec<u8>,
     m: Vec<u8>,
     b: Vec<u8>,
+    /// Painted trees: 0 none, else a `TreeKind` code (`trees.png`).
+    t: Vec<u8>,
+    has_trees: bool,
 }
 
 impl Band {
@@ -177,6 +180,8 @@ impl Band {
             w: Vec::new(),
             m: Vec::new(),
             b: Vec::new(),
+            t: Vec::new(),
+            has_trees: false,
         }
     }
 }
@@ -274,11 +279,13 @@ fn fill_columns(
     }
 }
 
-/// Write the deterministic tree overlay into `cols` for chunk `(cx, cz)`.
+/// Write the tree overlay into `cols` for chunk `(cx, cz)`.
 ///
-/// Roots within `TREE_RADIUS` of the chunk are considered (canopies are radius 2). Roots outside
-/// the map are skipped so no tree hangs over the world border; roots outside the current band are
-/// read from the nearest band row (only the first/last band row can differ).
+/// A painted column (`trees.png`, code 1..=4) always gets its tree. Other columns use the optional
+/// deterministic `spec` (seed + terrain suitability). Roots within `TREE_RADIUS` of the chunk are
+/// considered (canopies are radius 2); roots outside the map are skipped so no tree hangs over the
+/// world border; roots outside the current band are read from the nearest band row (only the
+/// first/last band row can differ).
 #[allow(clippy::too_many_arguments)]
 fn fill_trees(
     cols: &mut ChunkColumns,
@@ -287,7 +294,7 @@ fn fill_trees(
     band: &Band,
     hoff: i32,
     seed: u64,
-    spec: TreeSpec,
+    spec: Option<TreeSpec>,
 ) {
     cols.deco = [0; 256 * TREE_DY];
     cols.deco_top = i32::MIN;
@@ -297,18 +304,23 @@ fn fill_trees(
     let band_z1 = band_z0 + band.rows as i32 - 1;
     let x0 = cx * 16;
     let z0 = cz * 16;
-    let read = |wx: i32, wz: i32| -> Option<(i32, i32, u8)> {
+    let read = |wx: i32, wz: i32| -> Option<(i32, i32, u8, u8)> {
         if wx < 0 || wz < 0 || wx >= width || wz >= height {
             return None;
         }
         let wz = wz.clamp(band_z0, band_z1);
         let i = (wz - band_z0) as usize * band.width as usize + wx as usize;
-        Some((band.h[i] as i32 - hoff, band.w[i] as i32 - hoff, band.m[i]))
+        Some((
+            band.h[i] as i32 - hoff,
+            band.w[i] as i32 - hoff,
+            band.m[i],
+            band.t[i],
+        ))
     };
     let r = tree::TREE_RADIUS;
     for rz in z0 - r..=z0 + 15 + r {
         for rx in x0 - r..=x0 + 15 + r {
-            let Some((h, w, mat)) = read(rx, rz) else {
+            let Some((h, w, mat, painted)) = read(rx, rz) else {
                 continue;
             };
             let mut slope = 0;
@@ -325,7 +337,12 @@ fn fill_trees(
             if !open {
                 continue;
             }
-            let Some(tree) = spec.tree_at(seed, rx, rz, h, mat, w > h, slope) else {
+            let tree = if let Some(kind) = TreeKind::from_code(painted) {
+                Some(tree::painted(kind, seed, rx, rz))
+            } else {
+                spec.and_then(|s| s.tree_at(seed, rx, rz, h, mat, w > h, slope))
+            };
+            let Some(tree) = tree else {
                 continue;
             };
             tree.blocks(rx, h, rz, |bx, by, bz, id| {
@@ -357,6 +374,7 @@ mod tests {
         band.h = vec![128; 256]; // world Y 64 with hoff 64
         band.w = vec![64; 256]; // world Y 0 (dry)
         band.m = vec![0; 256]; // grass
+        band.t = vec![0; 256]; // no painted trees
         let baseline = || {
             let mut cols = ChunkColumns::default();
             cols.h = [64; 256];
@@ -366,14 +384,32 @@ mod tests {
         };
         let spec = tree::parse("oak:100").unwrap().unwrap();
         let mut cols = baseline();
-        fill_trees(&mut cols, 0, 0, &band, 64, 1, spec);
+        fill_trees(&mut cols, 0, 0, &band, 64, 1, Some(spec));
         assert!(cols.deco.iter().any(|&b| b != 0));
         assert!(cols.deco_top > 64);
 
         // The same terrain and seed produce the same overlay.
         let mut again = baseline();
-        fill_trees(&mut again, 0, 0, &band, 64, 1, spec);
+        fill_trees(&mut again, 0, 0, &band, 64, 1, Some(spec));
         assert_eq!(cols.deco, again.deco);
+
+        // A painted column plants even without a spec (and on any material).
+        let mut painted = band;
+        painted.t = vec![0; 256];
+        painted.t[5 * 16 + 5] = TreeKind::Spruce.code();
+        let mut cols = baseline();
+        fill_trees(&mut cols, 0, 0, &painted, 64, 1, None);
+        assert!(cols.deco.iter().any(|&b| b == crate::terrain::B_SPRUCE_LOG));
+        // Nothing is scattered away from the painted root: every block sits over its column.
+        for tz in 0..16usize {
+            for tx in 0..16usize {
+                if (tx as i32 - 5).abs() > 2 || (tz as i32 - 5).abs() > 2 {
+                    let ci = tz * 16 + tx;
+                    let col = &cols.deco[ci * TREE_DY..(ci + 1) * TREE_DY];
+                    assert!(col.iter().all(|&b| b == 0), "stray tree at {tx},{tz}");
+                }
+            }
+        }
     }
 }
 
@@ -419,9 +455,7 @@ fn build_region(
             let mut out = Vec::with_capacity(slice.len());
             for &(li, cx, cz) in slice {
                 fill_columns(&mut w.cols, cx, cz, band, hoff, biomes, pal);
-                if let Some(spec) = trees {
-                    fill_trees(&mut w.cols, cx, cz, band, hoff, seed, spec);
-                }
+                fill_trees(&mut w.cols, cx, cz, band, hoff, seed, trees);
                 build_chunk_nbt(cx, cz, &w.cols, biomes, pal, &mut w.cscratch, &mut w.nbt);
                 let raw_len = w.nbt.len() as u64;
                 let clen = w.compress();
@@ -464,6 +498,12 @@ pub fn export(
     let mut rw = RowReader::open(&opts.maps.join("water.png"))?;
     let mut rm = RowReader::open(&opts.maps.join("materials.png"))?;
     let mut rb = RowReader::open(&opts.maps.join("biomes.png"))?;
+    // Optional painted-tree layer (0 none, 1..=4 tree kind); absent means no painted trees.
+    let mut rt = if opts.maps.join("trees.png").is_file() {
+        Some(RowReader::open(&opts.maps.join("trees.png"))?)
+    } else {
+        None
+    };
     let width = rh.width();
     let height = rh.height();
     for (name, w, h) in [
@@ -474,6 +514,15 @@ pub fn export(
         if (w, h) != (width, height) {
             return Err(MernaError::msg(format!(
                 "{name} is {w}x{h} but height.png is {width}x{height}"
+            )));
+        }
+    }
+    if let Some(r) = &rt {
+        if (r.width(), r.height()) != (width, height) {
+            return Err(MernaError::msg(format!(
+                "trees.png is {}x{} but height.png is {width}x{height}",
+                r.width(),
+                r.height()
             )));
         }
     }
@@ -595,6 +644,7 @@ pub fn export(
         let mut band = Band::new(width, height);
         let center_row = height / 2;
         let mut regions_done = 0usize;
+        let mut painted_seen = false;
 
         for bz in 0..nrz {
             let row0 = bz as u32 * 512;
@@ -606,6 +656,8 @@ pub fn export(
             band.w.resize(n, 0);
             band.m.resize(n, 0);
             band.b.resize(n, 0);
+            band.t.resize(n, 0);
+            band.has_trees = false;
             for r in 0..rows as usize {
                 let off = r * width as usize;
                 let dst = &mut band.h[off..off + width as usize];
@@ -624,7 +676,15 @@ pub fn export(
                 if !rb.read_row_into(dst).map_err(MernaError::msg)? {
                     return Err(MernaError::msg("biomes.png ended early"));
                 }
+                if let Some(rt) = rt.as_mut() {
+                    let dst = &mut band.t[off..off + width as usize];
+                    if !rt.read_row_into(dst).map_err(MernaError::msg)? {
+                        return Err(MernaError::msg("trees.png ended early"));
+                    }
+                    band.has_trees |= dst.iter().any(|&v| v != 0);
+                }
             }
+            painted_seen |= band.has_trees;
 
             let want_row = spawn.map(|s| s.2).unwrap_or(center_row as i32);
             let needs_pick = spawn.map(|s| s.1 <= 0).unwrap_or(true);
@@ -684,6 +744,12 @@ pub fn export(
         }
         if let Some(s) = spawn {
             report.spawn = s;
+        }
+        if painted_seen {
+            report.trees = Some(match &report.trees {
+                Some(t) => format!("{t} + painted"),
+                None => "painted".to_string(),
+            });
         }
     }
 

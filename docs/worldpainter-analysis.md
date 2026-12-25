@@ -347,7 +347,7 @@ core and grows from there. This is the honest gap list, grouped by area. "Editor
 | water | water level, flood/fill tools, finite water | fill/dry columns to a level; flooded terrain when lowered below it |
 | surface materials | ~50 terrain types, custom block mixes, per-layer blocks | 10 fixed materials (grass, podzol, stone, sand, snow, gravel, mud, desert, mesa, red sand) + deterministic sub-layer and mesa strata |
 | biomes | full biome list, biome schemes (random by height/soil) | 16 common biomes painted per column; no schemes |
-| trees / objects | tree layers, custom objects, schematics (`.schem`, `.bo2/.bo3`), population | deterministic seed-derived oak/birch/spruce/mixed scatter over dry flat grass/podzol (`--trees`, 1–100 % density); no custom objects, schematics or block entities |
+| trees / objects | tree layers, custom objects, schematics (`.schem`, `.bo2/.bo3`), population | painted per-column tree layer (`trees.png`, painted in the GUI's Trees brush: oak/birch/spruce/mixed, wins over scatter, any material) and deterministic seed-derived oak/birch/spruce/mixed scatter over dry flat grass/podzol (`--trees`, 1–100 % density); no custom objects, schematics or block entities |
 | caves / underground | cave/tunnel layers, caverns, ores, resources | **missing** — solid stone below the surface, no caves or ores |
 | layers | stacked terrain layers, visibility, 3D/combined layers | **missing** — one surface layer plus generated sub-layers |
 | dimensions | overworld, nether, end, custom dimensions | overworld only; `level.dat` still carries default nether/end generators |
@@ -355,7 +355,7 @@ core and grows from there. This is the honest gap list, grouped by area. "Editor
 | block palette | arbitrary block IDs, block mixes, resource packs | fixed 10-material palette baked into `merna-core` |
 | lighting / leaf decay | computes block light, sky light and leaf distance | intentionally absent — the game relights on first load |
 | undo | effectively unlimited, persistent history | in-memory undo/redo, 1–32 steps depending on map size (~192 MB budget) |
-| 3D view | 3D terrain preview with height/slope colouring | read-only orbit preview (decimated heightfield, material colours, water); no 3D painting |
+| 3D view | 3D terrain preview with height/slope colouring | read-only orbit preview of flat-shaded blocks (top faces plus exposed, camera-facing side faces; hidden-face and backface culling; painted trees as trunk and canopy cubes); no 3D painting |
 | scripting / plugins | JavaScript scripting, plugin API, custom brushes | none; `merna-build` descriptors and the HTTP API are the extension points |
 | platforms | 1.2–1.21+, Java edition | 1.18.2–1.21.8 Java edition (one chunk encoder, `level.dat` retagged per target) |
 | automation | GUI-centric, script host | CLI, HTTP API, scene descriptors, resume/region filters |

@@ -499,7 +499,13 @@ fn print_export_report(r: &ExportReport) {
         payload_pct
     );
     if let Some(t) = &r.trees {
-        println!("  trees: {t} (deterministic scatter, derived from the seed and terrain)");
+        if t == "painted" {
+            println!("  trees: painted from trees.png (no scatter)");
+        } else if t.ends_with("+ painted") {
+            println!("  trees: {t} (painted trees from trees.png plus deterministic scatter)");
+        } else {
+            println!("  trees: {t} (deterministic scatter, derived from the seed and terrain)");
+        }
     }
 }
 

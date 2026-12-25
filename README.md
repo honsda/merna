@@ -83,17 +83,22 @@ or drop a folder containing `height.png` on the window) and paint it:
   tool to flood it, raise it to make islands.
 - **Material** and **Biome** tools — paint any of the 10 surface materials or any biome in the
   scene's biome table.
+- **Trees** tool — paint trees (oak, birch, spruce or the eraser) straight onto the terrain with the
+  brush; the painted layer is saved as `trees.png` next to the other rasters. Painted trees are
+  planted on any material and take precedence over the exporter's `--trees` scatter.
 - **Viewport** — left button paints, right/middle drag pans, wheel or pinch zooms around the cursor,
   **Fit view** resets. The live preview is shaded (hillshade, material colour, water depth, biome
   tint); the readout in the bottom-left shows zoom, x/z, height, water, material and biome under the
   cursor.
-- **3D view** (History & view) — a read-only orbit preview of the painted terrain and water. Drag to
-  rotate, wheel/pinch to zoom, double-click or `R` resets the camera (**Reset camera** does the same).
-  Switching back to the 2D viewport resumes painting; edits show up in 3D immediately.
+- **3D view** (History & view) — a read-only orbit preview of the painted terrain and water drawn as
+  flat-shaded blocks: one top face per cell plus only the exposed side faces (hidden-face culling)
+  that face the camera (backface culling), with painted trees shown as a trunk and canopy cube.
+  Drag to rotate, wheel/pinch to zoom, double-click or `R` resets the camera (**Reset camera** does
+  the same). Switching back to the 2D viewport resumes painting; edits show up in 3D immediately.
 - **Undo / Redo** — buttons or Ctrl+Z, Ctrl+Shift+Z, Ctrl+Y (up to 32 steps, fewer on very large maps
   to keep memory bounded).
 - **Save / Save as…** — write the scene back out as `height.png`, `water.png`, `materials.png`,
-  `biomes.png` and `meta.json`. When saving into an existing scene folder, rasters that did not change
+  `biomes.png` (plus `trees.png` when trees are painted) and `meta.json`. When saving into an existing scene folder, rasters that did not change
   are left untouched and `meta.js` is kept (the exporter reads `meta.json` first).
 - **Export world** — stages the edited world in a scratch folder and runs the same streaming exporter
   as the CLI. The output folder defaults to `%APPDATA%\.minecraft\saves\<name>` when Minecraft is
@@ -123,7 +128,8 @@ result. **Verify only** checks an existing world.
 merna export --maps C:\path\to\scene --out C:\path\to\world --force
 ```
 
-`--maps` is a directory with `height.png`, `water.png`, `materials.png`, `biomes.png` and `meta.js`
+`--maps` is a directory with `height.png`, `water.png`, `materials.png`, `biomes.png` (optionally
+`trees.png`) and `meta.js`
 (or `meta.json`). `--out` is created if needed and receives `level.dat` and `region\r.x.z.mca`. To play
 the result, copy the output directory into your Minecraft saves folder (e.g.
 `%APPDATA%\.minecraft\saves\<name>`) and open it in Minecraft Java Edition 1.18.2+.
@@ -170,7 +176,7 @@ merna help | version
 
 | flag | meaning |
 |---|---|
-| `-m, --maps DIR` | maps directory (`height.png`, `water.png`, `materials.png`, `biomes.png`, `meta.js`/`meta.json`) |
+| `-m, --maps DIR` | maps directory (`height.png`, `water.png`, `materials.png`, `biomes.png`, optional `trees.png`, `meta.js`/`meta.json`) |
 | `-o, --out DIR` | output world directory (`region/*.mca` + `level.dat`) |
 | `-j, --threads N` | worker threads (default: all logical CPUs) |
 | `-c, --compression 1..12` | libdeflate zlib level (default 6) |
@@ -213,12 +219,19 @@ is preserved. The export report (and `--json`) includes the resulting `mc_versio
 
 ### Trees
 
-Trees are derived, not painted: with `--trees oak` (or `birch`, `spruce`, `mixed`) the exporter
-scatters them deterministically from the world seed over dry, flat grass/podzol columns, so the same
-scene and seed always give the same forest and no extra raster is needed. A density such as
-`--trees oak:8` raises the share of suitable columns that carry a tree (default 4 %). Trunks and
-canopies are written into the chunk sections above the terrain and water surface; heightmaps stay
-terrain-only, and `--verify` accepts tree blocks above the surface.
+Trees can be painted or scattered. A painted `trees.png` (8-bit grey, 1 px per block: 0 no tree,
+1 oak, 2 birch, 3 spruce, 4 mixed) is written by the GUI's **Trees** brush and can also be made by
+hand; the exporter plants one tree on every nonzero column, on any material, regardless of the
+terrain rules below.
+
+Unpainted columns can be filled by a deterministic scatter: with `--trees oak` (or `birch`, `spruce`,
+`mixed`) the exporter derives trees from the world seed over dry, flat grass/podzol columns, so the
+same scene and seed always give the same forest and no extra raster is needed. A density such as
+`--trees oak:8` raises the share of suitable columns that carry a tree (default 4 %). Painted trees
+win on columns they cover and the scatter fills the rest; the export report names the mode (`painted`,
+`oak:8`, or `oak:8 + painted`). Trunks and canopies are written into the chunk sections above the
+terrain and water surface; heightmaps stay terrain-only, and `--verify` accepts tree blocks above
+the surface.
 
 - On a terminal, `export` shows a progress bar (regions, chunks, MB, elapsed) and `verify` a spinner;
   when piped or redirected the bar is omitted automatically. `--json` gives a single JSON document
@@ -341,6 +354,7 @@ Any scene directory with these five files:
 | `water.png` | 8-bit grey; stored water level `= worldY + hoff` on water columns, `0` on dry land |
 | `materials.png` | 8-bit grey; material index `0..9` → block palette below |
 | `biomes.png` | 8-bit grey; index into `meta.biomes` (Minecraft numeric biome id), 1 px per block |
+| `trees.png` | optional 8-bit grey; painted trees, 1 px per block: 0 none, 1 oak, 2 birch, 3 spruce, 4 mixed |
 | `meta.js` / `meta.json` | JSON object (in `meta.js` it may be wrapped in JS); used fields: `id`, `hoff`, `biomes[{key,id,name}]`; optional `title`, `size`, `terrain[]`, `palette[]`, `spawn`, `georef` |
 
 - Size comes from the PNGs themselves; `meta` may also state it as `"size": 256` (square),

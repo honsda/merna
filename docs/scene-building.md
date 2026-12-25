@@ -20,7 +20,10 @@ merna build examples/synthetic/scene.toml --out out/synthetic --world saves/synt
 
 `build` writes `height.png`, `water.png`, `materials.png`, `biomes.png`, `meta.json` and `meta.js`
 into `--out` (default: the descriptor's directory plus the scene id). `--force` rebuilds over an
-existing folder; `--json` prints the report as JSON; `--quiet` drops the progress lines.
+existing folder; `--json` prints the report as JSON; `--quiet` drops the progress lines. A scene
+may also carry an optional `trees.png` (0 none, 1 oak, 2 birch, 3 spruce, 4 mixed per block),
+written by the GUI's Trees brush; `export` plants those trees on any material and lets `--trees`
+scatter fill the unpainted columns.
 
 The export step targets the oldest supported Minecraft format (1.18.2) by default, so the world
 opens in every 1.18.2+ release. Pass `--mc-version` (`--mcv`) to `export` or `build` to tag

@@ -78,6 +78,8 @@ pub struct WorldMap {
     pub water: Vec<f32>,
     pub mat: Vec<u8>,
     pub biome: Vec<u8>,
+    /// Painted trees per column: 0 none, 1 oak, 2 birch, 3 spruce, 4 mixed.
+    pub tree: Vec<u8>,
 }
 
 impl WorldMap {
@@ -130,6 +132,7 @@ impl WorldMap {
             water: vec![(base - 1.0).max(0.0); n],
             mat: vec![mat; n],
             biome: vec![biome; n],
+            tree: vec![0; n],
         }
     }
 
@@ -139,6 +142,12 @@ impl WorldMap {
         let mut rw = RowReader::open(&dir.join("water.png"))?;
         let mut rm = RowReader::open(&dir.join("materials.png"))?;
         let mut rb = RowReader::open(&dir.join("biomes.png"))?;
+        // Optional painted-tree layer; scenes without one simply have no trees.
+        let mut rt = if dir.join("trees.png").is_file() {
+            Some(RowReader::open(&dir.join("trees.png"))?)
+        } else {
+            None
+        };
         let width = rh.width();
         let height = rh.height();
         if width == 0 || height == 0 {
@@ -188,10 +197,12 @@ impl WorldMap {
         let mut water = vec![0f32; n];
         let mut mat = vec![0u8; n];
         let mut biome = vec![0u8; n];
+        let mut tree = vec![0u8; n];
         let mut row_h = vec![0u8; w];
         let mut row_w = vec![0u8; w];
         let mut row_m = vec![0u8; w];
         let mut row_b = vec![0u8; w];
+        let mut row_t = vec![0u8; w];
         for z in 0..height as usize {
             let o = z * w;
             if !rh.read_row_into(&mut row_h)? {
@@ -206,11 +217,17 @@ impl WorldMap {
             if !rb.read_row_into(&mut row_b)? {
                 return Err("biomes.png ended early".into());
             }
+            if let Some(rt) = rt.as_mut() {
+                if !rt.read_row_into(&mut row_t)? {
+                    return Err("trees.png ended early".into());
+                }
+            }
             for x in 0..w {
                 heights[o + x] = row_h[x] as f32 - hoff as f32;
                 water[o + x] = row_w[x] as f32 - hoff as f32;
                 mat[o + x] = row_m[x];
                 biome[o + x] = row_b[x];
+                tree[o + x] = row_t[x];
             }
         }
 
@@ -267,6 +284,7 @@ impl WorldMap {
             water,
             mat,
             biome,
+            tree,
         })
     }
 
@@ -281,6 +299,7 @@ impl WorldMap {
         let mut wbuf = vec![0u8; n];
         let mut mbuf = vec![0u8; n];
         let mut bbuf = vec![0u8; n];
+        let mut tbuf = vec![0u8; n];
         let max_b = self.biomes.len().saturating_sub(1) as u8;
         let mut hmin = i32::MAX;
         let mut hmax = i32::MIN;
@@ -291,6 +310,7 @@ impl WorldMap {
             hbuf[i] = (hy + self.hoff).clamp(0, 255) as u8;
             wbuf[i] = (self.water[i].round() as i32 + self.hoff).clamp(0, 255) as u8;
             mbuf[i] = self.mat[i];
+            tbuf[i] = self.tree.get(i).copied().unwrap_or(0);
             bbuf[i] = if self.biomes.is_empty() {
                 0
             } else {
@@ -317,6 +337,14 @@ impl WorldMap {
                 continue;
             }
             write_gray_png(&path, self.width.max(1), self.height.max(1), buf)?;
+        }
+        // `trees.png` is optional: keep it only when there are painted trees or it already exists
+        // (so erasing the last tree clears the file instead of leaving a stale layer behind).
+        let tree_path = dir.join("trees.png");
+        if tbuf.iter().any(|&t| t != 0) || tree_path.is_file() {
+            if !same_bytes(&tree_path, &tbuf) {
+                write_gray_png(&tree_path, self.width.max(1), self.height.max(1), &tbuf)?;
+            }
         }
 
         let size = if self.width == self.height {
@@ -530,6 +558,11 @@ pub fn render_preview(w: &WorldMap, max_side: u32) -> Preview {
                     base[2] * 0.62 + tint[2] * 0.38,
                 ]
             };
+            let rgb = if w.tree.get(i).copied().unwrap_or(0) != 0 {
+                [0.20, 0.46, 0.18]
+            } else {
+                rgb
+            };
             let hx = (w.heights[z * width + xr] - w.heights[z * width + xl]) / (2.0 * sx);
             let hz = (w.heights[zr * width + x] - w.heights[zl * width + x]) / (2.0 * sx);
             let shade = (0.96 - hx * 0.55 - hz * 0.55).clamp(0.45, 1.30);
@@ -550,5 +583,32 @@ pub fn render_preview(w: &WorldMap, max_side: u32) -> Preview {
         width: pw,
         height: ph,
         pixels,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn painted_trees_roundtrip_and_clear() {
+        let dir = std::env::temp_dir().join(format!("merna_world_trees_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut w = WorldMap::new_flat("t", "Test", 8, 8, 64, 0, 0);
+        let i = w.index(2, 3);
+        w.tree[i] = 2;
+        w.save(&dir).unwrap();
+        assert!(dir.join("trees.png").is_file());
+        let back = WorldMap::load(&dir).unwrap();
+        assert_eq!(back.tree[w.index(2, 3)], 2);
+        assert_eq!(back.tree.iter().filter(|&&t| t != 0).count(), 1);
+
+        // Erasing every tree leaves an all-zero layer (no stale trees on reload).
+        let mut cleared = back;
+        cleared.tree.iter_mut().for_each(|t| *t = 0);
+        cleared.save(&dir).unwrap();
+        let again = WorldMap::load(&dir).unwrap();
+        assert!(again.tree.iter().all(|&t| t == 0));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1332,6 +1332,9 @@ fn outcome_body(ui: &mut egui::Ui, o: &Outcome) {
                 "not written"
             }
         ));
+        if let Some(t) = &r.trees {
+            details.push(format!("trees: {t}"));
+        }
         if r.regions_skipped > 0 {
             details.push(format!(
                 "{} existing region(s) left untouched (overwrite is off)",
