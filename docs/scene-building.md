@@ -127,7 +127,8 @@ biomes, and masks are OR-ed. A raster's CRS must equal the scene CRS (reprojecti
 | `elev_field` | — | pool elevation (m); without it the DEM median inside the polygon is used |
 | `width_coeff`, `depth_coeff`, `depth_exp` | `8`, `0.4`, `0.4` | hydraulic geometry: `w = c·√Q`, `d = c·Q^e` |
 | `width_m` | — | fixed width instead of the hydraulic model |
-| `min_width_m`, `max_width_m`, `max_depth_m` | `60`, —, — | clamps |
+| `min_width_m`, `max_width_m`, `max_depth_m` | `60`, —, — | clamps on the hydraulic model |
+| `round_width`, `min_width_blocks` | `false`, — | snap the width to whole blocks (`max(1, round(w / block_m))`) and floor it — at coarse blocks a creek and a main stem are otherwise both 1 block wide |
 | `water` | `terrain` | `sea` pins a pool to the sea level |
 | `mask` | layer name | mask variable for `kind = "mask"` |
 | `buffer_m` | — | mask buffer |
@@ -272,9 +273,11 @@ the reference).
 ## 6. What is still missing
 
 * **Hydraulic detail at coarse blocks.** Widths are metres-in-blocks (`w/block_m`), so at 120 m a
-  27 m creek and a 200 m river are both ~1 block wide; the reference snaps to whole blocks
-  (`max(1, round(w_m/block))`), which makes big rivers visibly wider. A `min_width_blocks` /
-  `round_width` pair of knobs would close it.
+  27 m creek and a 200 m river are both ~1 block wide. `round_width = true` snaps to whole blocks
+  (`max(1, round(w_m/block_m))`), like the reference, but it only adds ~0.5 % of channel cells on
+  this map (143,309 against 142,569) because only the Colorado main stem clears 1.5 blocks; the
+  remaining river-biome gap is the bank shelf, not the width. Genuinely wider rivers at this scale
+  need a real floodplain width model (or 30 m blocks).
 * **Reach-following leak loop.** Channel WSE is capped per band with a halo; a set of features whose
   water surface spans more than `halo` cells could in principle step at a band edge.
 * **GUI import and rule editing.** The editor can paint and export a 39.7 M-cell scene but cannot

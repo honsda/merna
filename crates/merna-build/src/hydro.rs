@@ -108,6 +108,27 @@ pub fn hydraulic(
     (w, d)
 }
 
+/// Width in blocks: metres / block, optionally snapped to whole blocks and floored.
+///
+/// `round_width` mirrors the reference builder (`max(1, round(w_m / block))`); without it a
+/// 200 m river is 1.67 blocks, which the stencil still paints as one or two cells depending on
+/// where the centre lands.
+fn channel_width_blocks(
+    width_m: f64,
+    block_m: f64,
+    round_width: bool,
+    min_blocks: Option<f64>,
+) -> f32 {
+    let mut blocks = width_m / block_m;
+    if round_width {
+        blocks = blocks.round();
+    }
+    if let Some(m) = min_blocks {
+        blocks = blocks.max(m);
+    }
+    blocks.max(1.0) as f32
+}
+
 /// Area of a polygon part in square CRS units (holes subtract).
 pub fn polygon_area(rings: &[Vec<[f64; 2]>]) -> f64 {
     fn ring_area(r: &[[f64; 2]]) -> f64 {
@@ -272,7 +293,8 @@ pub fn prepare(
                         desc.max_depth_m,
                     ),
                 };
-                let width_blocks = (width_m / block_m).max(1.0) as f32;
+                let width_blocks =
+                    channel_width_blocks(width_m, block_m, desc.round_width, desc.min_width_blocks);
                 let depth_blocks = (depth_m / vert_m).clamp(0.35, 24.0) as f32;
                 let mut stations = Vec::new();
                 for part in &feat.geom.parts {
@@ -618,6 +640,17 @@ mod tests {
         assert!((w1 - 8.0 * 10f64.sqrt()).abs() < 1e-9);
         assert!(w2 > w1 * 9.0);
         assert!(d2 > d1);
+    }
+
+    #[test]
+    fn channel_width_snaps_to_blocks() {
+        // A 27 m creek and a 200 m river at 120 m blocks.
+        assert_eq!(channel_width_blocks(27.0, 120.0, false, None), 1.0);
+        assert!((channel_width_blocks(200.0, 120.0, false, None) - 1.666_666_6).abs() < 1e-4);
+        assert_eq!(channel_width_blocks(27.0, 120.0, true, None), 1.0);
+        assert_eq!(channel_width_blocks(200.0, 120.0, true, None), 2.0);
+        assert_eq!(channel_width_blocks(10.0, 30.0, true, Some(2.0)), 2.0);
+        assert_eq!(channel_width_blocks(1.0, 120.0, true, None), 1.0);
     }
 
     #[test]

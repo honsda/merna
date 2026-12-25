@@ -372,6 +372,14 @@ pub struct VectorDesc {
     pub max_width_m: Option<f64>,
     #[serde(default)]
     pub max_depth_m: Option<f64>,
+    /// Snap the width to whole blocks: `max(1, round(width_m / block_m))`. At
+    /// coarse blocks a 27 m creek and a 200 m river are otherwise both one block;
+    /// rounding keeps a main stem visibly wider than a creek.
+    #[serde(default)]
+    pub round_width: bool,
+    /// Minimum width in blocks (default 1), applied after `round_width`.
+    #[serde(default)]
+    pub min_width_blocks: Option<f64>,
     /// Rasterise every touched cell (`all_touched`), default false.
     #[serde(default)]
     pub all_touched: bool,
