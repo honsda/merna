@@ -20,6 +20,7 @@ Cargo.lock.bak
 *.world
 *.png
 !docs/**/*.png
+!brushes/**/*.png
 
 # Benchmark / run artifacts
 bench_*.json
