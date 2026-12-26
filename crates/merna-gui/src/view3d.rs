@@ -236,7 +236,74 @@ fn shade(base: [f32; 3], normal: V3) -> Color32 {
     Color32::from_rgb(c(base[0]), c(base[1]), c(base[2]))
 }
 
+/// Viewport render switches shared by the editors.
+#[derive(Clone, Copy, Debug)]
+pub struct RenderOpts {
+    /// Sample the resource pack atlas on terrain and water faces.
+    pub textured: bool,
+    /// Apply the directional face shading; off gives flat, evenly lit colours.
+    pub lighting: bool,
+}
+
+impl Default for RenderOpts {
+    fn default() -> Self {
+        RenderOpts {
+            textured: false,
+            lighting: true,
+        }
+    }
+}
+
+impl RenderOpts {
+    /// Shade a flat base colour, honouring the lighting switch.
+    fn color(self, base: [f32; 3], normal: V3) -> Color32 {
+        if self.lighting {
+            return shade(base, normal);
+        }
+        let c = |v: f32| (v * 255.0).clamp(0.0, 255.0) as u8;
+        Color32::from_rgb(c(base[0]), c(base[1]), c(base[2]))
+    }
+
+    /// Vertex colour that multiplies a texture tile, with optional alpha and face shading.
+    fn tint(self, rgb: [f32; 3], alpha: u8, normal: V3) -> Color32 {
+        let s = if self.lighting {
+            shade_scale(normal)
+        } else {
+            1.0
+        };
+        let c = |v: f32| (v * s).clamp(0.0, 1.0) * 255.0;
+        Color32::from_rgba_unmultiplied(
+            c(rgb[0]).round() as u8,
+            c(rgb[1]).round() as u8,
+            c(rgb[2]).round() as u8,
+            alpha,
+        )
+    }
+}
+
 /// Project one face, keeping it only when its outward normal faces the camera (backface culling).
+fn push_face_uv(
+    quads: &mut Vec<Quad>,
+    basis: &Basis,
+    rect: Rect,
+    corners: [V3; 4],
+    normal: V3,
+    color: Color32,
+    uv: Option<Rect>,
+) {
+    let mut c = V3::new(0.0, 0.0, 0.0);
+    for p in &corners {
+        c.x += p.x * 0.25;
+        c.y += p.y * 0.25;
+        c.z += p.z * 0.25;
+    }
+    if normal.dot(basis.eye.sub(c)) <= 0.0 {
+        return;
+    }
+    push_quad_uv(quads, basis, rect, corners, color, uv);
+}
+
+#[allow(clippy::too_many_arguments)]
 fn push_face(
     quads: &mut Vec<Quad>,
     basis: &Basis,
@@ -264,6 +331,7 @@ fn push_box(
     quads: &mut Vec<Quad>,
     basis: &Basis,
     rect: Rect,
+    opts: RenderOpts,
     nrm: &dyn Fn(f32, f32, f32) -> V3,
     cx: f32,
     cz: f32,
@@ -312,7 +380,7 @@ fn push_box(
             ],
         ),
     ] {
-        push_face(quads, basis, rect, corners, n, shade(sides, n));
+        push_face(quads, basis, rect, corners, n, opts.color(sides, n));
     }
     if let Some(t) = top {
         let up = V3::new(0.0, 1.0, 0.0);
@@ -327,7 +395,7 @@ fn push_box(
                 nrm(x0, y1, z1),
             ],
             up,
-            shade(t, up),
+            opts.color(t, up),
         );
     }
 }
@@ -385,6 +453,7 @@ fn push_voxels(
     quads: &mut Vec<Quad>,
     basis: &Basis,
     rect: Rect,
+    opts: RenderOpts,
     nrm: &dyn Fn(f32, f32, f32) -> V3,
     vox: &Voxels,
 ) {
@@ -409,7 +478,7 @@ fn push_voxels(
                     nrm(x0, y1, z1),
                 ],
                 up,
-                shade(base, up),
+                opts.color(base, up),
             );
         }
         for (n, corners) in [
@@ -453,7 +522,7 @@ fn push_voxels(
             if solid(n.x as i32, n.y as i32, n.z as i32) {
                 continue;
             }
-            push_face(quads, basis, rect, corners, n, shade(base, n));
+            push_face(quads, basis, rect, corners, n, opts.color(base, n));
         }
     }
 }
@@ -461,7 +530,7 @@ fn push_voxels(
 /// Decimate the rasters into block columns and project the visible faces into screen-space quads.
 #[cfg(test)]
 fn build_quads(w: &WorldMap, cam: &Camera3d, rect: Rect) -> Vec<Quad> {
-    build_quads_pack_ext(w, cam, rect, None, None)
+    build_quads_pack_ext(w, cam, rect, None, None, RenderOpts::default())
 }
 
 /// Build the preview quads, optionally colouring imported blocks from a resource pack's average
@@ -472,6 +541,7 @@ fn build_quads_pack_ext(
     rect: Rect,
     pack: Option<&crate::textures::TexturePack>,
     extras: Option<&QuadExtras>,
+    opts: RenderOpts,
 ) -> Vec<Quad> {
     let width = w.width as usize;
     let height = w.height as usize;
@@ -530,6 +600,8 @@ fn build_quads_pack_ext(
         for i in 0..cols {
             let (x0, x1) = (i * step, ((i + 1) * step).min(width));
             let k = j * cols + i;
+            // Raster column for the biome lookup at this cell's top-left block.
+            let col = (z0.min(height - 1)) * width + x0.min(width - 1);
             // `h` is the top solid block's Y; its top surface is the block boundary at h + 1.
             let top_y = top[k] + 1.0;
             let base = tint[k].unwrap_or_else(|| world::material_color(mat[k], top[k] as i32));
@@ -539,19 +611,58 @@ fn build_quads_pack_ext(
             let (x0f, x1f, z0f, z1f) = (x0 as f32, x1 as f32, z0 as f32, z1 as f32);
 
             let up = V3::new(0.0, 1.0, 0.0);
-            push_face(
-                &mut quads,
-                &basis,
-                rect,
-                [
-                    nrm(x0f, top_y, z0f),
-                    nrm(x1f, top_y, z0f),
-                    nrm(x1f, top_y, z1f),
-                    nrm(x0f, top_y, z1f),
-                ],
-                up,
-                shade(tinted, up),
-            );
+            let texture = pack.filter(|_| opts.textured);
+            let (top_block, _) = merna_core::terrain::profile(mat[k]);
+            let grass = w
+                .biomes
+                .get(w.biome[col] as usize)
+                .map(|b| b.style.grass)
+                .unwrap_or([255, 255, 255]);
+            let top_slot = texture.and_then(|p| {
+                p.face(merna_core::terrain::block_name(top_block))
+                    .slot(true)
+            });
+            let corners = [
+                nrm(x0f, top_y, z0f),
+                nrm(x1f, top_y, z0f),
+                nrm(x1f, top_y, z1f),
+                nrm(x0f, top_y, z1f),
+            ];
+            match (texture, top_slot) {
+                (Some(p), Some(slot)) => {
+                    // Greyscale tiles (grass) take the biome's grass colour at runtime; coloured
+                    // tiles (sand, stone, snow) are left alone.
+                    let rgb = p
+                        .tint_by_slot
+                        .get(slot as usize)
+                        .copied()
+                        .flatten()
+                        .map(|_| grass)
+                        .unwrap_or([255, 255, 255]);
+                    let rgb = [
+                        rgb[0] as f32 / 255.0,
+                        rgb[1] as f32 / 255.0,
+                        rgb[2] as f32 / 255.0,
+                    ];
+                    push_face_uv(
+                        &mut quads,
+                        &basis,
+                        rect,
+                        corners,
+                        up,
+                        opts.tint(rgb, 255, up),
+                        Some(p.tile_rect(slot)),
+                    );
+                }
+                _ => push_face(
+                    &mut quads,
+                    &basis,
+                    rect,
+                    corners,
+                    up,
+                    opts.color(tinted, up),
+                ),
+            }
 
             // Exposed sides only: the wall between this top and a lower neighbour, or the map
             // border (drawn down to the lowest surface so the world reads solid).
@@ -583,26 +694,63 @@ fn build_quads_pack_ext(
                     ]
                 };
                 let n = V3::new(dx as f32, 0.0, dz as f32);
-                push_face(&mut quads, &basis, rect, corners, n, shade(base, n));
+                let side_slot = texture.and_then(|p| {
+                    p.face(merna_core::terrain::block_name(top_block))
+                        .slot(false)
+                });
+                match (texture, side_slot) {
+                    (Some(p), Some(slot)) => push_face_uv(
+                        &mut quads,
+                        &basis,
+                        rect,
+                        corners,
+                        n,
+                        opts.tint([1.0, 1.0, 1.0], 255, n),
+                        Some(p.tile_rect(slot)),
+                    ),
+                    _ => push_face(&mut quads, &basis, rect, corners, n, opts.color(base, n)),
+                }
             }
 
             // Water: a translucent sheet at the water surface (the top of block `wet`).
             let level = wet[k];
             if level.is_finite() {
                 let level = level + 1.0;
-                push_face(
-                    &mut quads,
-                    &basis,
-                    rect,
-                    [
-                        nrm(x0f, level, z0f),
-                        nrm(x1f, level, z0f),
-                        nrm(x1f, level, z1f),
-                        nrm(x0f, level, z1f),
-                    ],
-                    up,
-                    Color32::from_rgba_unmultiplied(58, 112, 196, 200),
-                );
+                let corners = [
+                    nrm(x0f, level, z0f),
+                    nrm(x1f, level, z0f),
+                    nrm(x1f, level, z1f),
+                    nrm(x0f, level, z1f),
+                ];
+                let water = w
+                    .biomes
+                    .get(w.biome[col] as usize)
+                    .map(|b| b.style.water)
+                    .unwrap_or([58, 112, 196]);
+                let water = [
+                    water[0] as f32 / 255.0,
+                    water[1] as f32 / 255.0,
+                    water[2] as f32 / 255.0,
+                ];
+                let water_slot = texture.and_then(|p| p.face("minecraft:water").slot(true));
+                match (texture, water_slot) {
+                    (Some(p), Some(slot)) => push_face_uv(
+                        &mut quads,
+                        &basis,
+                        rect,
+                        corners,
+                        up,
+                        opts.tint(water, 200, up),
+                        Some(p.tile_rect(slot)),
+                    ),
+                    _ => push_quad(
+                        &mut quads,
+                        &basis,
+                        rect,
+                        corners,
+                        Color32::from_rgba_unmultiplied(58, 112, 196, 200),
+                    ),
+                }
             }
         }
     }
@@ -636,6 +784,7 @@ fn build_quads_pack_ext(
                     &mut quads,
                     &basis,
                     rect,
+                    opts,
                     &nrm,
                     tcx,
                     tcz,
@@ -650,6 +799,7 @@ fn build_quads_pack_ext(
                     &mut quads,
                     &basis,
                     rect,
+                    opts,
                     &nrm,
                     tcx,
                     tcz,
@@ -663,6 +813,7 @@ fn build_quads_pack_ext(
                     &mut quads,
                     &basis,
                     rect,
+                    opts,
                     &nrm,
                     tcx,
                     tcz,
@@ -724,7 +875,7 @@ fn build_quads_pack_ext(
         }
     }
     if !vox.is_empty() {
-        push_voxels(&mut quads, &basis, rect, &nrm, &vox);
+        push_voxels(&mut quads, &basis, rect, opts, &nrm, &vox);
     }
     quads
 }
@@ -813,6 +964,31 @@ pub(crate) struct QuadExtras<'a> {
     pub center_y: Option<f32>,
 }
 
+/// Draw built quads: textured faces sample the atlas, flat faces (decorations, fallbacks) use
+/// the default font texture, drawn after the terrain so trees and features stay visible.
+fn draw_quads(
+    painter: &egui::Painter,
+    quads: &mut Vec<Quad>,
+    opts: RenderOpts,
+    atlas: Option<egui::TextureId>,
+) {
+    if quads.is_empty() {
+        return;
+    }
+    let Some(atlas) = atlas.filter(|_| opts.textured) else {
+        painter.add(Shape::mesh(quads_to_mesh(quads)));
+        return;
+    };
+    let (mut textured, mut flat): (Vec<Quad>, Vec<Quad>) =
+        quads.drain(..).partition(|q| q.uv.is_some());
+    if !textured.is_empty() {
+        painter.add(Shape::mesh(mesh_from(&mut textured, atlas)));
+    }
+    if !flat.is_empty() {
+        painter.add(Shape::mesh(quads_to_mesh(&mut flat)));
+    }
+}
+
 /// Draw the 3D preview into the whole available viewport area.
 pub fn ui_viewport(ui: &mut egui::Ui, ctx: &egui::Context, ed: &mut Editor) {
     let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
@@ -852,6 +1028,8 @@ pub fn ui_viewport(ui: &mut egui::Ui, ctx: &egui::Context, ed: &mut Editor) {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
     }
+    let opts = ed.render_opts();
+    let atlas = ed.ensure_atlas(ctx);
     let empty = HashMap::new();
     let vox = ed.feature_cache.as_ref().map(|(_, v)| v).unwrap_or(&empty);
     let extras = QuadExtras {
@@ -859,11 +1037,15 @@ pub fn ui_viewport(ui: &mut egui::Ui, ctx: &egui::Context, ed: &mut Editor) {
         tint: None,
         center_y: None,
     };
-    let mut quads =
-        build_quads_pack_ext(&ed.world, &ed.cam3d, rect, ed.pack.as_ref(), Some(&extras));
-    if !quads.is_empty() {
-        painter.add(Shape::mesh(quads_to_mesh(&mut quads)));
-    }
+    let mut quads = build_quads_pack_ext(
+        &ed.world,
+        &ed.cam3d,
+        rect,
+        ed.pack.as_ref(),
+        Some(&extras),
+        opts,
+    );
+    draw_quads(&painter, &mut quads, opts, atlas);
 
     // -- overlay ------------------------------------------------------------
     painter.text(
@@ -896,6 +1078,8 @@ pub(crate) fn ui_plot(
     title: &str,
     hint: &str,
     height: f32,
+    opts: RenderOpts,
+    atlas: Option<egui::TextureId>,
 ) -> egui::Response {
     let width = ui.available_width().max(120.0);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click_and_drag());
@@ -914,10 +1098,139 @@ pub(crate) fn ui_plot(
         tint: Some(&plot.top_tint),
         center_y: Some(plot.center_y),
     };
-    let mut quads = build_quads_pack_ext(&plot.world, cam, rect, pack, Some(&extras));
-    if !quads.is_empty() {
-        painter.add(Shape::mesh(quads_to_mesh(&mut quads)));
+    let mut quads = build_quads_pack_ext(&plot.world, cam, rect, pack, Some(&extras), opts);
+    draw_quads(&painter, &mut quads, opts, atlas);
+    painter.text(
+        rect.left_top() + Vec2::new(8.0, 6.0),
+        Align2::LEFT_TOP,
+        title,
+        FontId::proportional(12.0),
+        Color32::from_rgb(212, 218, 230),
+    );
+    painter.text(
+        rect.left_top() + Vec2::new(8.0, 22.0),
+        Align2::LEFT_TOP,
+        hint,
+        FontId::proportional(10.0),
+        Color32::from_rgb(150, 158, 172),
+    );
+    resp
+}
+
+/// Draw a top-down map of a plot: terrain colours with hillshade, water, and the topmost
+/// decoration or model voxel per cell. A cheap companion to the 3D view for reading layout.
+pub(crate) fn ui_plot_2d(
+    ui: &mut egui::Ui,
+    plot: &crate::biomepreview::Plot,
+    title: &str,
+    hint: &str,
+) -> egui::Response {
+    let width = ui.available_width().max(120.0);
+    let height = ui.available_height().max(120.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
+    if !rect.is_positive() {
+        return resp;
     }
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(
+        rect,
+        egui::CornerRadius::ZERO,
+        Color32::from_rgb(18, 22, 30),
+    );
+    let w = plot.world.width as usize;
+    let h = plot.world.height as usize;
+    if w == 0 || h == 0 || plot.world.heights.len() < w * h {
+        return resp;
+    }
+    // Keep the mesh light on large structure pads; the 3D view still shows the full detail.
+    let step = w.max(h).div_ceil(160).max(1);
+    let cols = w.div_ceil(step);
+    let rows = h.div_ceil(step);
+
+    // Topmost voxel per cell (features, trees and stamped model blocks).
+    let mut vox_top: HashMap<(usize, usize), (i32, [f32; 3])> = HashMap::new();
+    for (&(bx, by, bz), colour) in &plot.vox {
+        if bx < 0 || bz < 0 {
+            continue;
+        }
+        let (ci, cj) = (bx as usize / step, bz as usize / step);
+        if ci >= cols || cj >= rows {
+            continue;
+        }
+        let e = vox_top.entry((ci, cj)).or_insert((by, *colour));
+        if by >= e.0 {
+            *e = (by, *colour);
+        }
+    }
+
+    let cell_w = rect.width() / cols as f32;
+    let cell_h = rect.height() / rows as f32;
+    let mut mesh = Mesh::default();
+    mesh.texture_id = egui::TextureId::default();
+    for j in 0..rows {
+        for i in 0..cols {
+            let x = (i * step + step / 2).min(w - 1);
+            let z = (j * step + step / 2).min(h - 1);
+            let s = z * w + x;
+            let surface = plot.world.heights[s];
+            let wet = plot.world.water.get(s).copied().unwrap_or(f32::MIN) > surface;
+            let mut rgb = plot
+                .top_tint
+                .get(s)
+                .copied()
+                .flatten()
+                .unwrap_or_else(|| world::material_color(plot.world.mat[s], surface as i32));
+            let mut shade = 1.0;
+            if wet {
+                let biome = plot.world.biome.get(s).copied().unwrap_or(0);
+                let water = plot
+                    .world
+                    .biomes
+                    .get(biome as usize)
+                    .map(|b| b.style.water)
+                    .unwrap_or([58, 112, 196]);
+                let water = [
+                    water[0] as f32 / 255.0,
+                    water[1] as f32 / 255.0,
+                    water[2] as f32 / 255.0,
+                ];
+                let depth = (plot.world.water[s] - surface).clamp(0.0, 8.0) / 8.0;
+                rgb = [
+                    rgb[0] * 0.2 + water[0] * (0.8 - 0.2 * depth),
+                    rgb[1] * 0.2 + water[1] * (0.8 - 0.2 * depth),
+                    rgb[2] * 0.2 + water[2] * (0.8 - 0.2 * depth),
+                ];
+            } else {
+                // Hillshade from the west and north samples, so ridges read at a glance.
+                let hw = plot.world.heights[z * w + x.saturating_sub(step)];
+                let hn = plot.world.heights[z.saturating_sub(step) * w + x];
+                shade = (1.0
+                    + (surface - hw).clamp(-6.0, 6.0) * 0.035
+                    + (surface - hn).clamp(-6.0, 6.0) * 0.02)
+                    .clamp(0.55, 1.3);
+            }
+            if let Some((_, colour)) = vox_top.get(&(i, j)) {
+                // Decorations keep their flat block colour, lifted a touch for contrast.
+                rgb = *colour;
+                shade = 1.05;
+            }
+            let c = |v: f32| (v * shade * 255.0).clamp(0.0, 255.0) as u8;
+            let colour = Color32::from_rgb(c(rgb[0]), c(rgb[1]), c(rgb[2]));
+            let x0 = rect.left() + i as f32 * cell_w;
+            let y0 = rect.top() + j as f32 * cell_h;
+            let base = mesh.vertices.len() as u32;
+            for (dx, dy) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+                mesh.vertices.push(Vertex {
+                    pos: Pos2::new(x0 + dx * cell_w, y0 + dy * cell_h),
+                    uv: WHITE_UV,
+                    color: colour,
+                });
+            }
+            mesh.indices
+                .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+    }
+    painter.add(Shape::mesh(mesh));
     painter.text(
         rect.left_top() + Vec2::new(8.0, 6.0),
         Align2::LEFT_TOP,

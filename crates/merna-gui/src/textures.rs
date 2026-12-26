@@ -40,8 +40,13 @@ pub struct TexturePack {
     pub name: String,
     /// Tiles per atlas row.
     pub per_row: usize,
-    /// The packed atlas (RGBA).
+    /// The packed atlas (RGBA), with the default plains tint baked into greyscale tiles.
     pub atlas: ColorImage,
+    /// The same atlas with untinted (raw) pixels, for runtime biome tinting in the viewport.
+    pub atlas_raw: ColorImage,
+    /// Per-slot runtime tint colour for greyscale-tintable tiles (grass, leaves, water);
+    /// `None` for tiles vanilla leaves untinted.
+    pub tint_by_slot: Vec<Option<[u8; 3]>>,
     /// Texture name (file stem, no `minecraft:`) → atlas slot.
     by_name: HashMap<String, u32>,
     /// Average colour of each slot (flat fallback).
@@ -415,11 +420,13 @@ pub fn load_pack(path: &Path) -> Result<TexturePack, String> {
     let per_row = (decoded.len() as f64).sqrt().ceil() as usize;
     let atlas_side = (per_row * tile).max(tile);
     let mut atlas = vec![0u8; atlas_side * atlas_side * 4];
+    let mut atlas_raw = vec![0u8; atlas_side * atlas_side * 4];
 
     // Slot order is arbitrary but stable within a load.
     decoded.sort_by(|a, b| a.0.cmp(&b.0));
     let mut by_name = HashMap::new();
     let mut avg_by_slot = Vec::with_capacity(decoded.len());
+    let mut tint_by_slot = Vec::with_capacity(decoded.len());
     for (slot, (stem, w, h, rgba)) in decoded.iter().enumerate() {
         let (w, h) = (*w, *h);
         let (cx, cy) = (slot % per_row, slot / per_row);
@@ -438,6 +445,8 @@ pub fn load_pack(path: &Path) -> Result<TexturePack, String> {
                 let sy = if h > w && h % w == 0 { sy % w } else { sy };
                 let si = (sy * w + sx) * 4;
                 let px = [rgba[si], rgba[si + 1], rgba[si + 2], rgba[si + 3]];
+                let oi = ((oy + ty) * atlas_side + (ox + tx)) * 4;
+                atlas_raw[oi..oi + 4].copy_from_slice(&px);
                 let px = match tint {
                     Some(t) => [
                         (px[0] as u16 * t[0] as u16 / 255) as u8,
@@ -447,7 +456,6 @@ pub fn load_pack(path: &Path) -> Result<TexturePack, String> {
                     ],
                     None => px,
                 };
-                let oi = ((oy + ty) * atlas_side + (ox + tx)) * 4;
                 atlas[oi..oi + 4].copy_from_slice(&px);
                 if px[3] > 8 {
                     sum[0] += px[0] as u64;
@@ -464,13 +472,17 @@ pub fn load_pack(path: &Path) -> Result<TexturePack, String> {
         };
         by_name.insert(stem.clone(), slot as u32);
         avg_by_slot.push(avg);
+        tint_by_slot.push(tint);
     }
 
     let image = ColorImage::from_rgba_unmultiplied([atlas_side, atlas_side], &atlas);
+    let image_raw = ColorImage::from_rgba_unmultiplied([atlas_side, atlas_side], &atlas_raw);
     Ok(TexturePack {
         name,
         per_row,
         atlas: image,
+        atlas_raw: image_raw,
+        tint_by_slot,
         by_name,
         avg_by_slot,
         cache: RefCell::new(HashMap::new()),
@@ -864,6 +876,56 @@ mod tests {
         assert!(version_key("1.21.11") > version_key("1.21.5"));
         assert_eq!(version_key("1.7.10"), Some((1, 7, 10)));
         assert_eq!(version_key("snapshot"), None);
+    }
+
+    #[test]
+    fn raw_atlas_keeps_greyscale_for_runtime_tinting() {
+        let dir = std::env::temp_dir().join(format!("merna_tint_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let block = dir.join("assets/minecraft/textures/block");
+        std::fs::create_dir_all(&block).unwrap();
+        // Greyscale grass: the baked atlas turns it vanilla plains green, but the raw atlas keeps
+        // it grey so the editor can multiply it by any biome's grass colour at draw time.
+        std::fs::write(
+            block.join("grass_block_top.png"),
+            png_bytes([140, 140, 140, 255]),
+        )
+        .unwrap();
+        // A coloured texture must not be tinted at all.
+        std::fs::write(block.join("stone.png"), png_bytes([120, 90, 60, 255])).unwrap();
+
+        let pack = load_pack(&dir).unwrap();
+        let read = |img: &ColorImage, slot: u32| {
+            let tile = img.width() / pack.per_row;
+            let (cx, cy) = (
+                (slot as usize % pack.per_row),
+                (slot as usize / pack.per_row),
+            );
+            let px = img.as_raw();
+            let i = ((cy * tile) * img.width() + cx * tile) * 4;
+            [px[i], px[i + 1], px[i + 2], px[i + 3]]
+        };
+        let slot = |name: &str| pack.by_name[name];
+
+        let grass = slot("grass_block_top");
+        let plains = [0x91, 0xBD, 0x59];
+        assert_eq!(read(&pack.atlas_raw, grass), [140, 140, 140, 255]);
+        assert_eq!(
+            read(&pack.atlas, grass),
+            [
+                (140 * plains[0] as u16 / 255) as u8,
+                (140 * plains[1] as u16 / 255) as u8,
+                (140 * plains[2] as u16 / 255) as u8,
+                255
+            ]
+        );
+        assert_eq!(pack.tint_by_slot[grass as usize], Some(plains));
+
+        let stone = slot("stone");
+        assert_eq!(read(&pack.atlas_raw, stone), [120, 90, 60, 255]);
+        assert_eq!(read(&pack.atlas, stone), [120, 90, 60, 255]);
+        assert_eq!(pack.tint_by_slot[stone as usize], None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

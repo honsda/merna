@@ -24,8 +24,9 @@ There are three ways to produce the maps, all on the same engine:
   feature uses and custom block textures, and can save, write a generating datapack and export,
   deterministically.
 * **From the editor** — `merna-gui` is a small WorldPainter-style world editor over the same engine,
-  with a live 2D preview, a read-only 3D orbit view (terrain, painted trees, stamped structures and
-  baked biome features), a textured 3D model reviewer, a biome editor and a 16 x 16 pixel editor for
+  with a split 2D + 3D viewport (paint on the left, orbit the textured terrain, painted trees,
+  stamped structures and baked biome features on the right), a textured 3D model reviewer, a biome
+  editor whose vanilla 1.18.2 biomes are reproduced 1:1, and a 16 x 16 pixel editor for
   custom blocks.
 
 What makes it different:
@@ -88,9 +89,12 @@ itself when you open the World or Biome editor) and the logo or **>>** brings it
   a scene-wide feature catalog; a negative offset sinks models into the ground), **Trees** (paint
   oak/birch/spruce/mixed, or imported models), **Structures** (stamp an imported
   `.schem`/`.litematic`), and an eraser. The 2D view is pixel-aligned so zoomed-in blocks stay
-  crisp. A read-only **3D view** shows the painted terrain and water as flat-shaded blocks, with
-  the biome's baked features (surface patches, trees and schematic models) placed by the same
-  scatter rules the exporter uses; drag to orbit, right-drag to pan, wheel to zoom.
+  crisp. **Split view (2D + 3D)** puts the painting map on the left and a read-only 3D orbit view
+  on the right (drag the divider; half the width by default). The 3D side draws the painted
+  terrain and water with your installed Minecraft textures if available (or a loaded resource
+  pack), tinted per biome, plus the biome's baked features (surface patches, trees and schematic
+  models) placed by the same scatter rules the exporter uses; drag to orbit, right-drag to pan,
+  wheel to zoom. **View settings** toggles **Minecraft textures** and **Lighting** in both editors.
 * **Model review** — a rotatable, textured 3D view of an imported structure or tree, using your
   installed vanilla Minecraft textures automatically or a resource pack you load. Non-cube blocks
   (lanterns, chains, plants, carpets, slabs, stairs, walls, trapdoors, azalea, leaves) render as
@@ -106,12 +110,15 @@ creates a scratch 128 × 128 *Biome workshop* map. Choosing **World editor** in 
 to the viewport on that same scene, so you can paint with the biomes you just designed. The pixel
 editor for custom blocks still opens as its own small floating window on top.
 
-The view is split into two halves (drag the divider to resize): the **top half** is the live seeded
-3D generation preview, and the **bottom half** holds the tools in Blender-style tabs, with the biome
+The view is split into two halves (drag the divider to resize): the **top half** is itself split
+into a top-down map of the generated plot on the left and the live seeded 3D preview on the right
+(drag that divider too), and the **bottom half** holds the tools in Blender-style tabs, with the biome
 picker (new, duplicate, delete) and the save buttons pinned above them:
 
-* **Identity** — name, namespace/key, numeric id and the vanilla biome preset. Vanilla biomes lock
-  their namespace and key; custom biomes are free to use `minecraft:` or their own namespace.
+* **Identity** — name, namespace/key, numeric id and the vanilla biome preset (all 61 vanilla
+  1.18.2 biomes, listed as `id name (category)`). Picking one sets its exact vanilla colours and
+  registry id. Vanilla biomes lock their namespace and key; custom biomes are free to use
+  `minecraft:` or their own namespace.
 * **Colours** — grass, foliage and water under **Surface**, water fog, fog and sky under
   **Ambience**.
 * **Features** — the plant/flower/tree densities, the biome's baked features (with density, spacing,
@@ -145,7 +152,11 @@ picker (new, duplicate, delete) and the save buttons pinned above them:
   `merna export` turn into a Minecraft world as usual.
 * **Save datapack** — writes a Minecraft Java **1.18.2** datapack (`pack_format` 9) that
   *generates* from the editor definitions: `data/<namespace>/worldgen/biome/<path>.json` with
-  colours, climate, category and feature list, `data/merna/worldgen/configured_feature/*.json` and
+  colours, climate, category and feature list. A vanilla-namespace biome whose colours still match
+  its preset is written as the **exact vanilla 1.18.2 biome JSON** (effects, mood/music, spawners,
+  spawn costs, carvers and all feature steps); merna's own placed features are appended to the
+  vegetation step, and edited colours override only the effect colours. Custom biomes get the
+  generated 11-step definition. Also writes `data/merna/worldgen/configured_feature/*.json` and
   `placed_feature/*.json` for patches and trees (the built-in `merna:` tree configs), one custom
   dimension per biome under `data/merna/dimension/` using the pack's own
   `merna:overworld_like` dimension type (vanilla overworld noise settings, biome fixed), and a

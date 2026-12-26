@@ -109,9 +109,54 @@ impl Default for BiomeStyle {
 }
 
 impl BiomeStyle {
-    /// Sensible Minecraft-like defaults for a biome key (`plains`, `desert`, ...).
+    /// The editor style for a vanilla 1.18.2 biome: exact vanilla colours and preview densities
+    /// and ground mix derived from the biome's climate/key.
+    pub fn for_vanilla(v: &crate::vanilla::VanillaBiome) -> BiomeStyle {
+        let k = v.key.to_ascii_lowercase();
+        // Preview-only hints for biomes whose key alone does not describe their surface.
+        let hint = match v.key {
+            "grove" => "snowy_grove".to_string(),
+            "mushroom_fields" => "mushroom".to_string(),
+            "lush_caves" => "lush_caves".to_string(),
+            "dripstone_caves" => "stone_caves".to_string(),
+            _ => k,
+        };
+        let barren = matches!(v.category, "nether" | "the_end") || v.key == "the_void";
+        let mut s = BiomeStyle::heuristic(&hint, barren);
+        s.grass = v.grass;
+        s.foliage = v.foliage;
+        s.water = v.water;
+        s.water_fog = v.water_fog;
+        s.fog = v.fog;
+        s.sky = v.sky;
+        s.features = Vec::new();
+        s
+    }
+
+    /// True for keys that name barren dimensions (Nether, The End, the void).
+    fn is_barren_key(k: &str) -> bool {
+        k.contains("nether")
+            || k.contains("crimson")
+            || k.contains("warped")
+            || k.contains("soul_sand")
+            || k.contains("basalt")
+            || k.contains("the_end")
+            || k.starts_with("end_")
+            || k.contains("void")
+    }
+
+    /// Sensible Minecraft-like defaults for a biome key (`plains`, `desert`, ...). Vanilla 1.18.2
+    /// keys resolve to the exact vanilla biome definition; other keys use heuristics.
     pub fn for_key(key: &str) -> BiomeStyle {
         let k = key.to_ascii_lowercase();
+        let bare = k.strip_prefix("minecraft:").unwrap_or(&k);
+        if let Some(v) = crate::vanilla::vanilla_biome(bare) {
+            return BiomeStyle::for_vanilla(v);
+        }
+        BiomeStyle::heuristic(bare, BiomeStyle::is_barren_key(bare))
+    }
+
+    fn heuristic(k: &str, barren: bool) -> BiomeStyle {
         let (grass, foliage) = if k.contains("snow") || k.contains("frozen") || k.contains("ice") {
             ([128, 180, 151], [96, 161, 123])
         } else if k.contains("desert") || k.contains("badlands") {
@@ -140,7 +185,9 @@ impl BiomeStyle {
         } else {
             [63, 118, 228]
         };
-        let (plants, flowers, small_trees, trees) = if k.contains("jungle") {
+        let (plants, flowers, small_trees, trees) = if barren {
+            (0, 0, 0, 0)
+        } else if k.contains("jungle") {
             (75, 8, 12, 80)
         } else if k.contains("forest") {
             (35, 5, 8, 60)
@@ -150,6 +197,12 @@ impl BiomeStyle {
             (45, 2, 3, 20)
         } else if k.contains("savanna") {
             (25, 3, 2, 10)
+        } else if k.contains("lush_caves") {
+            (35, 6, 3, 6)
+        } else if k.contains("stone_caves") || k.contains("dripstone") {
+            (2, 0, 0, 0)
+        } else if k.contains("mushroom") {
+            (6, 0, 0, 2)
         } else if k.contains("plains") || k.contains("meadow") {
             (22, 16, 3, 4)
         } else if k.contains("desert") || k.contains("badlands") || k.contains("beach") {
@@ -159,7 +212,7 @@ impl BiomeStyle {
         } else {
             (15, 4, 2, 8)
         };
-        let ground = GroundMix::for_key(&k);
+        let ground = GroundMix::for_key(&k, barren);
         BiomeStyle {
             grass,
             foliage,
@@ -187,8 +240,13 @@ impl BiomeStyle {
 }
 
 impl GroundMix {
-    fn for_key(k: &str) -> GroundMix {
-        let blocks: Vec<GroundBlock> = if k.contains("snow") || k.contains("frozen") {
+    fn for_key(k: &str, barren: bool) -> GroundMix {
+        let blocks: Vec<GroundBlock> = if barren {
+            vec![GroundBlock {
+                name: "STONE".into(),
+                weight: 100,
+            }]
+        } else if k.contains("snow") || k.contains("frozen") {
             vec![
                 GroundBlock {
                     name: "DEEP_SNOW".into(),

@@ -17,8 +17,8 @@ use eframe::egui::{self, Color32, RichText};
 use merna_core::feature::{
     ensure_builtin, FeatureBlock, FeatureDef, FeatureKind, FeatureUse, WaterRule,
 };
-use merna_core::known_biomes;
 use merna_core::meta::{BiomeStyle, GroundBlock, GroundMode, StructureDef};
+use merna_core::vanilla::{vanilla_biome, vanilla_biomes};
 use merna_core::{CancelToken, Progress};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
@@ -172,7 +172,7 @@ pub struct Editor {
     stroke: Option<StrokeState>,
     status: Option<(String, bool)>,
 
-    /// Show the read-only 3D preview instead of the painting viewport.
+    /// Split the viewport: the painting view on the left, the read-only 3D preview on the right.
     pub show_3d: bool,
     pub cam3d: Camera3d,
     /// Seeded 3D generation preview shown in the top half of the biome editor view.
@@ -196,6 +196,18 @@ pub struct Editor {
     pub(crate) feature_cache: Option<(u64, crate::features3d::FeatureVoxels)>,
     /// Last time the feature cache was rebuilt (throttles rebuilds while sliders move).
     pub(crate) last_feature_build: Option<Instant>,
+    /// Draw terrain and water with the resource pack's real textures.
+    pub view_textures: bool,
+    /// Apply directional face shading; off gives flat, evenly lit colours.
+    pub view_lighting: bool,
+    /// Atlas of raw (untinted) textures uploaded for runtime biome tinting in the viewport.
+    atlas: Option<egui::TextureHandle>,
+    /// Pack generation the atlas was uploaded from.
+    atlas_gen: u64,
+    /// Bumped whenever a resource pack finishes loading or unloads.
+    pack_gen: u64,
+    /// The vanilla pack was loaded automatically (failures stay quiet).
+    auto_vanilla: bool,
 }
 
 impl Editor {
@@ -228,7 +240,7 @@ impl Editor {
         let center = egui::vec2(w_half(w.width), w_half(w.height));
         let brushes = brush::load_dirs(&brush_dirs(saved_dir.as_deref()));
         let structure_sel = w.schematics.iter().position(|e| !e.is_tree());
-        Editor {
+        let mut ed = Editor {
             world: w,
             saved_dir,
             dirty: false,
@@ -261,7 +273,7 @@ impl Editor {
             needs_fit: true,
             stroke: None,
             status: None,
-            show_3d: false,
+            show_3d: true,
             cam3d: Camera3d::default(),
             biome_preview: BiomePreview::default(),
             structure_preview: StructurePreview::default(),
@@ -274,7 +286,18 @@ impl Editor {
             feature_rev: 0,
             feature_cache: None,
             last_feature_build: None,
-        }
+            view_textures: true,
+            view_lighting: true,
+            atlas: None,
+            atlas_gen: 0,
+            pack_gen: 0,
+            auto_vanilla: false,
+        };
+        // Try the user's installed Minecraft textures quietly; a missing install just leaves the
+        // flat colours (the side panel still offers Pack zip/folder and Use vanilla).
+        ed.begin_vanilla();
+        ed.auto_vanilla = true;
+        ed
     }
 
     /// Mark the world as changed: stale scene, stale 2D preview and stale 3D feature cache.
@@ -392,11 +415,19 @@ impl Editor {
                 Ok(Ok(pack)) => {
                     self.pack = Some(pack);
                     self.pack_error = None;
+                    self.pack_gen = self.pack_gen.wrapping_add(1);
+                    self.auto_vanilla = false;
                 }
-                Ok(Err(e)) => self.pack_error = Some(e),
+                Ok(Err(e)) => {
+                    self.pack_error = (!self.auto_vanilla).then_some(e);
+                    self.auto_vanilla = false;
+                }
                 Err(TryRecvError::Empty) => self.pack_rx = Some(rx),
                 Err(TryRecvError::Disconnected) => {
-                    self.pack_error = Some("the pack loader stopped unexpectedly".into())
+                    if !self.auto_vanilla {
+                        self.pack_error = Some("the pack loader stopped unexpectedly".into());
+                    }
+                    self.auto_vanilla = false;
                 }
             }
         }
@@ -408,6 +439,35 @@ impl Editor {
         self.pack_source = None;
         self.pack_error = None;
         self.pack_rx = None;
+        self.pack_gen = self.pack_gen.wrapping_add(1);
+        self.auto_vanilla = false;
+    }
+
+    /// Render switches for the viewports (textures need a loaded pack).
+    pub(crate) fn render_opts(&self) -> crate::view3d::RenderOpts {
+        crate::view3d::RenderOpts {
+            textured: self.view_textures && self.pack.is_some(),
+            lighting: self.view_lighting,
+        }
+    }
+
+    /// Upload the pack's raw atlas for runtime tinting, when textures are enabled. Re-uploads only
+    /// after a pack load.
+    pub(crate) fn ensure_atlas(&mut self, ctx: &egui::Context) -> Option<egui::TextureId> {
+        if !self.view_textures {
+            return None;
+        }
+        let pack = self.pack.as_ref()?;
+        if self.atlas.is_none() || self.atlas_gen != self.pack_gen {
+            let image = egui::ColorImage::from_rgba_unmultiplied(
+                [pack.atlas_raw.width(), pack.atlas_raw.height()],
+                pack.atlas_raw.as_raw(),
+            );
+            self.atlas =
+                Some(ctx.load_texture("merna_editor_atlas", image, egui::TextureOptions::NEAREST));
+            self.atlas_gen = self.pack_gen;
+        }
+        self.atlas.as_ref().map(|t| t.id())
     }
 
     // -- undo / redo ---------------------------------------------------------
@@ -1069,6 +1129,8 @@ impl MernaApp {
                 .small()
                 .color(MUTED),
             );
+            ui.separator();
+            view_settings_menu(ui, ed);
         });
         ui.separator();
         biome_editor_panel(ui, ctx, ed);
@@ -1366,11 +1428,29 @@ impl MernaApp {
         if self.editor.is_none() {
             return;
         }
-        // The 3D preview is read-only: painting input stays with the 2D viewport.
+        // Split view: the paintable 2D map on the left (resizable divider, half by default) and
+        // the read-only 3D preview on the right.
         if self.editor.as_ref().map(|e| e.show_3d).unwrap_or(false) {
+            let total = ui.available_width();
+            let default_w = (total * 0.5).clamp(180.0, (total - 160.0).max(180.0));
+            let max_w = (total - 140.0).max(140.0);
+            egui::SidePanel::left("world_viewport_2d")
+                .resizable(true)
+                .default_width(default_w)
+                .width_range(140.0..=max_w)
+                .frame(egui::Frame::default().inner_margin(egui::Margin::ZERO))
+                .show_inside(ui, |ui| self.ui_viewport_2d(ui, ctx));
             if let Some(ed) = self.editor.as_mut() {
                 crate::view3d::ui_viewport(ui, ctx, ed);
             }
+            return;
+        }
+        self.ui_viewport_2d(ui, ctx);
+    }
+
+    /// The paintable top-down map view.
+    fn ui_viewport_2d(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.editor.is_none() {
             return;
         }
         let avail = ui.available_size();
@@ -1896,12 +1976,14 @@ fn editor_world_ui(ui: &mut egui::Ui, ed: &mut Editor, actions: &mut Vec<Act>) {
         }
     });
     ui.horizontal(|ui| {
-        ui.checkbox(&mut ed.show_3d, "3D view").on_hover_text(
-            "Read-only orbit view of the painted terrain (drag rotates, right-drag pans, wheel zooms)",
-        );
+        ui.checkbox(&mut ed.show_3d, "Split view (2D + 3D)")
+            .on_hover_text(
+                "Paint on the left, orbit the read-only 3D preview on the right; drag the divider to resize",
+            );
         if ed.show_3d && ui.button("Reset camera").clicked() {
             ed.cam3d.reset();
         }
+        view_settings_menu(ui, ed);
     });
     ui.horizontal(|ui| {
         if ui
@@ -1956,7 +2038,7 @@ fn editor_world_ui(ui: &mut egui::Ui, ed: &mut Editor, actions: &mut Vec<Act>) {
     }
     ui.label(
         RichText::new(if ed.show_3d {
-            "3D preview is read-only · drag orbits · right-drag pans · wheel zooms · switch back to paint"
+            "Left half paints · the 3D half is read-only (drag orbits, right-drag pans, wheel zooms)"
         } else {
             "Left button paints · right/middle drag pans · wheel zooms around the cursor"
         })
@@ -2564,11 +2646,7 @@ fn join_biome_key(ns: &str, path: &str) -> String {
 /// locked in the editor; only the display name, id and style stay editable.
 fn is_vanilla_biome(key: &str) -> bool {
     let (ns, path) = split_biome_key(key);
-    ns.eq_ignore_ascii_case("minecraft")
-        && known_biomes().iter().any(|(_, name)| {
-            name.strip_prefix("minecraft:")
-                .is_some_and(|k| k.eq_ignore_ascii_case(&path))
-        })
+    ns.eq_ignore_ascii_case("minecraft") && vanilla_biome(&path).is_some()
 }
 
 /// First key in `ns` derived from `base` not used by any biome yet: `base`, `base_2`, ...
@@ -2599,16 +2677,6 @@ fn next_biome_id(world: &WorldMap) -> u16 {
         _ => (0..=u16::MAX)
             .find(|id| !world.biomes.iter().any(|b| b.id == *id))
             .unwrap_or(u16::MAX),
-    }
-}
-
-/// `cherry_grove` -> `Cherry grove`.
-fn title_case(key: &str) -> String {
-    let spaced = key.replace('_', " ");
-    let mut chars = spaced.chars();
-    match chars.next() {
-        Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
-        None => String::new(),
     }
 }
 
@@ -2660,25 +2728,27 @@ fn duplicate_biome(ed: &mut Editor, sel: usize) -> Result<usize, String> {
 }
 
 /// Point the selected biome at a fixed vanilla 1.18.2 biome: its resource name becomes the
-/// vanilla key (which locks namespace and key in the editor) and its numeric id is the vanilla id
-/// when no other biome uses it, else the next free id.
-fn apply_vanilla_biome(world: &mut WorldMap, sel: usize, id: u16, resource: &str) -> bool {
+/// vanilla key (which locks namespace and key in the editor), its numeric id is the vanilla id
+/// when no other biome uses it (else the next free id), and its style becomes the exact vanilla
+/// colours with an empty feature list.
+fn apply_vanilla_biome(world: &mut WorldMap, sel: usize, resource: &str) -> bool {
     if sel >= world.biomes.len() {
         return false;
     }
-    let path = resource.strip_prefix("minecraft:").unwrap_or(resource);
+    let Some(v) = vanilla_biome(resource) else {
+        return false;
+    };
     let taken = world
         .biomes
         .iter()
         .enumerate()
-        .any(|(i, b)| i != sel && b.id == id);
-    let new_id = if taken { next_biome_id(world) } else { id };
+        .any(|(i, b)| i != sel && b.id == v.id);
+    let new_id = if taken { next_biome_id(world) } else { v.id };
     let row = &mut world.biomes[sel];
-    row.key = path.to_string();
+    row.key = v.key.to_string();
     row.id = new_id;
-    if row.name.trim().is_empty() {
-        row.name = title_case(path);
-    }
+    row.name = v.name.to_string();
+    row.style = v.style();
     true
 }
 
@@ -2700,6 +2770,28 @@ fn remove_biome(ed: &mut Editor, sel: usize) -> bool {
     ed.biome = ed.biome.min(ed.world.biomes.len() - 1);
     ed.mark_dirty();
     true
+}
+
+/// Textures and lighting switches shared by both editors.
+fn view_settings_menu(ui: &mut egui::Ui, ed: &mut Editor) {
+    ui.menu_button("View settings", |ui| {
+        ui.checkbox(&mut ed.view_textures, "Minecraft textures")
+            .on_hover_text(
+                "Use the loaded resource pack's real block textures on terrain and water",
+            );
+        ui.checkbox(&mut ed.view_lighting, "Lighting")
+            .on_hover_text("Shade faces by direction; off draws flat, evenly lit colours");
+        ui.separator();
+        ui.label(
+            RichText::new(if ed.pack.is_some() {
+                "Textures come from the loaded pack."
+            } else {
+                "Load a pack or use vanilla textures to enable texturing."
+            })
+            .small()
+            .color(MUTED),
+        );
+    });
 }
 
 /// The biome editor body: pick, create, duplicate and delete biomes, then edit the selected
@@ -2853,6 +2945,8 @@ fn biome_editor_panel(ui: &mut egui::Ui, ctx: &egui::Context, ed: &mut Editor) {
     let sel = ed.biome.min(ed.world.biomes.len() - 1);
     let style = ed.world.biomes[sel].style.clone();
     let view_h = ui.available_height().max(120.0);
+    let opts = ed.render_opts();
+    let atlas = ed.ensure_atlas(ctx);
     ui.allocate_ui_with_layout(
         egui::vec2(ui.available_width(), view_h),
         egui::Layout::top_down(egui::Align::Min),
@@ -2864,10 +2958,12 @@ fn biome_editor_panel(ui: &mut egui::Ui, ctx: &egui::Context, ed: &mut Editor) {
                     &ed.world,
                     &ed.world.schematics[i],
                     ed.pack.as_ref(),
+                    opts,
+                    atlas,
                 );
             } else {
                 ed.biome_preview
-                    .ui(ui, ctx, &ed.world, &style, ed.pack.as_ref());
+                    .ui(ui, ctx, &ed.world, &style, ed.pack.as_ref(), opts, atlas);
             }
         },
     );
@@ -3063,7 +3159,7 @@ fn biome_editor(ui: &mut egui::Ui, ed: &mut Editor) {
     let mut do_features = false;
     let mut do_expand = false;
     let mut do_identity = false;
-    let mut do_preset: Option<(u16, &'static str)> = None;
+    let mut do_preset: Option<String> = None;
     let catalog: Vec<FeatureDef> = ed.world.features.clone();
     {
         let row = &mut ed.world.biomes[sel];
@@ -3140,12 +3236,15 @@ fn biome_editor(ui: &mut egui::Ui, ed: &mut Editor) {
                 egui::ComboBox::from_id_salt("biome_vanilla_preset")
                     .selected_text("Use vanilla biome...")
                     .show_ui(ui, |ui| {
-                        for (id, name) in known_biomes() {
+                        for v in vanilla_biomes() {
                             if ui
-                                .selectable_label(false, format!("{name} ({id})"))
+                                .selectable_label(
+                                    false,
+                                    format!("{} {} ({})", v.id, v.name, v.category),
+                                )
                                 .clicked()
                             {
-                                do_preset = Some((*id, name));
+                                do_preset = Some(v.resource());
                             }
                         }
                     });
@@ -3315,8 +3414,8 @@ fn biome_editor(ui: &mut egui::Ui, ed: &mut Editor) {
             });
     }
 
-    if let Some((vid, vname)) = do_preset {
-        if apply_vanilla_biome(&mut ed.world, sel, vid, vname) {
+    if let Some(resource) = do_preset {
+        if apply_vanilla_biome(&mut ed.world, sel, &resource) {
             do_identity = true;
         }
     }
@@ -4827,26 +4926,30 @@ mod tests {
     fn vanilla_preset_sets_a_locked_key_and_a_free_id() {
         let mut ed = editor(Tool::Biome);
         let n = ed.world.biomes.len();
-        // snowy_taiga (id 14) is not one of the default scene biomes.
+        // snowy_taiga (id 15) is not one of the default scene biomes.
         assert!(apply_vanilla_biome(
             &mut ed.world,
             0,
-            14,
             "minecraft:snowy_taiga"
         ));
         assert_eq!(ed.world.biomes[0].key, "snowy_taiga");
-        assert_eq!(ed.world.biomes[0].id, 14);
+        assert_eq!(ed.world.biomes[0].id, 15);
         assert!(is_vanilla_biome(&ed.world.biomes[0].key));
-        // The display name is kept when it is set.
-        assert_eq!(ed.world.biomes[0].name, "Plains");
+        // The preset uses the vanilla display name and exact vanilla colours.
+        assert_eq!(ed.world.biomes[0].name, "Snowy Taiga");
+        let snowy = vanilla_biome("snowy_taiga").unwrap();
+        assert_eq!(ed.world.biomes[0].style.grass, snowy.grass);
+        assert_eq!(ed.world.biomes[0].style.foliage, snowy.foliage);
+        assert_eq!(ed.world.biomes[0].style.water, snowy.water);
+        assert_eq!(ed.world.biomes[0].style.sky, snowy.sky);
+        assert!(ed.world.biomes[0].style.features.is_empty());
 
-        // forest (id 4) is already used by the default forest biome, so the preset takes the next
-        // free id instead of creating a duplicate numeric id; an empty name is filled in.
-        ed.world.biomes[0].name.clear();
-        assert!(apply_vanilla_biome(&mut ed.world, 0, 4, "minecraft:forest"));
+        // forest (id 7) is already used by the default forest biome, so the preset takes the next
+        // free id instead of creating a duplicate numeric id.
+        assert!(apply_vanilla_biome(&mut ed.world, 0, "minecraft:forest"));
         assert_eq!(ed.world.biomes[0].key, "forest");
         assert_eq!(ed.world.biomes[0].name, "Forest");
-        assert_ne!(ed.world.biomes[0].id, 4);
+        assert_ne!(ed.world.biomes[0].id, 7);
         assert!(ed.world.biomes[1..]
             .iter()
             .all(|b| b.id != ed.world.biomes[0].id));
@@ -4856,6 +4959,8 @@ mod tests {
         ids.dedup();
         assert_eq!(ids.len(), ed.world.biomes.len());
         assert_eq!(ed.world.biomes.len(), n);
+        // An unknown resource is ignored.
+        assert!(!apply_vanilla_biome(&mut ed.world, 0, "mypack:meadow"));
     }
 
     #[test]

@@ -185,28 +185,83 @@ pub fn write_datapack_with(
             }
         }
 
-        let mut features: Vec<Vec<String>> = (0..10).map(|_| Vec::new()).collect();
-        // Generation step 8 is VEGETAL_DECORATION, where vanilla scatters grass, flowers and
-        // trees - the right stage for merna's patches and trees.
-        features[8] = placed;
-        let biome_json = json!({
-            "temperature": climate(&biome.key).0,
-            "downfall": climate(&biome.key).1,
-            "precipitation": climate(&biome.key).2,
-            "category": category(&biome.key),
-            "effects": {
-                "sky_color": rgb_int(style.sky),
-                "fog_color": rgb_int(style.fog),
-                "water_color": rgb_int(style.water),
-                "water_fog_color": rgb_int(style.water_fog),
-                "grass_color": rgb_int(style.grass),
-                "foliage_color": rgb_int(style.foliage),
-            },
-            "spawners": {},
-            "spawn_costs": {},
-            "carvers": {},
-            "features": features,
-        });
+        // Vanilla 1.18.2 biomes carry their exact vanilla definition: climate, effects, spawners,
+        // carvers and all 11 generation steps come straight from the vanilla biome JSON, and
+        // merna's own placed features are appended to VEGETAL_DECORATION (step 9).
+        let vanilla = if namespace == "minecraft" {
+            crate::vanilla::vanilla_biome(&path)
+        } else {
+            None
+        };
+        let biome_json = match vanilla {
+            Some(v) => {
+                let mut doc: Value =
+                    serde_json::from_str(v.json).map_err(|e| format!("vanilla biome: {e}"))?;
+                let exact = style.sky == v.sky
+                    && style.fog == v.fog
+                    && style.water == v.water
+                    && style.water_fog == v.water_fog
+                    && style.grass == v.grass
+                    && style.foliage == v.foliage;
+                if !exact {
+                    // Colour edits keep vanilla's mood/music and climate, but override the
+                    // colours. Explicit grass/foliage colours win over a grass modifier in
+                    // Minecraft, so edited swamp/dark forest biomes still honour the edit.
+                    let obj = doc
+                        .as_object_mut()
+                        .ok_or_else(|| "vanilla biome JSON is not an object".to_string())?;
+                    let fx = obj
+                        .entry("effects")
+                        .or_insert_with(|| json!({}))
+                        .as_object_mut()
+                        .ok_or_else(|| "vanilla biome effects are not an object".to_string())?;
+                    fx.insert("sky_color".into(), json!(rgb_int(style.sky)));
+                    fx.insert("fog_color".into(), json!(rgb_int(style.fog)));
+                    fx.insert("water_color".into(), json!(rgb_int(style.water)));
+                    fx.insert("water_fog_color".into(), json!(rgb_int(style.water_fog)));
+                    fx.insert("grass_color".into(), json!(rgb_int(style.grass)));
+                    fx.insert("foliage_color".into(), json!(rgb_int(style.foliage)));
+                    // Explicit colours must be exact: drop vanilla's grass modifier (swamp,
+                    // dark_forest), which would otherwise recolour the edited grass.
+                    fx.remove("grass_color_modifier");
+                }
+                if !placed.is_empty() {
+                    if let Some(steps) = doc.get_mut("features").and_then(|f| f.as_array_mut()) {
+                        while steps.len() < 11 {
+                            steps.push(json!([]));
+                        }
+                        if let Some(step) = steps[9].as_array_mut() {
+                            step.extend(placed.into_iter().map(Value::String));
+                        }
+                    }
+                }
+                doc
+            }
+            None => {
+                let mut features: Vec<Vec<String>> = (0..11).map(|_| Vec::new()).collect();
+                // Index 9 is VEGETAL_DECORATION in 1.18.2, where vanilla scatters grass, flowers
+                // and trees - the right stage for merna's patches and trees.
+                features[9] = placed;
+                json!({
+                    "temperature": climate(&biome.key).0,
+                    "downfall": climate(&biome.key).1,
+                    "precipitation": climate(&biome.key).2,
+                    "category": category(&biome.key),
+                    "effects": {
+                        "sky_color": rgb_int(style.sky),
+                        "fog_color": rgb_int(style.fog),
+                        "water_color": rgb_int(style.water),
+                        "water_fog_color": rgb_int(style.water_fog),
+                        "grass_color": rgb_int(style.grass),
+                        "foliage_color": rgb_int(style.foliage),
+                    },
+                    "spawners": {},
+                    "spawn_costs": {},
+                    "carvers": {},
+                    "features": features,
+                })
+            }
+        };
         let biome_path = dir
             .join("data")
             .join(&namespace)
@@ -742,9 +797,57 @@ mod tests {
 
         let biome: Value =
             serde_json::from_str(&std::fs::read_to_string(&meadow).unwrap()).unwrap();
-        let feats = biome["features"][8].as_array().unwrap();
+        let steps = biome["features"].as_array().unwrap();
+        assert_eq!(steps.len(), 11, "1.18.2 has 11 generation steps");
+        let feats = biome["features"][9].as_array().unwrap();
         assert_eq!(feats.len(), 1, "moss patch only; the model is skipped");
         assert!(feats[0].as_str().unwrap().starts_with("merna:"));
+
+        // A vanilla-namespace biome keeps its exact vanilla definition and appends merna's
+        // placed features to VEGETAL_DECORATION, where vanilla scatters trees and grass.
+        let vanilla: Value =
+            serde_json::from_str(&std::fs::read_to_string(&plains).unwrap()).unwrap();
+        let vanilla_steps = vanilla["features"].as_array().unwrap();
+        assert_eq!(vanilla_steps.len(), 11);
+        assert!(
+            vanilla_steps[9]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f == "minecraft:trees_plains"),
+            "vanilla plains features are kept"
+        );
+        assert!(
+            vanilla["spawners"]
+                .as_object()
+                .is_some_and(|s| !s.is_empty()),
+            "vanilla spawners are kept"
+        );
+        assert!(
+            vanilla["carvers"]["air"].is_array(),
+            "vanilla carvers are kept"
+        );
+        assert_eq!(
+            vanilla["effects"]["mood_sound"]["sound"],
+            "minecraft:ambient.cave"
+        );
+        assert!(vanilla["effects"].get("grass_color").is_none());
+        assert_eq!(vanilla["temperature"], 0.8);
+        let placed_at_end: Vec<&str> = vanilla_steps[9]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            placed_at_end.len(),
+            vanilla_steps[9].as_array().unwrap().len(),
+            "only string feature ids"
+        );
+        assert!(
+            placed_at_end.iter().any(|f| f.starts_with("merna:")),
+            "merna placed features are appended"
+        );
 
         let placed: Value = serde_json::from_str(
             &std::fs::read_to_string(
@@ -957,5 +1060,102 @@ mod tests {
         .unwrap();
         assert_eq!(plains["generator"]["settings"], "minecraft:overworld");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn all_vanilla_biomes_are_written_one_to_one() {
+        let dir =
+            std::env::temp_dir().join(format!("merna-datapack-vanilla-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut m = meta();
+        m.features = Vec::new();
+        m.textures = Vec::new();
+        m.biomes = crate::vanilla::vanilla_biomes()
+            .iter()
+            .map(|v| crate::meta::BiomeDef {
+                key: v.key.to_string(),
+                id: v.id,
+                name: v.name.to_string(),
+                style: Some(v.style()),
+            })
+            .collect();
+        let report = write_datapack(&dir, &m).expect("vanilla datapack writes");
+        assert_eq!(report.biomes, 61);
+        assert!(report.skipped.is_empty(), "{:?}", report.skipped);
+        for v in crate::vanilla::vanilla_biomes() {
+            let out: Value = serde_json::from_str(
+                &std::fs::read_to_string(
+                    dir.join("data/minecraft/worldgen/biome")
+                        .join(format!("{}.json", v.key)),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let raw: Value = serde_json::from_str(v.json).unwrap();
+            assert_eq!(
+                out, raw,
+                "{} must match the vanilla 1.18.2 biome JSON",
+                v.key
+            );
+        }
+        // Generated dimensions point at the vanilla overworld generator settings.
+        let dim: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("data/merna/dimension/minecraft_plains.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(dim["generator"]["settings"], "minecraft:overworld");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edited_vanilla_colours_override_only_effects() {
+        let dir = std::env::temp_dir().join(format!("merna-datapack-edit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut m = meta();
+        let mut style = crate::meta::BiomeStyle::for_key("plains");
+        style.grass = [1, 2, 3];
+        style.features =
+            serde_json::from_str(r#"[{"feature":"grass"},{"feature":"oak"}]"#).unwrap();
+        m.biomes = vec![crate::meta::BiomeDef {
+            key: "plains".into(),
+            id: 1,
+            name: "Plains".into(),
+            style: Some(style),
+        }];
+        let report = write_datapack(&dir, &m).expect("edited vanilla datapack writes");
+        assert_eq!(report.features, 2, "grass and oak are appended");
+        let out: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("data/minecraft/worldgen/biome/plains.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        let raw: Value =
+            serde_json::from_str(crate::vanilla::vanilla_biome("plains").unwrap().json).unwrap();
+        // The edit lands in effects; the rest of the vanilla biome stays untouched.
+        assert_eq!(out["effects"]["grass_color"], 0x01_02_03);
+        assert_eq!(out["effects"]["sky_color"], raw["effects"]["sky_color"]);
+        assert_eq!(out["effects"]["water_color"], raw["effects"]["water_color"]);
+        assert_eq!(out["effects"]["mood_sound"], raw["effects"]["mood_sound"]);
+        assert_eq!(out["temperature"], raw["temperature"]);
+        assert_eq!(out["downfall"], raw["downfall"]);
+        assert_eq!(out["category"], raw["category"]);
+        assert_eq!(out["spawners"], raw["spawners"]);
+        assert_eq!(out["carvers"], raw["carvers"]);
+        let steps = out["features"].as_array().unwrap();
+        assert_eq!(steps.len(), 11);
+        for i in 0..9 {
+            assert_eq!(steps[i], raw["features"][i], "step {i} unchanged");
+        }
+        let veg: Vec<&str> = steps[9]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(veg.contains(&"minecraft:trees_plains"));
+        assert!(veg.iter().any(|f| f.starts_with("merna:")));
+        assert_eq!(steps[10], raw["features"][10]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

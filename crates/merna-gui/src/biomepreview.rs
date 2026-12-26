@@ -5,7 +5,7 @@
 //! pipeline: terrain columns, water, patch blocks, trees and schematic models are all one
 //! read-only mesh. Changing the seed regenerates the plot; looping cycles the seed every 1.5 s.
 
-use crate::view3d::Camera3d;
+use crate::view3d::{Camera3d, RenderOpts};
 use crate::world::{self, BiomeRow, SchematicEntry, WorldMap};
 use eframe::egui;
 use merna_core::feature::{self, FeatureDef, FeatureKind};
@@ -71,6 +71,8 @@ impl BiomePreview {
         source: &WorldMap,
         style: &BiomeStyle,
         pack: Option<&crate::textures::TexturePack>,
+        opts: RenderOpts,
+        atlas: Option<egui::TextureId>,
     ) {
         ui.horizontal(|ui| {
             if ui
@@ -117,23 +119,19 @@ impl BiomePreview {
             "{} x {} blocks - drag to orbit, right-drag to pan, wheel zooms | seed {:#x}",
             PLOT_SIZE, PLOT_SIZE, self.seed
         );
-        // Fill the viewport pane; fall back to the old fixed height when called from a
-        // scrolling parent with unbounded available height.
-        let plot_h = ui.available_height();
-        let plot_h = if plot_h.is_finite() && plot_h > 0.0 {
-            plot_h.max(120.0)
-        } else {
-            230.0
-        };
-        crate::view3d::ui_plot(
+        let map_hint = format!("{0} x {0} blocks - seed {1:#x}", PLOT_SIZE, self.seed);
+        split_plot(
             ui,
             ctx,
             plot,
             &mut self.cam,
             pack,
+            opts,
+            atlas,
             "Generated biome preview",
             &hint,
-            plot_h,
+            &map_hint,
+            "biome_preview_2d",
         );
     }
 
@@ -177,6 +175,8 @@ impl StructurePreview {
         source: &WorldMap,
         entry: &SchematicEntry,
         pack: Option<&crate::textures::TexturePack>,
+        opts: RenderOpts,
+        atlas: Option<egui::TextureId>,
     ) {
         let signature = structure_signature(source, entry);
         if self.signature != signature || self.plot.is_none() {
@@ -196,23 +196,60 @@ impl StructurePreview {
             entry.bp.size[1].max(0),
             entry.bp.size[2].max(0)
         );
-        let plot_h = ui.available_height();
-        let plot_h = if plot_h.is_finite() && plot_h > 0.0 {
-            plot_h.max(120.0)
-        } else {
-            230.0
-        };
-        crate::view3d::ui_plot(
+        let map_hint = format!(
+            "{0} x {0} x {1} blocks - top view",
+            entry.bp.size[0].max(0),
+            entry.bp.size[1].max(0)
+        );
+        split_plot(
             ui,
             ctx,
             plot,
             &mut self.cam,
             pack,
+            opts,
+            atlas,
             &format!("Structure preview: {label}"),
             &hint,
-            plot_h,
+            &map_hint,
+            "structure_preview_2d",
         );
     }
+}
+
+/// Split the top editor pane into a top-down map on the left and the 3D preview on the right.
+#[allow(clippy::too_many_arguments)]
+fn split_plot(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    plot: &Plot,
+    cam: &mut Camera3d,
+    pack: Option<&crate::textures::TexturePack>,
+    opts: RenderOpts,
+    atlas: Option<egui::TextureId>,
+    title: &str,
+    hint: &str,
+    map_hint: &str,
+    id: &'static str,
+) {
+    let total = ui.available_width();
+    let default_w = (total * 0.5).clamp(150.0, (total - 160.0).max(150.0));
+    let max_w = (total - 140.0).max(140.0);
+    egui::SidePanel::left(id)
+        .resizable(true)
+        .default_width(default_w)
+        .width_range(140.0..=max_w)
+        .frame(egui::Frame::default().inner_margin(egui::Margin::ZERO))
+        .show_inside(ui, |ui| {
+            crate::view3d::ui_plot_2d(ui, plot, "Top-down map", map_hint);
+        });
+    let plot_h = ui.available_height();
+    let plot_h = if plot_h.is_finite() && plot_h > 0.0 {
+        plot_h.max(120.0)
+    } else {
+        230.0
+    };
+    crate::view3d::ui_plot(ui, ctx, plot, cam, pack, title, hint, plot_h, opts, atlas);
 }
 
 /// FNV-1a hash of the selected structure and the colours that affect its preview.

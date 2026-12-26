@@ -45,6 +45,7 @@ pub mod resourcepack;
 pub mod schem;
 pub mod terrain;
 pub mod tree;
+pub mod vanilla;
 pub mod verify;
 pub mod version;
 
@@ -56,7 +57,7 @@ pub use job::{export, region_path, CancelToken, ExportOptions, ExportReport, Pro
 pub use meta::{PaletteDef, SceneMeta};
 pub use palette::Palette;
 pub use resourcepack::{write_resource_pack, ResourcePackReport};
-pub use terrain::known_biomes;
+pub use terrain::block_name;
 pub use verify::{verify, VerifyOptions, VerifyReport};
 pub use version::{McVersion, DEFAULT_MCV, MC_VERSIONS};
 

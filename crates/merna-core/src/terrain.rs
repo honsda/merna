@@ -115,6 +115,14 @@ pub fn block_id_by_name(name: &str) -> Option<u16> {
         .map(|i| i as u16)
 }
 
+/// Resource name (e.g. `minecraft:grass_block`) for a global block id.
+pub fn block_name(id: u16) -> &'static str {
+    BLOCKS
+        .get(id as usize)
+        .map(|(n, _)| *n)
+        .unwrap_or("minecraft:stone")
+}
+
 /// Terrain material indices as produced by the scene builder (`materials.png`).
 pub const MAT_GRASS: u8 = 0;
 pub const MAT_PODZOL: u8 = 1;
@@ -547,11 +555,9 @@ const BIOME_ID_NAMES: &[(u16, &str)] = &[
     (251, "minecraft:stony_peaks"),
 ];
 
-/// Known 1.18.2 biome ids and their resource names (the same table the exporter falls back to
-/// when a scene biome has no `key`). Editors use this to offer a picker of real biomes.
-pub fn known_biomes() -> &'static [(u16, &'static str)] {
-    BIOME_ID_NAMES
-}
+/// Legacy numeric ids used by older scenes without a biome key -> resource names, used only as a
+/// fallback by [`BiomeTable::from_meta`]. Exact 1.18.2 vanilla biomes (ids, keys, colours and the
+/// full worldgen JSON) live in [`crate::vanilla`].
 
 impl BiomeTable {
     pub fn from_meta(meta: &SceneMeta) -> BiomeTable {

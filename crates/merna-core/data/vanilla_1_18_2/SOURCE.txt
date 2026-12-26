@@ -1,0 +1,7 @@
+Vanilla Minecraft Java Edition 1.18.2 worldgen biome definitions.
+Files: biome/<key>.json = data/minecraft/worldgen/biome/<key>.json from vanilla 1.18.2.
+Source: https://github.com/misode/mcmeta (branch 1.18.2-data).
+Registry ids, display names and categories: PrismarineJS/minecraft-data 1.18 biomes.json.
+Grass/foliage colours for biomes without explicit colours were computed with the vanilla
+colormaps (assets/minecraft/textures/colormap/grass.png and foliage.png) for each biome's
+temperature and downfall, including the swamp and dark_forest grass modifiers.
