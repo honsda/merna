@@ -50,6 +50,7 @@ use std::fmt;
 pub use job::{export, region_path, CancelToken, ExportOptions, ExportReport, Progress};
 pub use meta::{PaletteDef, SceneMeta};
 pub use palette::Palette;
+pub use terrain::known_biomes;
 pub use verify::{verify, VerifyOptions, VerifyReport};
 pub use version::{McVersion, DEFAULT_MCV, MC_VERSIONS};
 

@@ -546,6 +546,12 @@ const BIOME_ID_NAMES: &[(u16, &str)] = &[
     (251, "minecraft:stony_peaks"),
 ];
 
+/// Known 1.18.2 biome ids and their resource names (the same table the exporter falls back to
+/// when a scene biome has no `key`). Editors use this to offer a picker of real biomes.
+pub fn known_biomes() -> &'static [(u16, &'static str)] {
+    BIOME_ID_NAMES
+}
+
 impl BiomeTable {
     pub fn from_meta(meta: &SceneMeta) -> BiomeTable {
         let entries = meta
