@@ -159,7 +159,7 @@ fn main() {
         }
     };
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("merna — map → Minecraft world")
+        .with_title("merna")
         .with_inner_size([980.0, 760.0])
         .with_min_inner_size([760.0, 560.0]);
     if let Some(icon) = window_icon() {
@@ -276,6 +276,8 @@ struct MernaApp {
     out_auto: Option<String>,
     /// The merna mark shown at the top of the side menu.
     logo: Option<egui::TextureHandle>,
+    /// Whether the left side menu is collapsed to a compact toggle strip.
+    nav_collapsed: bool,
 }
 
 impl MernaApp {
@@ -337,6 +339,7 @@ impl MernaApp {
             last_export_maps: None,
             out_auto: None,
             logo: None,
+            nav_collapsed: false,
         };
         app.logo = logo_image(256).map(|img| {
             cc.egui_ctx
@@ -1021,7 +1024,7 @@ impl MernaApp {
                 }
                 if ui
                     .add_enabled(!busy && has_ed && self.last_export_maps.is_some(), egui::Button::new("Verify only"))
-                    .on_hover_text("Check the exported world against the maps it was exported from")
+                    .on_hover_text("Read the exported world back and compare every column with the maps it was exported from (heights, water, materials, biomes). Writes nothing.")
                     .clicked()
                 {
                     self.start_verify(ctx);
@@ -1065,7 +1068,7 @@ impl MernaApp {
             }
             if ui
                 .add_enabled(!busy && ready, egui::Button::new("Verify only"))
-                .on_hover_text("Check an already exported world against the maps")
+                .on_hover_text("Read an already exported world back and compare every column with the maps (heights, water, materials, biomes). Writes nothing.")
                 .clicked()
             {
                 self.start_verify(ctx);
@@ -1237,11 +1240,47 @@ impl eframe::App for MernaApp {
             }
         }
 
-        egui::SidePanel::left("nav")
+        let collapsed_panel = egui::SidePanel::left("nav_collapsed")
+            .resizable(false)
+            .exact_width(56.0)
+            .frame(egui::Frame::default().inner_margin(egui::Margin::symmetric(6, 12)));
+        let expanded_panel = egui::SidePanel::left("nav")
             .resizable(false)
             .exact_width(188.0)
-            .frame(egui::Frame::default().inner_margin(egui::Margin::symmetric(12, 12)))
-            .show(ctx, |ui| {
+            .frame(egui::Frame::default().inner_margin(egui::Margin::symmetric(12, 12)));
+        let nav_collapsed = self.nav_collapsed;
+        egui::SidePanel::show_animated_between(
+            ctx,
+            !nav_collapsed,
+            collapsed_panel,
+            expanded_panel,
+            |ui, how| {
+                if how < 0.5 {
+                    ui.vertical_centered(|ui| {
+                        if let Some(logo) = &self.logo {
+                            if ui
+                                .add(
+                                    egui::ImageButton::new((logo.id(), egui::Vec2::splat(26.0)))
+                                        .frame(false),
+                                )
+                                .on_hover_text("Show the side menu")
+                                .clicked()
+                            {
+                                self.nav_collapsed = false;
+                            }
+                        }
+                        ui.add_space(6.0);
+                        if ui
+                            .add_sized([ui.available_width(), 26.0], egui::Button::new(">>"))
+                            .on_hover_text("Show the side menu")
+                            .clicked()
+                        {
+                            self.nav_collapsed = false;
+                        }
+                    });
+                    return;
+                }
+
                 ui.horizontal(|ui| {
                     if let Some(logo) = &self.logo {
                         ui.image((logo.id(), egui::Vec2::splat(30.0)));
@@ -1250,6 +1289,15 @@ impl eframe::App for MernaApp {
                     ui.vertical(|ui| {
                         ui.label(RichText::new("merna").heading().strong());
                         ui.label(RichText::new(format!("v{VERSION}")).small().color(MUTED));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                        if ui
+                            .small_button("<<")
+                            .on_hover_text("Collapse the side menu")
+                            .clicked()
+                        {
+                            self.nav_collapsed = true;
+                        }
                     });
                 });
                 ui.add_space(10.0);
@@ -1266,6 +1314,9 @@ impl eframe::App for MernaApp {
                     );
                     if resp.clicked() {
                         self.mode = mode;
+                        if mode == Mode::Editor {
+                            self.nav_collapsed = true;
+                        }
                     }
                     ui.add_space(2.0);
                 }
@@ -1284,15 +1335,8 @@ impl eframe::App for MernaApp {
                 if resp.clicked() {
                     self.open_biome_workshop(ctx);
                 }
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("map to Minecraft Java world")
-                            .small()
-                            .color(MUTED),
-                    );
-                });
-            });
+            },
+        );
 
         egui::TopBottomPanel::bottom("status")
             .resizable(false)

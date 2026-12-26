@@ -72,7 +72,9 @@ Docs:
 
 ![the merna world editor](docs/gui-editor.png)
 
-A WorldPainter-style editor over the same engine. The side menu has three sections:
+A WorldPainter-style editor over the same engine. The side menu has three sections; it is a
+collapsible strip, so **<<** hides it to a compact logo plus **>>** toggle (it also collapses by
+itself when you open the World or Biome editor) and the logo or **>>** brings it back:
 
 * **World editor** — create a flat world or load a scene folder, then paint with brushes on a
   zoomable, pannable 2D viewport with undo/redo and a live shaded preview. Tools: **Height**

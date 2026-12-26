@@ -1006,6 +1006,8 @@ impl MernaApp {
         }
         self.editor = Some(Editor::from_world(w, dir.clone()));
         self.mode = Mode::Editor;
+        // Maximise the viewport once an editor is open; the menu is one click away.
+        self.nav_collapsed = true;
         if let Some(d) = dir {
             if self.maps.trim().is_empty() {
                 self.maps = d.display().to_string();
@@ -1040,6 +1042,8 @@ impl MernaApp {
             self.editor = Some(Editor::from_world(w, None));
         }
         self.mode = Mode::Biome;
+        // Maximise the biome editor once it is open; the menu is one click away.
+        self.nav_collapsed = true;
         ctx.request_repaint();
     }
 
