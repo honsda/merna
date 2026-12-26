@@ -68,9 +68,11 @@ A WorldPainter-style editor over the same engine. The side menu has three sectio
 * **World editor** — create a flat world or load a scene folder, then paint with brushes on a
   zoomable, pannable 2D viewport with undo/redo and a live shaded preview. Tools: **Height**
   (raise/lower/flatten/smooth), **Water** (fill/dry), **Material** and **Biome** (paint any of the
-  ten surface materials or any biome in the scene, plus a biome editor that opens in its own window
-  to create, copy or delete biomes and edit colours, plant densities, a weighted ground mix and
-  baked features — surface patches (grass,
+  ten surface materials or any biome in the scene, plus a **Biome editor** window (also listed in
+  the side menu) that creates, duplicates and deletes biomes and edits the name, namespace and key,
+  numeric id, colours, plant densities, a weighted ground mix and baked features — vanilla biomes
+  keep their fixed namespace and key while custom biomes can use `minecraft:` or their own
+  namespace; surface patches (grass,
   flowers), schematic models (boulders, ruins) and built-in trees, each with per-biome overrides and
   a scene-wide feature catalog; a negative offset sinks models into the ground), **Trees** (paint
   oak/birch/spruce/mixed, or imported models), **Structures** (stamp an imported

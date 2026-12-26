@@ -507,7 +507,8 @@ pub struct BiomeTable {
 pub struct BiomeEntry {
     pub id: u16,
     pub key: String,
-    /// `minecraft:<key>` (or a fallback from the numeric id).
+    /// Full resource name: `minecraft:<key>` for bare keys, the key itself when it carries a
+    /// namespace (`mypack:meadow`), or a fallback from the numeric id.
     pub name: String,
 }
 
@@ -564,6 +565,10 @@ impl BiomeTable {
                         .find(|(id, _)| *id == b.id)
                         .map(|(_, n)| n.to_string())
                         .unwrap_or_else(|| "minecraft:plains".to_string())
+                } else if b.key.contains(':') {
+                    // A key with a namespace is a full resource name (`mypack:meadow`); a bare
+                    // key belongs to the vanilla namespace (`plains` -> `minecraft:plains`).
+                    b.key.clone()
                 } else {
                     format!("minecraft:{}", b.key)
                 };
@@ -618,5 +623,28 @@ impl Default for BiomeTable {
                 name: "minecraft:plains".into(),
             }],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn biome_names_respect_custom_namespaces() {
+        let meta = SceneMeta::parse(
+            r#"{"id":"t","width":16,"height":16,"hoff":64,"biomes":[
+                {"key":"plains","id":1},
+                {"key":"cherry_grove","id":500},
+                {"key":"mypack:meadow","id":501}
+            ]}"#,
+        )
+        .unwrap();
+        let table = BiomeTable::from_meta(&meta);
+        assert_eq!(table.name_by_id(1), "minecraft:plains");
+        assert_eq!(table.name_by_id(500), "minecraft:cherry_grove");
+        assert_eq!(table.name_by_id(501), "mypack:meadow");
+        assert_eq!(table.id_by_name("mypack:meadow"), Some(501));
+        assert_eq!(table.id_by_name("minecraft:plains"), Some(1));
     }
 }

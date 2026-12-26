@@ -1054,12 +1054,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let mut w = WorldMap::new_flat("t", "Test", 8, 8, 64, 0, 0);
         let idx = w.biomes.len();
-        let mut style = BiomeStyle::for_key("cherry_grove");
+        let mut style = BiomeStyle::for_key("mypack:cherry_grove");
         style.grass = [200, 120, 170];
         style.water = [20, 40, 160];
         style.trees = 17;
         w.biomes.push(BiomeRow {
-            key: "cherry_grove".into(),
+            key: "mypack:cherry_grove".into(),
             id: 500,
             name: "Cherry grove".into(),
             style,
@@ -1074,7 +1074,7 @@ mod tests {
         let back = WorldMap::load(&dir).unwrap();
         assert_eq!(back.biomes.len(), idx + 1);
         let b = &back.biomes[idx];
-        assert_eq!(b.key, "cherry_grove");
+        assert_eq!(b.key, "mypack:cherry_grove");
         assert_eq!(b.id, 500);
         assert_eq!(b.name, "Cherry grove");
         assert_eq!(b.style.grass, [200, 120, 170]);

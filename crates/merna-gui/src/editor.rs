@@ -132,16 +132,9 @@ pub struct Editor {
     /// Show the read-only 3D preview instead of the painting viewport.
     pub show_3d: bool,
     pub cam3d: Camera3d,
-    /// The biome editor is shown in its own floating window (opened from the Biome tool).
+    /// The biome editor is shown in its own floating window (opened from the Biome tool or the
+    /// side menu). The same window creates, duplicates, deletes and edits biomes.
     pub biome_window_open: bool,
-    /// The "New biome" dialog is open.
-    pub biome_new_open: bool,
-    /// New-biome form: display name, resource key, numeric id, and whether to copy the selected
-    /// biome's colours and features.
-    pub biome_new_name: String,
-    pub biome_new_key: String,
-    pub biome_new_id: u16,
-    pub biome_new_copy: bool,
     /// Optional resource pack; imported structure/tree blocks are tinted from its average texture
     /// colours in the 3D preview.
     pub pack: Option<crate::textures::TexturePack>,
@@ -216,11 +209,6 @@ impl Editor {
             show_3d: false,
             cam3d: Camera3d::default(),
             biome_window_open: false,
-            biome_new_open: false,
-            biome_new_name: String::new(),
-            biome_new_key: String::new(),
-            biome_new_id: 1,
-            biome_new_copy: true,
             pack: None,
             pack_rx: None,
             pack_source: None,
@@ -1130,9 +1118,6 @@ impl MernaApp {
         if let Some(ed) = self.editor.as_mut() {
             if ed.biome_window_open {
                 biome_window(ctx, ed);
-            }
-            if ed.biome_new_open {
-                biome_new_window(ctx, ed);
             }
         }
         for a in actions {
@@ -2116,18 +2101,13 @@ fn editor_tools_ui(ui: &mut egui::Ui, ed: &mut Editor, _actions: &mut Vec<Act>) 
             swatch_grid(ui, &items, &mut ed.biome, 10);
             ui.horizontal(|ui| {
                 if ui
-                    .button("Edit biome...")
-                    .on_hover_text("Open this biome's editor in its own window")
+                    .button("Biome editor...")
+                    .on_hover_text(
+                        "Open the biome editor window to create, copy, delete or edit biomes",
+                    )
                     .clicked()
                 {
                     ed.biome_window_open = true;
-                }
-                if ui
-                    .button("New biome...")
-                    .on_hover_text("Create a new biome and paint it onto the map")
-                    .clicked()
-                {
-                    open_new_biome(ed);
                 }
                 if ed.biome_window_open {
                     ui.label(RichText::new("window open").small().color(MUTED));
@@ -2397,36 +2377,67 @@ fn draw_tool_glyph(p: &egui::Painter, r: egui::Rect, tool: Tool) {
     icons::draw(p, r, bmp);
 }
 
-/// Open the "New biome" dialog with a free known biome pre-filled.
-fn open_new_biome(ed: &mut Editor) {
-    let (key, id) = default_new_biome(&ed.world);
-    ed.biome_new_name = title_case(&key);
-    ed.biome_new_key = key;
-    ed.biome_new_id = id;
-    ed.biome_new_copy = false;
-    ed.biome_new_open = true;
+/// Split a scene biome key into `(namespace, path)`. Bare keys belong to `minecraft`, which is
+/// what the exporter prefixes when a key has no namespace.
+fn split_biome_key(key: &str) -> (String, String) {
+    match key.split_once(':') {
+        Some((ns, path)) => (ns.to_string(), path.to_string()),
+        None => ("minecraft".to_string(), key.to_string()),
+    }
 }
 
-/// First known biome id/key not already used by the scene, else an id past the highest one.
-fn default_new_biome(world: &WorldMap) -> (String, u16) {
-    for (id, name) in known_biomes() {
-        let key = name.strip_prefix("minecraft:").unwrap_or(name);
-        if !world
-            .biomes
-            .iter()
-            .any(|b| b.key.eq_ignore_ascii_case(key) || b.id == *id)
-        {
-            return (key.to_string(), *id);
+/// Join a namespace and path back into the scene key form: `minecraft` stays bare (the exporter
+/// prefixes it), any other namespace is stored as `namespace:path`.
+fn join_biome_key(ns: &str, path: &str) -> String {
+    let ns = ns.trim().trim_matches(':');
+    let path = path.trim().trim_matches(':');
+    if ns.is_empty() || ns.eq_ignore_ascii_case("minecraft") {
+        path.to_string()
+    } else {
+        format!("{ns}:{path}")
+    }
+}
+
+/// True when the key names one of the fixed vanilla 1.18.2 biomes. Their namespace and key are
+/// locked in the editor; only the display name, id and style stay editable.
+fn is_vanilla_biome(key: &str) -> bool {
+    let (ns, path) = split_biome_key(key);
+    ns.eq_ignore_ascii_case("minecraft")
+        && known_biomes().iter().any(|(_, name)| {
+            name.strip_prefix("minecraft:")
+                .is_some_and(|k| k.eq_ignore_ascii_case(&path))
+        })
+}
+
+/// First key in `ns` derived from `base` not used by any biome yet: `base`, `base_2`, ...
+fn unique_biome_key(world: &WorldMap, ns: &str, base: &str) -> String {
+    let taken = |path: &str| {
+        world.biomes.iter().any(|b| {
+            let (bns, bpath) = split_biome_key(&b.key);
+            bns.eq_ignore_ascii_case(ns) && bpath.eq_ignore_ascii_case(path)
+        })
+    };
+    if !taken(base) {
+        return base.to_string();
+    }
+    for n in 2u32.. {
+        let candidate = format!("{base}_{n}");
+        if !taken(&candidate) {
+            return candidate;
         }
     }
-    let id = world
-        .biomes
-        .iter()
-        .map(|b| b.id)
-        .max()
-        .unwrap_or(0)
-        .saturating_add(1);
-    (String::new(), id)
+    base.to_string()
+}
+
+/// A numeric biome id no scene biome uses yet.
+fn next_biome_id(world: &WorldMap) -> u16 {
+    let max = world.biomes.iter().map(|b| b.id).max().unwrap_or(0);
+    match max.checked_add(1) {
+        Some(id) if !world.biomes.iter().any(|b| b.id == id) => id,
+        _ => (0..=u16::MAX)
+            .find(|id| !world.biomes.iter().any(|b| b.id == *id))
+            .unwrap_or(u16::MAX),
+    }
 }
 
 /// `cherry_grove` -> `Cherry grove`.
@@ -2439,30 +2450,76 @@ fn title_case(key: &str) -> String {
     }
 }
 
-/// Create a biome from the dialog fields; returns its index or a message for the user.
+/// Add a fresh custom biome with an editable key/namespace and select it. Returns its index.
 fn add_biome(ed: &mut Editor) -> Result<usize, String> {
     if ed.world.biomes.len() >= 256 {
         return Err("A scene can hold at most 256 biomes.".into());
     }
-    let name = ed.biome_new_name.trim().to_string();
-    if name.is_empty() {
-        return Err("Give the biome a name.".into());
-    }
-    let key = ed.biome_new_key.trim().to_string();
-    let style = if ed.biome_new_copy && !ed.world.biomes.is_empty() {
-        let sel = ed.biome.min(ed.world.biomes.len() - 1);
-        ed.world.biomes[sel].style.clone()
-    } else {
-        BiomeStyle::for_key(&key)
-    };
-    let id = ed.biome_new_id;
+    let key = unique_biome_key(&ed.world, "minecraft", "new_biome");
+    let id = next_biome_id(&ed.world);
+    let style = BiomeStyle::for_key(&key);
     ed.world.biomes.push(world::BiomeRow {
         key,
         id,
-        name,
+        name: "New biome".into(),
         style,
     });
-    Ok(ed.world.biomes.len() - 1)
+    let idx = ed.world.biomes.len() - 1;
+    ed.biome = idx;
+    ed.dirty = true;
+    ed.preview_dirty = true;
+    Ok(idx)
+}
+
+/// Duplicate the selected biome (colours, features and ground mix) under a new editable key.
+fn duplicate_biome(ed: &mut Editor, sel: usize) -> Result<usize, String> {
+    if ed.world.biomes.len() >= 256 {
+        return Err("A scene can hold at most 256 biomes.".into());
+    }
+    if ed.world.biomes.is_empty() {
+        return Err("No biome to copy.".into());
+    }
+    let sel = sel.min(ed.world.biomes.len() - 1);
+    let src = ed.world.biomes[sel].clone();
+    let (ns, path) = split_biome_key(&src.key);
+    let base = format!("{path}_copy");
+    let new_path = unique_biome_key(&ed.world, &ns, &base);
+    let key = join_biome_key(&ns, &new_path);
+    let id = next_biome_id(&ed.world);
+    ed.world.biomes.push(world::BiomeRow {
+        key,
+        id,
+        name: format!("{} copy", src.name),
+        style: src.style,
+    });
+    let idx = ed.world.biomes.len() - 1;
+    ed.biome = idx;
+    ed.dirty = true;
+    ed.preview_dirty = true;
+    Ok(idx)
+}
+
+/// Point the selected biome at a fixed vanilla 1.18.2 biome: its resource name becomes the
+/// vanilla key (which locks namespace and key in the editor) and its numeric id is the vanilla id
+/// when no other biome uses it, else the next free id.
+fn apply_vanilla_biome(world: &mut WorldMap, sel: usize, id: u16, resource: &str) -> bool {
+    if sel >= world.biomes.len() {
+        return false;
+    }
+    let path = resource.strip_prefix("minecraft:").unwrap_or(resource);
+    let taken = world
+        .biomes
+        .iter()
+        .enumerate()
+        .any(|(i, b)| i != sel && b.id == id);
+    let new_id = if taken { next_biome_id(world) } else { id };
+    let row = &mut world.biomes[sel];
+    row.key = path.to_string();
+    row.id = new_id;
+    if row.name.trim().is_empty() {
+        row.name = title_case(path);
+    }
+    true
 }
 
 /// Remove a biome and remap the painted columns: columns that used it fall back to biome 0, and
@@ -2486,115 +2543,9 @@ fn remove_biome(ed: &mut Editor, sel: usize) -> bool {
     true
 }
 
-/// The "New biome" dialog: name, resource key, numeric id and an optional style copy.
-fn biome_new_window(ctx: &egui::Context, ed: &mut Editor) {
-    let selected_name = ed
-        .world
-        .biomes
-        .get(ed.biome.min(ed.world.biomes.len().saturating_sub(1)))
-        .map(|b| b.name.clone())
-        .unwrap_or_default();
-    let mut open = true;
-    let mut create = false;
-    let mut cancel = false;
-    egui::Window::new("New biome")
-        .id(egui::Id::new("merna_biome_new"))
-        .open(&mut open)
-        .default_size([380.0, 320.0])
-        .min_width(340.0)
-        .resizable(true)
-        .collapsible(false)
-        .show(ctx, |ui| {
-            egui::Grid::new("biome_new_grid")
-                .num_columns(2)
-                .spacing([8.0, 6.0])
-                .show(ui, |ui| {
-                    ui.label("Name");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut ed.biome_new_name)
-                            .desired_width(210.0)
-                            .hint_text("Cherry grove"),
-                    );
-                    ui.end_row();
-
-                    ui.label("Resource key");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut ed.biome_new_key)
-                            .desired_width(210.0)
-                            .hint_text("cherry_grove"),
-                    );
-                    ui.end_row();
-
-                    ui.label("Numeric id");
-                    ui.horizontal(|ui| {
-                        ui.add(egui::DragValue::new(&mut ed.biome_new_id).range(0..=65535));
-                        egui::ComboBox::from_id_salt("biome_new_known")
-                            .selected_text("Known biome")
-                            .show_ui(ui, |ui| {
-                                for (id, name) in known_biomes() {
-                                    let key = name.strip_prefix("minecraft:").unwrap_or(name);
-                                    if ui
-                                        .selectable_label(false, format!("{name} ({id})"))
-                                        .clicked()
-                                    {
-                                        ed.biome_new_id = *id;
-                                        ed.biome_new_key = key.to_string();
-                                        if ed.biome_new_name.trim().is_empty() {
-                                            ed.biome_new_name = title_case(key);
-                                        }
-                                    }
-                                }
-                            });
-                    });
-                    ui.end_row();
-                });
-            ui.label(
-                RichText::new(
-                    "The resource key is exported as minecraft:<key>. The numeric id is what the chunk stores, so picking a real biome keeps the world loadable in vanilla.",
-                )
-                .small()
-                .color(MUTED),
-            );
-            if !ed.world.biomes.is_empty() {
-                ui.checkbox(
-                    &mut ed.biome_new_copy,
-                    format!("Copy colours and features from {selected_name}"),
-                );
-            }
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui
-                    .button("Create biome")
-                    .on_hover_text("Add the biome and open its editor")
-                    .clicked()
-                {
-                    create = true;
-                }
-                if ui.button("Cancel").clicked() {
-                    cancel = true;
-                }
-            });
-        });
-    if create {
-        match add_biome(ed) {
-            Ok(idx) => {
-                ed.biome = idx;
-                ed.biome_new_open = false;
-                ed.biome_window_open = true;
-                ed.dirty = true;
-                ed.preview_dirty = true;
-                let name = ed.world.biomes[idx].name.clone();
-                ed.status = Some((format!("Created biome {name}."), false));
-            }
-            Err(e) => ed.status = Some((e, true)),
-        }
-    } else if cancel || !open {
-        ed.biome_new_open = false;
-    }
-}
-
-/// The biome editor as its own floating window. It edits whichever biome is selected in the Biome
-/// tool's swatch grid, so picking another swatch retargets the open window.
+/// The biome editor window: pick, create, duplicate and delete biomes, then edit the selected
+/// biome's identity (name, namespace/key, numeric id), colours, features and ground mix. It is the
+/// single window for both new and existing biomes, opened from the Biome tool or the side menu.
 fn biome_window(ctx: &egui::Context, ed: &mut Editor) {
     if ed.world.biomes.is_empty() {
         ed.biome_window_open = false;
@@ -2604,24 +2555,76 @@ fn biome_window(ctx: &egui::Context, ed: &mut Editor) {
     egui::Window::new("Biome editor")
         .id(egui::Id::new("merna_biome_editor"))
         .open(&mut open)
-        .default_size([380.0, 560.0])
-        .min_width(320.0)
+        .default_size([400.0, 600.0])
+        .min_width(340.0)
         .resizable(true)
         .collapsible(false)
         .show(ctx, |ui| {
+            let sel = ed.biome.min(ed.world.biomes.len() - 1);
+            ui.horizontal_wrapped(|ui| {
+                let mut pick = sel;
+                egui::ComboBox::from_id_salt("biome_pick")
+                    .width(170.0)
+                    .selected_text(format!(
+                        "{} ({})",
+                        ed.world.biomes[sel].name, ed.world.biomes[sel].id
+                    ))
+                    .show_ui(ui, |ui| {
+                        for (i, b) in ed.world.biomes.iter().enumerate() {
+                            ui.selectable_value(&mut pick, i, format!("{} ({})", b.name, b.id));
+                        }
+                    });
+                if pick != sel {
+                    ed.biome = pick;
+                }
+                if ui
+                    .button("New biome")
+                    .on_hover_text("Add a custom biome and edit it here")
+                    .clicked()
+                {
+                    match add_biome(ed) {
+                        Ok(idx) => {
+                            let name = ed.world.biomes[idx].name.clone();
+                            ed.status = Some((format!("Created biome {name}."), false));
+                        }
+                        Err(e) => ed.status = Some((e, true)),
+                    }
+                }
+                if ui
+                    .button("Duplicate")
+                    .on_hover_text("Copy the selected biome's colours, features and ground mix")
+                    .clicked()
+                {
+                    let sel = ed.biome.min(ed.world.biomes.len() - 1);
+                    match duplicate_biome(ed, sel) {
+                        Ok(idx) => {
+                            let name = ed.world.biomes[idx].name.clone();
+                            ed.status = Some((format!("Duplicated biome as {name}."), false));
+                        }
+                        Err(e) => ed.status = Some((e, true)),
+                    }
+                }
+                if ed.world.biomes.len() > 1
+                    && ui
+                        .button("Delete biome")
+                        .on_hover_text(
+                            "Remove the selected biome; columns painted with it fall back to the first biome.",
+                        )
+                        .clicked()
+                {
+                    let sel = ed.biome.min(ed.world.biomes.len() - 1);
+                    let name = ed.world.biomes[sel].name.clone();
+                    if remove_biome(ed, sel) {
+                        ed.status = Some((format!("Deleted biome {name}."), false));
+                    }
+                }
+            });
+            ui.separator();
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     biome_editor(ui, ed);
                 });
-            ui.separator();
-            if ui
-                .button("New biome...")
-                .on_hover_text("Create another biome for this scene")
-                .clicked()
-            {
-                open_new_biome(ed);
-            }
         });
     if !open {
         ed.biome_window_open = false;
@@ -2647,27 +2650,93 @@ fn biome_editor(ui: &mut egui::Ui, ed: &mut Editor) {
     let mut do_trees = false;
     let mut do_features = false;
     let mut do_expand = false;
-    let mut do_delete = false;
+    let mut do_identity = false;
+    let mut do_preset: Option<(u16, &'static str)> = None;
     let catalog: Vec<FeatureDef> = ed.world.features.clone();
-    let biome_count = ed.world.biomes.len();
     {
         let row = &mut ed.world.biomes[sel];
         ensure_ground_blocks(&mut row.style.ground.blocks, &mats);
 
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("Editing: {}", row.name)).strong());
-            if biome_count > 1
-                && ui
-                    .button("Delete biome")
-                    .on_hover_text(
-                        "Remove this biome; columns painted with it fall back to the first biome.",
-                    )
-                    .clicked()
-            {
-                do_delete = true;
-            }
-        });
+        ui.add_space(4.0);
+        egui::CollapsingHeader::new("Identity")
+            .default_open(true)
+            .show(ui, |ui| {
+                let vanilla = is_vanilla_biome(&row.key);
+                let (mut ns, mut key) = split_biome_key(&row.key);
+                let mut changed = false;
+
+                egui::Grid::new("biome_identity")
+                    .num_columns(2)
+                    .spacing([8.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label("Name");
+                        changed |= ui
+                            .add(egui::TextEdit::singleline(&mut row.name).desired_width(190.0))
+                            .changed();
+                        ui.end_row();
+
+                        ui.label("Namespace");
+                        changed |= ui
+                            .add_enabled(
+                                !vanilla,
+                                egui::TextEdit::singleline(&mut ns)
+                                    .desired_width(190.0)
+                                    .hint_text("minecraft"),
+                            )
+                            .changed();
+                        ui.end_row();
+
+                        ui.label("Key");
+                        changed |= ui
+                            .add_enabled(
+                                !vanilla,
+                                egui::TextEdit::singleline(&mut key)
+                                    .desired_width(190.0)
+                                    .hint_text("custom_biome"),
+                            )
+                            .changed();
+                        ui.end_row();
+
+                        ui.label("Resource name");
+                        let joined = join_biome_key(&ns, &key);
+                        let (pns, ppath) = split_biome_key(&joined);
+                        ui.label(RichText::new(format!("{pns}:{ppath}")).monospace().color(MUTED));
+                        ui.end_row();
+
+                        ui.label("Numeric id");
+                        changed |= ui
+                            .add(egui::DragValue::new(&mut row.id).range(0..=65535))
+                            .changed();
+                        ui.end_row();
+                    });
+
+                if changed {
+                    row.key = join_biome_key(&ns, &key);
+                    do_identity = true;
+                }
+                if vanilla {
+                    ui.label(
+                        RichText::new(
+                            "Vanilla biomes keep their fixed namespace and resource key. Rename the display name or hit Duplicate to edit a copy.",
+                        )
+                        .small()
+                        .color(MUTED),
+                    );
+                }
+
+                egui::ComboBox::from_id_salt("biome_vanilla_preset")
+                    .selected_text("Use vanilla biome...")
+                    .show_ui(ui, |ui| {
+                        for (id, name) in known_biomes() {
+                            if ui
+                                .selectable_label(false, format!("{name} ({id})"))
+                                .clicked()
+                            {
+                                do_preset = Some((*id, name));
+                            }
+                        }
+                    });
+            });
 
         egui::CollapsingHeader::new("Colours")
             .default_open(true)
@@ -2802,16 +2871,14 @@ fn biome_editor(ui: &mut egui::Ui, ed: &mut Editor) {
             }
         });
 
-    if do_delete {
-        let name = ed
-            .world
-            .biomes
-            .get(sel)
-            .map(|b| b.name.clone())
-            .unwrap_or_default();
-        if remove_biome(ed, sel) {
-            ed.status = Some((format!("Deleted biome {name}."), false));
+    if let Some((vid, vname)) = do_preset {
+        if apply_vanilla_biome(&mut ed.world, sel, vid, vname) {
+            do_identity = true;
         }
+    }
+    if do_identity {
+        ed.dirty = true;
+        ed.preview_dirty = true;
     }
     if do_ground {
         let mix = ed.world.biomes[sel].style.ground.clone();
@@ -3797,37 +3864,100 @@ mod tests {
     fn new_biome_is_added_and_paintable() {
         let mut ed = editor(Tool::Biome);
         let before = ed.world.biomes.len();
-        ed.biome_new_name = "Cherry grove".into();
-        ed.biome_new_key = "cherry_grove".into();
-        ed.biome_new_id = 999;
-        ed.biome_new_copy = false;
         let idx = add_biome(&mut ed).unwrap();
         assert_eq!(idx, before);
         assert_eq!(ed.world.biomes.len(), before + 1);
-        assert_eq!(ed.world.biomes[idx].key, "cherry_grove");
-        assert_eq!(ed.world.biomes[idx].id, 999);
-        assert_eq!(ed.world.biomes[idx].name, "Cherry grove");
+        assert_eq!(ed.biome, idx);
+        // New biomes start as editable custom biomes, not locked vanilla ones.
+        let row = &ed.world.biomes[idx];
+        assert_eq!(row.key, "new_biome");
+        assert_eq!(row.name, "New biome");
+        assert!(!is_vanilla_biome(&row.key));
+        assert!(ed.world.biomes[..before].iter().all(|b| b.id != row.id));
+
+        // A second new biome gets a free key and id too.
+        let idx2 = add_biome(&mut ed).unwrap();
+        assert_ne!(ed.world.biomes[idx2].key, "new_biome");
+        assert_ne!(ed.world.biomes[idx2].id, ed.world.biomes[idx].id);
 
         // Paint the new biome and check the map stores its index.
-        ed.biome = idx;
+        ed.biome = idx2;
         ed.apply_dab(32.0, 32.0, 0.0);
-        assert!(ed.world.biome.iter().any(|&b| b as usize == idx));
+        assert!(ed.world.biome.iter().any(|&b| b as usize == idx2));
     }
 
     #[test]
-    fn new_biome_requires_a_name_and_can_copy_a_style() {
+    fn duplicate_biome_copies_the_style_under_an_editable_key() {
         let mut ed = editor(Tool::Biome);
-        ed.biome_new_name = "   ".into();
-        assert!(add_biome(&mut ed).is_err());
-
         ed.world.biomes[0].style.trees = 42;
+        ed.world.biomes[0].key = "plains".into();
         ed.biome = 0;
-        ed.biome_new_name = "Copy of plains".into();
-        ed.biome_new_key = "copy_plains".into();
-        ed.biome_new_id = 1234;
-        ed.biome_new_copy = true;
-        let idx = add_biome(&mut ed).unwrap();
+        let idx = duplicate_biome(&mut ed, 0).unwrap();
+        assert_eq!(ed.biome, idx);
         assert_eq!(ed.world.biomes[idx].style.trees, 42);
+        assert_eq!(ed.world.biomes[idx].name, "Plains copy");
+        assert_eq!(ed.world.biomes[idx].key, "plains_copy");
+        assert!(!is_vanilla_biome(&ed.world.biomes[idx].key));
+    }
+
+    #[test]
+    fn vanilla_keys_are_locked_and_custom_namespaces_are_not() {
+        // Bare vanilla keys and full `minecraft:` names are fixed vanilla biomes.
+        assert!(is_vanilla_biome("plains"));
+        assert!(is_vanilla_biome("minecraft:plains"));
+        assert!(is_vanilla_biome("windswept_hills"));
+        // Custom keys and non-vanilla namespaces stay editable.
+        assert!(!is_vanilla_biome("new_biome"));
+        assert!(!is_vanilla_biome("mypack:meadow"));
+        assert!(!is_vanilla_biome("mypack:plains"));
+
+        assert_eq!(
+            split_biome_key("plains"),
+            ("minecraft".into(), "plains".into())
+        );
+        assert_eq!(
+            split_biome_key("mypack:meadow"),
+            ("mypack".into(), "meadow".into())
+        );
+        // `minecraft` is stored bare (the exporter adds it); other namespaces are kept.
+        assert_eq!(join_biome_key("minecraft", "plains"), "plains");
+        assert_eq!(join_biome_key(" mypack ", " meadow "), "mypack:meadow");
+        assert_eq!(join_biome_key("", "plains"), "plains");
+    }
+
+    #[test]
+    fn vanilla_preset_sets_a_locked_key_and_a_free_id() {
+        let mut ed = editor(Tool::Biome);
+        let n = ed.world.biomes.len();
+        // snowy_taiga (id 14) is not one of the default scene biomes.
+        assert!(apply_vanilla_biome(
+            &mut ed.world,
+            0,
+            14,
+            "minecraft:snowy_taiga"
+        ));
+        assert_eq!(ed.world.biomes[0].key, "snowy_taiga");
+        assert_eq!(ed.world.biomes[0].id, 14);
+        assert!(is_vanilla_biome(&ed.world.biomes[0].key));
+        // The display name is kept when it is set.
+        assert_eq!(ed.world.biomes[0].name, "Plains");
+
+        // forest (id 4) is already used by the default forest biome, so the preset takes the next
+        // free id instead of creating a duplicate numeric id; an empty name is filled in.
+        ed.world.biomes[0].name.clear();
+        assert!(apply_vanilla_biome(&mut ed.world, 0, 4, "minecraft:forest"));
+        assert_eq!(ed.world.biomes[0].key, "forest");
+        assert_eq!(ed.world.biomes[0].name, "Forest");
+        assert_ne!(ed.world.biomes[0].id, 4);
+        assert!(ed.world.biomes[1..]
+            .iter()
+            .all(|b| b.id != ed.world.biomes[0].id));
+        // Every biome still has a distinct numeric id.
+        let mut ids: Vec<u16> = ed.world.biomes.iter().map(|b| b.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), ed.world.biomes.len());
+        assert_eq!(ed.world.biomes.len(), n);
     }
 
     #[test]
