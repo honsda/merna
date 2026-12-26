@@ -85,23 +85,40 @@ impl Geom {
             }
             BlockShape::Cube | BlockShape::Cutout => vec![([0.0, 0.0, 0.0], [1.0, 1.0, 1.0])],
             BlockShape::Lantern => {
-                // Vanilla `template_lantern`: a 6x7x6 body plus a smaller 4x2 cap, each face
-                // sampling its own region of the lantern texture (the texture packs the body,
-                // the cap and the hanging hook into one 16x16 image).
+                // Vanilla `template_lantern`: a 6x7x6 body, a 4x2 cap and a small hook, each face
+                // sampling its own region of the lantern texture (the texture packs the body, the
+                // cap and the hook into one 16x16 image). A hanging lantern sits one pixel higher
+                // and its hook reaches up to the ceiling.
                 let s = 1.0 / 16.0;
                 let side_body = [0.0, 2.0 * s, 6.0 * s, 9.0 * s];
                 let end_body = [0.0, 9.0 * s, 6.0 * s, 15.0 * s];
                 let side_cap = [1.0 * s, 0.0, 5.0 * s, 2.0 * s];
                 let end_cap = [1.0 * s, 10.0 * s, 5.0 * s, 14.0 * s];
+                let (dy, hook_lo, hook_hi, hook_uv) = if prop(props, "hanging") == "true" {
+                    (1.0, 10.0, 16.0, [11.0 * s, 6.0 * s, 14.0 * s, 12.0 * s])
+                } else {
+                    (0.0, 9.0, 11.0, [11.0 * s, 1.0 * s, 14.0 * s, 5.0 * s])
+                };
                 uvs = Some(vec![
                     [
                         end_body, end_body, side_body, side_body, side_body, side_body,
                     ],
                     [end_cap, end_cap, side_cap, side_cap, side_cap, side_cap],
+                    [hook_uv, hook_uv, hook_uv, hook_uv, hook_uv, hook_uv],
                 ]);
                 vec![
-                    ([5.0 * s, 0.0, 5.0 * s], [11.0 * s, 7.0 * s, 11.0 * s]),
-                    ([6.0 * s, 7.0 * s, 6.0 * s], [10.0 * s, 9.0 * s, 10.0 * s]),
+                    (
+                        [5.0 * s, dy * s, 5.0 * s],
+                        [11.0 * s, (dy + 7.0) * s, 11.0 * s],
+                    ),
+                    (
+                        [6.0 * s, (dy + 7.0) * s, 6.0 * s],
+                        [10.0 * s, (dy + 9.0) * s, 10.0 * s],
+                    ),
+                    (
+                        [6.5 * s, hook_lo * s, 6.5 * s],
+                        [9.5 * s, hook_hi * s, 9.5 * s],
+                    ),
                 ]
             }
             BlockShape::Carpet => vec![([0.0, 0.0, 0.0], [1.0, 1.0 / 16.0, 1.0])],
@@ -1034,9 +1051,9 @@ mod tests {
     fn lantern_is_a_small_box_with_packed_uvs() {
         let m = one("lantern", &[]);
         assert_eq!(m.geom[0].shape, BlockShape::Lantern);
-        // A 6x7x6 body plus a 4x2 cap, each with six visible faces.
-        assert_eq!(m.geom[0].boxes.len(), 2);
-        assert_eq!(m.faces.len(), 12);
+        // A 6x7x6 body, a 4x2 cap and a hook, each with six visible faces.
+        assert_eq!(m.geom[0].boxes.len(), 3);
+        assert_eq!(m.faces.len(), 18);
         let (lo, hi) = m.geom[0].boxes[0];
         assert!((lo[0] - 5.0 / 16.0).abs() < 1e-4);
         assert!((hi[1] - 7.0 / 16.0).abs() < 1e-4);
@@ -1044,6 +1061,14 @@ mod tests {
         let side = m.geom[0].face_uv(0, 4).unwrap();
         assert!((side[1] - 2.0 / 16.0).abs() < 1e-4);
         assert!((side[3] - 9.0 / 16.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn hanging_lantern_sits_higher() {
+        let m = one("lantern", &[("hanging", "true")]);
+        // The body starts one pixel up and the hook reaches the top of the cell.
+        assert!((m.geom[0].boxes[0].0[1] - 1.0 / 16.0).abs() < 1e-4);
+        assert!((m.geom[0].boxes[2].1[1] - 1.0).abs() < 1e-4);
     }
 
     #[test]
