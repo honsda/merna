@@ -71,10 +71,11 @@ A WorldPainter-style editor over the same engine. The side menu has three sectio
   ten surface materials or any biome in the scene, plus a biome editor that opens in its own window
   for colours, plant densities, a weighted ground mix and baked features — surface patches (grass,
   flowers), schematic models (boulders, ruins) and built-in trees, each with per-biome overrides and
-  a scene-wide feature catalog; a negative offset sinks models into the ground), **Trees** (paint oak/birch/spruce/mixed, or imported models),
-  **Structures** (stamp an imported `.schem`/`.litematic`), and an eraser. The 2D view is pixel-aligned
-  so zoomed-in blocks stay crisp. A read-only **3D view** shows the painted terrain and water as
-  flat-shaded blocks; drag to orbit, right-drag to pan, wheel to zoom.
+  a scene-wide feature catalog; a negative offset sinks models into the ground), **Trees** (paint
+  oak/birch/spruce/mixed, or imported models), **Structures** (stamp an imported
+  `.schem`/`.litematic`), and an eraser. The 2D view is pixel-aligned so zoomed-in blocks stay
+  crisp. A read-only **3D view** shows the painted terrain and water as flat-shaded blocks; drag to
+  orbit, right-drag to pan, wheel to zoom.
 * **Model review** — a rotatable, textured 3D view of an imported structure or tree, using your
   installed vanilla Minecraft textures automatically or a resource pack you load. Non-cube blocks
   (lanterns, chains, plants, carpets, slabs, stairs, walls, trapdoors, azalea, leaves) render as
