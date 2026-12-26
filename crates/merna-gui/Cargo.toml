@@ -3,7 +3,7 @@ name = "merna-gui"
 version = "0.1.0"
 edition = "2021"
 description = "Graphical front end for merna: maps -> Minecraft Java world"
-license-file = "../../LICENSE"
+license = "AGPL-3.0-only"
 
 [[bin]]
 name = "merna-gui"

@@ -1,41 +1,17 @@
 merna
 Copyright (C) 2026 the merna contributors
 
-merna is licensed under the GNU Affero General Public License, version 3 only
-(AGPL-3.0-only), together with the Commons Clause License Condition v1.0 below.
-The Commons Clause adds one restriction on top of the AGPL: you may not sell the
-software. Everything else the AGPL allows - running, modifying, sharing and
-publishing forks - stays the same, and every fork, modified version or network
-service you convey must remain under this same license and publish its source.
+merna is free software: you can redistribute it and/or modify it under the terms
+of the GNU Affero General Public License as published by the Free Software
+Foundation, version 3 of the License only (AGPL-3.0-only).
 
-Commercial licenses (for resale, paid hosting or embedding in a commercial
-product) are available from the copyright holder on request.
+merna is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE. See the GNU Affero General Public License for more details.
 
-===============================================================================
-"Commons Clause" License Condition v1.0
-===============================================================================
+You should have received a copy of the GNU Affero General Public License along
+with this program. If not, see <https://www.gnu.org/licenses/>.
 
-The Software is provided to you by the Licensor under the License, as defined
-below, subject to the following condition.
-
-Without limiting other conditions in the License, the grant of rights under the
-License will not include, and the License does not grant to you, the right to
-Sell the Software.
-
-For purposes of the foregoing, "Sell" means practicing any or all of the rights
-granted to you under the License to provide to third parties, for a fee or other
-consideration (including without limitation fees for hosting or consulting/
-support services related to the Software), a product or service whose value
-derives, entirely or substantially, from the functionality of the Software. Any
-license notice or attribution required by the License must also include this
-Commons Clause License Condition notice.
-
-Software: merna
-License: GNU Affero General Public License, version 3 only (AGPL-3.0-only)
-Licensor: the merna contributors
-
-===============================================================================
-The License: GNU Affero General Public License, version 3 only (AGPL-3.0-only)
 ===============================================================================
 
                     GNU AFFERO GENERAL PUBLIC LICENSE

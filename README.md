@@ -522,22 +522,20 @@ extrapolations. What needs no extrapolation is memory: tens of megabytes against
 
 ## Licensing
 
-merna is **source-available** under the **GNU Affero General Public License, version 3 only**
-(`AGPL-3.0-only`) plus the **Commons Clause License Condition v1.0**. See [`LICENSE`](LICENSE) for
-the full text; every crate in the workspace (`merna-core`, `merna-build`, `merna-script`,
-`merna-cli`, `merna-gui`) points at it with `license-file = "../../LICENSE"`.
+merna is free software under the **GNU Affero General Public License, version 3 only**
+(`AGPL-3.0-only`). See [`LICENSE`](LICENSE) for the full text; every crate in the workspace
+(`merna-core`, `merna-build`, `merna-script`, `merna-cli`, `merna-gui`) declares
+`license = "AGPL-3.0-only"`.
 
 What that means in practice:
 
-* **Free to use, modify and share** for everything except selling merna — personal projects,
-  modpacks, servers, schools and studios included. The software is provided "as is", without
-  warranty of any kind.
-* **No reselling.** You may not sell merna, a modified version, or a service whose value comes
-  mostly from merna (such as paid hosting of `merna serve`).
-* **Forks stay open.** If you distribute a modified version, or let other people use one over a
-  network, you must publish its source under the same license.
-* **Commercial licenses** for resale, paid hosting or embedding in a commercial product are
-  available from the copyright holder on request.
+* **Free to use, modify and share** for any purpose, including commercial projects and selling
+  copies. The software is provided "as is", without warranty of any kind.
+* **Forks stay open.** If you distribute a modified version, you must publish its source under the
+  same license.
+* **Network services too.** If you let other people use a modified version over a network — for
+  example a hosted `merna serve` — they must be able to get its source under the same license.
+* **Keep the notices.** Distributed copies and forks keep the copyright and license notices.
 * **Forks should rebrand.** The merna name and logo identify the original project; modified
   versions should use their own name.
 * Copies distributed before this license took effect were released under the MIT License; that

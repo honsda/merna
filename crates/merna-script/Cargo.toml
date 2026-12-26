@@ -3,7 +3,7 @@ name = "merna-script"
 version = "0.1.0"
 edition = "2021"
 description = "Scriptable scene pipeline for merna: canonical steps, a Rhai frontend and a WorldPainter (wpscript) emitter"
-license-file = "../../LICENSE"
+license = "AGPL-3.0-only"
 
 [dependencies]
 merna-core = { path = "../merna-core" }
