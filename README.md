@@ -20,9 +20,13 @@ There are three ways to produce the maps, all on the same engine:
   vectors, material and biome rules) into the four maps, so a new dataset is a configuration file
   instead of a one-off script.
 * **From a script** — a `.rhai` pipeline (`merna script run`) paints heights, noise, filters,
-  materials, biomes, trees and structures from nothing, deterministically, then saves and exports.
+  materials, biomes, trees and structures from nothing, declares the feature catalog, per-biome
+  feature uses and custom block textures, and can save, write a generating datapack and export,
+  deterministically.
 * **From the editor** — `merna-gui` is a small WorldPainter-style world editor over the same engine,
-  with a live 2D preview, a read-only 3D orbit view and a textured 3D model reviewer.
+  with a live 2D preview, a read-only 3D orbit view (terrain, painted trees, stamped structures and
+  baked biome features), a textured 3D model reviewer, a biome editor and a 16 x 16 pixel editor for
+  custom blocks.
 
 What makes it different:
 
@@ -38,6 +42,11 @@ What makes it different:
   lighting pass.
 * **Imported models.** `.schem`, `.nbt`, `.schematic` and `.litematic` files can be painted as trees
   or stamped as structures, and reviewed in a rotatable, textured 3D tab.
+* **Datapacks and resource packs.** `merna datapack` (and the biome editor's **Save datapack**)
+  writes a Minecraft Java **1.18.2** worldgen datapack from a scene: per-biome JSON,
+  configured/placed features for patches and trees, one dimension per biome with the painted sea
+  level and sampled surface materials, plus a `resourcepack/` that retextures the base blocks of
+  custom 16 x 16 blocks.
 * **Version targets.** Minecraft Java **1.18.2 … 1.21.8** (`latest`); the `level.dat` is tagged for
   the chosen release while chunks stay in the one 1.18 format.
 
@@ -77,8 +86,9 @@ A WorldPainter-style editor over the same engine. The side menu has three sectio
   a scene-wide feature catalog; a negative offset sinks models into the ground), **Trees** (paint
   oak/birch/spruce/mixed, or imported models), **Structures** (stamp an imported
   `.schem`/`.litematic`), and an eraser. The 2D view is pixel-aligned so zoomed-in blocks stay
-  crisp. A read-only **3D view** shows the painted terrain and water as flat-shaded blocks; drag to
-  orbit, right-drag to pan, wheel to zoom.
+  crisp. A read-only **3D view** shows the painted terrain and water as flat-shaded blocks, with
+  the biome's baked features (surface patches, trees and schematic models) placed by the same
+  scatter rules the exporter uses; drag to orbit, right-drag to pan, wheel to zoom.
 * **Model review** — a rotatable, textured 3D view of an imported structure or tree, using your
   installed vanilla Minecraft textures automatically or a resource pack you load. Non-cube blocks
   (lanterns, chains, plants, carpets, slabs, stairs, walls, trapdoors, azalea, leaves) render as
@@ -108,8 +118,8 @@ workshop* map behind it, so the full editor and 3D view stay usable while you de
   erase. Saving stores the RGBA PNG as `textures/<name>.png` plus a `meta.textures` entry (name,
   file, average colour, base block) and registers `custom:<name>`. Reference it from any patch
   feature; previews tint it with the painted average colour. On export the block uses its chosen
-  vanilla **base** block state, so the scene always exports cleanly; seeing the painted texture in
-  game needs a resource pack (or a mod) that retextures that base block.
+  vanilla **base** block state, so the scene always exports cleanly; **Save datapack** writes a
+  `resourcepack/` beside the datapack so the painted texture can be enabled in game.
 * **Save map scene** — writes the usual paintable scene folder (`height.png`, `water.png`,
   `materials.png`, `biomes.png`, `meta.json`, `textures/`, `schematics/`), which the editor and
   `merna export` turn into a Minecraft world as usual.
@@ -119,9 +129,11 @@ workshop* map behind it, so the full editor and 3D view stay usable while you de
   `placed_feature/*.json` for patches and trees (the built-in `merna:` tree configs), one custom
   dimension per biome under `data/merna/dimension/` using the pack's own
   `merna:overworld_like` dimension type (vanilla overworld noise settings, biome fixed), and a
-  `README.txt` with usage and limitations. Limitations: schematic model features are skipped and
-  listed in the report; custom block textures export as their base block; the painted map, water
-  level and ground mix are not part of a biome datapack.
+  `README.txt` with usage and limitations. When the scene is saved, the dimension also carries the
+  painted **sea level** and per-biome **surface rule** sampled from the map (top layers, subsurface
+  filler, bedrock floor). Custom block textures are written to `resourcepack/` automatically.
+  Limitations: schematic model features are skipped and listed in the report; tree coverage is
+  approximated by the pack's placed features, not the map's chunk-by-chunk decoration.
 
 ### Creating and opening worlds
 
@@ -145,12 +157,12 @@ Live progress during a 4096 × 4096 export, with **Cancel** (stops after the cur
 
 | area | what you get |
 |---|---|
-| **CLI** | `build`, `export`, `verify`, `script`, `bench`, `info`, `schem`, `serve`, `gui`, `completions` |
-| **Scripting** | deterministic, sandboxed `.rhai` pipelines (heights, noise, filters, materials, biomes, trees, structures); inspect, show as TOML or translate to WorldPainter `wpscript` |
+| **CLI** | `build`, `export`, `verify`, `datapack`, `script`, `bench`, `info`, `schem`, `serve`, `gui`, `completions` |
+| **Scripting** | deterministic, sandboxed `.rhai` pipelines (heights, noise, filters, materials, biomes, trees, structures, features, custom textures, datapacks); inspect, show as TOML or translate to WorldPainter `wpscript` |
 | **Data → maps** | GeoTIFF rasters + GeoPackage/GeoJSON/Shapefile vectors, CRS reprojection, hydrology, two-pass material/biome rules, custom palettes |
 | **HTTP API** | `merna serve` exposes export/verify/status as JSON endpoints |
-| **Editor** | brushes, biome editor with baked features (patches, models, trees), undo/redo, live 2D preview, 3D orbit view, model review with textures |
-| **Biome workshop** | standalone biome editor (no world needed): seeded 3D generation preview with seed loop, 16 x 16 custom block pixel editor, save as a paintable map scene or a generating 1.18.2 datapack |
+| **Editor** | brushes, biome editor with baked features (patches, models, trees), undo/redo, live 2D preview, 3D orbit view with baked features, model review with textures |
+| **Biome workshop** | standalone biome editor (no world needed): seeded 3D generation preview with seed loop, 16 x 16 custom block pixel editor, save as a paintable map scene or a generating 1.18.2 datapack with painted surface/water fidelity and a resource pack |
 | **Verification** | world-vs-maps (blocks, heightmaps, biomes) and world-vs-WorldPainter-reference |
 
 ---
@@ -190,6 +202,8 @@ merna build examples\synthetic\scene.toml --out maps\synthetic
 merna export --maps maps\synthetic --out worlds\synthetic --verify
 # 3. or re-check an existing world without exporting
 merna verify --maps maps\synthetic --world worlds\synthetic
+# 4. or write a generating 1.18.2 datapack (plus resourcepack/) from the same scene
+merna datapack --maps maps\synthetic --out out\synthetic-pack
 ```
 
 `--maps` is a directory with `height.png`, `water.png`, `materials.png`, `biomes.png` (optionally
@@ -203,6 +217,7 @@ Subcommands (every one has `--help`):
 merna build        scene.toml [--out DIR]              Build the four maps from data
 merna export       --maps DIR --out DIR [options]      Export a scene into a playable world
 merna verify       --maps DIR --world DIR [--ref DIR]  Check an exported world
+merna datapack     --maps DIR --out DIR [--json]       Write a 1.18.2 worldgen datapack (+ resourcepack/)
 merna script       run|check|show|emit FILE.rhai       Apply, inspect or translate a scene script
 merna bench        --maps DIR [--levels 1,3,6,9]       Benchmark compression levels
 merna info         --maps DIR                          Show scene metadata and map dimensions
@@ -230,7 +245,21 @@ merna script show  examples\coast.rhai   # the same pipeline as canonical TOML
 merna script emit  examples\coast.rhai   # translate it to a WorldPainter (wpscript) script
 ```
 
-Scripts are deterministic and sandboxed; see [`docs/scripting.md`](docs/scripting.md).
+Scripts are deterministic and sandboxed; see [`docs/scripting.md`](docs/scripting.md). The same
+pipeline can declare the feature catalog, biome feature uses, custom block textures and a generating
+datapack:
+
+```rhai
+let s = scene_new(#{ id: "biome", width: 128, height: 128, hoff: 64, base: 70 });
+s.texture(#{ name: "mossy_rock", base: "minecraft:stone", color: [90, 140, 70] });
+s.feature(#{ id: "moss", kind: "patch", density: 80, spacing: 1,
+             blocks: [#{ name: "custom:mossy_rock", weight: 1 }], surfaces: ["stone"] });
+s.feature(#{ id: "pines", kind: "tree", tree: "spruce", density: 50, spacing: 8 });
+s.use_feature(#{ biome: "plains", feature: "moss" });
+s.use_feature(#{ biome: "plains", feature: "pines", density: 25 });
+s.save("out/biome");
+s.datapack("out/biome-pack");   // data/ plus resourcepack/ for the custom block
+```
 
 ### 3. Building a scene from data
 
@@ -262,6 +291,26 @@ assert!(check.ok);
 
 Three crates do the work: `merna-core` (streaming exporter and verifier), `merna-build` (data to
 maps) and `merna-script` (pipelines and the WorldPainter emitter).
+
+The datapack writer is a library call too:
+
+```rust
+use merna_core::{write_datapack_with, DatapackOptions, SceneMeta};
+
+fn write_pack() -> Result<(), String> {
+    let meta = SceneMeta::load("maps/synthetic".as_ref())?;
+    let report = write_datapack_with(
+        "out/synthetic-pack".as_ref(),
+        &meta,
+        &DatapackOptions {
+            scene_dir: Some("maps/synthetic".as_ref()), // fidelity + texture PNGs
+            ..Default::default()
+        },
+    )?;
+    assert!(report.biomes > 0 && report.features > 0);
+    Ok(())
+}
+```
 
 ### 5. The HTTP API server
 

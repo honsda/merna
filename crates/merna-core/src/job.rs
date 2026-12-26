@@ -427,22 +427,6 @@ fn load_model(def: &SchematicDef, dir: &Path, pal: &mut Palette) -> Result<DecoM
     Ok(DecoModel { bp, ids })
 }
 
-/// Scatter salt derived from the feature id, so two features with the default `salt = 0` still
-/// decorrelate instead of sharing candidate columns.
-fn feature_salt(def: &FeatureDef) -> u32 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in def.id.bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    let base = (feature::mix64(h) >> 32) as u32 | 1;
-    if def.salt == 0 {
-        base
-    } else {
-        base ^ def.salt
-    }
-}
-
 /// Resolve one catalog definition + biome use into a runnable feature.
 #[allow(clippy::too_many_arguments)]
 fn resolve_feature(
@@ -521,7 +505,7 @@ fn resolve_feature(
         spacing: def.spacing_for(use_),
         offset: def.offset_for(use_),
         weight: def.weight_for(use_),
-        salt: feature_salt(def),
+        salt: feature::feature_salt(def),
         reach,
         patch,
         models,

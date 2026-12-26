@@ -5,6 +5,7 @@
 //! translated before anything is written.
 
 use crate::pipeline::{Pipeline, SceneSource, Step, PIPELINE_VERSION};
+use merna_core::feature::{FeatureBlock, FeatureDef, FeatureKind, WaterRule};
 use rhai::{Array, Dynamic, Engine, EvalAltResult, Map, Position, Scope};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -202,6 +203,37 @@ pub fn run_source(src: &str, base: &Path, name: &str) -> Result<Run, String> {
         },
     );
 
+    // --- features ----------------------------------------------------------
+    engine.register_fn(
+        "feature",
+        |s: SceneHandle, opts: Map| -> Result<(), Box<EvalAltResult>> {
+            push(
+                &s,
+                Step::Feature {
+                    def: feature_def_of(&opts)?,
+                },
+            )
+        },
+    );
+    engine.register_fn(
+        "use_feature",
+        |s: SceneHandle, opts: Map| -> Result<(), Box<EvalAltResult>> {
+            let biome = need_text(&opts, "biome")?;
+            let feature = need_text(&opts, "feature")?;
+            push(
+                &s,
+                Step::UseFeature {
+                    biome,
+                    feature,
+                    density: int(&opts, "density").map(|v| v.clamp(0, 100) as u8),
+                    spacing: int(&opts, "spacing").map(|v| v.clamp(1, 255) as u8),
+                    weight: int(&opts, "weight").map(|v| v.clamp(0, 65535) as u16),
+                    offset: int(&opts, "offset").map(|v| v as i32),
+                },
+            )
+        },
+    );
+
     // --- output steps ------------------------------------------------------
     let base_dir = base.to_path_buf();
     let dir_ref = base_dir.clone();
@@ -224,6 +256,52 @@ pub fn run_source(src: &str, base: &Path, name: &str) -> Result<Run, String> {
             push(
                 &s,
                 Step::Save {
+                    dir: resolve(&dir_ref, &dir),
+                },
+            )
+        },
+    );
+    let dir_ref = base_dir.clone();
+    engine.register_fn(
+        "texture",
+        move |s: SceneHandle, opts: Map| -> Result<(), Box<EvalAltResult>> {
+            let name = need_text(&opts, "name")?;
+            let base = text(&opts, "base").unwrap_or_else(|| "minecraft:stone".into());
+            let color = color_of(&opts, "color")?.unwrap_or([128, 128, 128]);
+            let file = text(&opts, "file")
+                .filter(|f| !f.trim().is_empty())
+                .map(|f| resolve(&dir_ref, &f));
+            push(
+                &s,
+                Step::Texture {
+                    name,
+                    base,
+                    color,
+                    file,
+                },
+            )
+        },
+    );
+    let dir_ref = base_dir.clone();
+    engine.register_fn(
+        "datapack",
+        move |s: SceneHandle, dir: &str| -> Result<(), Box<EvalAltResult>> {
+            push(
+                &s,
+                Step::Datapack {
+                    dir: resolve(&dir_ref, dir),
+                },
+            )
+        },
+    );
+    let dir_ref = base_dir.clone();
+    engine.register_fn(
+        "datapack",
+        move |s: SceneHandle, opts: Map| -> Result<(), Box<EvalAltResult>> {
+            let dir = need_text(&opts, "dir")?;
+            push(
+                &s,
+                Step::Datapack {
                     dir: resolve(&dir_ref, &dir),
                 },
             )
@@ -336,6 +414,128 @@ fn need_int(opts: &Map, key: &str) -> Result<i64, Box<EvalAltResult>> {
 
 fn need_text(opts: &Map, key: &str) -> Result<String, Box<EvalAltResult>> {
     text(opts, key).ok_or_else(|| err(format!("missing string option {key:?}")))
+}
+
+/// An array of strings (`surfaces`).
+fn string_array(opts: &Map, key: &str) -> Result<Vec<String>, Box<EvalAltResult>> {
+    let Some(d) = opts.get(key) else {
+        return Ok(Vec::new());
+    };
+    let arr = d
+        .clone()
+        .try_cast::<Array>()
+        .ok_or_else(|| err(format!("{key:?} must be an array of strings")))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item
+            .try_cast::<rhai::ImmutableString>()
+            .ok_or_else(|| err(format!("{key:?} entries must be strings")))?;
+        out.push(s.to_string());
+    }
+    Ok(out)
+}
+
+/// A weighted block/model list: `["minecraft:poppy", #{ name: "minecraft:grass", weight: 3 }]`.
+fn feature_blocks(opts: &Map, key: &str) -> Result<Vec<FeatureBlock>, Box<EvalAltResult>> {
+    let Some(d) = opts.get(key) else {
+        return Ok(Vec::new());
+    };
+    let arr = d
+        .clone()
+        .try_cast::<Array>()
+        .ok_or_else(|| err(format!("{key:?} must be an array")))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Some(s) = item.clone().try_cast::<rhai::ImmutableString>() {
+            out.push(FeatureBlock {
+                name: s.to_string(),
+                weight: 1,
+            });
+        } else if let Some(m) = item.try_cast::<Map>() {
+            let name = need_text(&m, "name")?;
+            let weight = int(&m, "weight").unwrap_or(1).clamp(0, 65535) as u16;
+            out.push(FeatureBlock { name, weight });
+        } else {
+            return Err(err(format!(
+                "{key:?} entries must be names or #{{ name, weight }} maps"
+            )));
+        }
+    }
+    Ok(out)
+}
+
+/// An RGB triple (`[r, g, b]`, 0..=255).
+fn color_of(opts: &Map, key: &str) -> Result<Option<[u8; 3]>, Box<EvalAltResult>> {
+    let Some(d) = opts.get(key) else {
+        return Ok(None);
+    };
+    let arr = d
+        .clone()
+        .try_cast::<Array>()
+        .ok_or_else(|| err(format!("{key:?} must be [r, g, b]")))?;
+    if arr.len() != 3 {
+        return Err(err(format!("{key:?} must have three numbers 0-255")));
+    }
+    let mut out = [0u8; 3];
+    for (i, item) in arr.iter().enumerate() {
+        out[i] = item
+            .clone()
+            .try_cast::<i64>()
+            .ok_or_else(|| err(format!("{key:?} entries must be integers")))?
+            .clamp(0, 255) as u8;
+    }
+    Ok(Some(out))
+}
+
+/// Build a [`FeatureDef`] from a Rhai option map (`feature(#{ id, kind, ... })`).
+fn feature_def_of(opts: &Map) -> Result<FeatureDef, Box<EvalAltResult>> {
+    let id = need_text(opts, "id")?;
+    let kind_text = text(opts, "kind").unwrap_or_else(|| "patch".into());
+    let kind = match kind_text.trim().to_ascii_lowercase().as_str() {
+        "patch" => FeatureKind::Patch,
+        "tree" => FeatureKind::Tree,
+        "model" => FeatureKind::Model,
+        other => {
+            return Err(err(format!(
+                "feature {id:?}: kind {other:?} must be patch, tree or model"
+            )))
+        }
+    };
+    let water_text = text(opts, "water").unwrap_or_else(|| "dry".into());
+    let water = match water_text.trim().to_ascii_lowercase().as_str() {
+        "dry" => WaterRule::Dry,
+        "any" => WaterRule::Any,
+        "submerged" => WaterRule::Submerged,
+        other => {
+            return Err(err(format!(
+                "feature {id:?}: water {other:?} must be dry, any or submerged"
+            )))
+        }
+    };
+    Ok(FeatureDef {
+        id,
+        label: text(opts, "label").unwrap_or_default(),
+        kind,
+        models: feature_blocks(opts, "models")?,
+        blocks: feature_blocks(opts, "blocks")?,
+        tree: text(opts, "tree").unwrap_or_else(|| "oak".into()),
+        trunk: int(opts, "trunk").unwrap_or(0).clamp(0, 16) as u8,
+        canopy: int(opts, "canopy").unwrap_or(0).clamp(0, 3) as u8,
+        density: int(opts, "density").unwrap_or(10).clamp(0, 100) as u8,
+        spacing: int(opts, "spacing").unwrap_or(1).clamp(1, 255) as u8,
+        offset: int(opts, "offset").unwrap_or(0) as i32,
+        weight: int(opts, "weight").unwrap_or(100).clamp(0, 65535) as u16,
+        rotate: flag(opts, "rotate"),
+        mirror: flag(opts, "mirror"),
+        surfaces: string_array(opts, "surfaces")?,
+        max_slope: int(opts, "max_slope").unwrap_or(0).clamp(0, 255) as u8,
+        y_min: int(opts, "y_min").map(|v| v as i32),
+        y_max: int(opts, "y_max").map(|v| v as i32),
+        water,
+        cluster_scale: int(opts, "cluster_scale").unwrap_or(0).clamp(0, 255) as u8,
+        cluster_threshold: int(opts, "cluster_threshold").unwrap_or(0).clamp(0, 100) as u8,
+        salt: int(opts, "salt").unwrap_or(0) as u32,
+    })
 }
 
 /// A rectangle given either as `[x0, z0, x1, z1]` or as a map of the same four keys.

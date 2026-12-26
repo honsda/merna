@@ -21,6 +21,7 @@ use egui::epaint::{Mesh, Vertex, WHITE_UV};
 use merna_core::schem::{self, Blueprint};
 use merna_core::tree::{self, TreeKind};
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 /// Heightfield resolution cap (cells per side). Worlds up to this size render one cell per block.
 const MAX_SAMPLES: usize = 256;
@@ -460,22 +461,11 @@ fn push_voxels(
 /// Decimate the rasters into block columns and project the visible faces into screen-space quads.
 #[cfg(test)]
 fn build_quads(w: &WorldMap, cam: &Camera3d, rect: Rect) -> Vec<Quad> {
-    build_quads_pack(w, cam, rect, None)
+    build_quads_pack_ext(w, cam, rect, None, None)
 }
 
 /// Build the preview quads, optionally colouring imported blocks from a resource pack's average
-/// texture colours.
-fn build_quads_pack(
-    w: &WorldMap,
-    cam: &Camera3d,
-    rect: Rect,
-    pack: Option<&crate::textures::TexturePack>,
-) -> Vec<Quad> {
-    build_quads_pack_ext(w, cam, rect, pack, None)
-}
-
-/// [`build_quads_pack`] with optional extra feature voxels and per-column ground tint (biome
-/// preview plots).
+/// texture colours, with extra feature voxels and per-column ground tint (biome preview plots).
 fn build_quads_pack_ext(
     w: &WorldMap,
     cam: &Camera3d,
@@ -814,7 +804,7 @@ pub(crate) fn camera_input(
     }
 }
 
-/// Extra decorations for [`build_quads_pack`]: feature voxels and per-column ground colours.
+/// Extra decorations for [`build_quads_pack_ext`]: feature voxels and per-column ground colours.
 pub(crate) struct QuadExtras<'a> {
     pub vox: &'a HashMap<(i32, i32, i32), [f32; 3]>,
     /// Per world column (`z * width + x`) override for the ground colour.
@@ -839,7 +829,38 @@ pub fn ui_viewport(ui: &mut egui::Ui, ctx: &egui::Context, ed: &mut Editor) {
         Color32::from_rgb(18, 22, 30),
     );
 
-    let mut quads = build_quads_pack(&ed.world, &ed.cam3d, rect, ed.pack.as_ref());
+    // Baked biome features (patches, trees, models) in the same mesh as the map. Building them
+    // walks every column of every feature, so the result is cached until the rasters, biome
+    // feature lists or catalog change; while a slider drags, rebuilds are throttled.
+    let key = ed.feature_cache_key();
+    let now = Instant::now();
+    let stale = ed
+        .feature_cache
+        .as_ref()
+        .map(|(k, _)| *k != key)
+        .unwrap_or(true);
+    if stale {
+        let due = ed
+            .last_feature_build
+            .map(|t| now.duration_since(t) >= Duration::from_millis(200))
+            .unwrap_or(true);
+        if due {
+            let vox = crate::features3d::build_feature_voxels(&ed.world, ed.feature_seed());
+            ed.feature_cache = Some((key, vox));
+            ed.last_feature_build = Some(now);
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+    }
+    let empty = HashMap::new();
+    let vox = ed.feature_cache.as_ref().map(|(_, v)| v).unwrap_or(&empty);
+    let extras = QuadExtras {
+        vox,
+        tint: None,
+        center_y: None,
+    };
+    let mut quads =
+        build_quads_pack_ext(&ed.world, &ed.cam3d, rect, ed.pack.as_ref(), Some(&extras));
     if !quads.is_empty() {
         painter.add(Shape::mesh(quads_to_mesh(&mut quads)));
     }

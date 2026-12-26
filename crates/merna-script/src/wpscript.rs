@@ -88,6 +88,21 @@ pub fn emit(
                     i + 1
                 ));
             }
+            Step::Feature { .. } | Step::UseFeature { .. } => {
+                skipped.push(format!(
+                    "#{}: feature catalog / biome feature use (datapack only)",
+                    i + 1
+                ));
+            }
+            Step::Texture { name, .. } => {
+                skipped.push(format!(
+                    "#{}: custom block texture custom:{name} (resource pack only)",
+                    i + 1
+                ));
+            }
+            Step::Datapack { dir } => {
+                skipped.push(format!("#{}: datapack -> {}", i + 1, dir.display()));
+            }
             Step::Save { dir } => saves.push(dir.as_path()),
             Step::Export { out, .. } => exports.push(out.clone()),
             Step::Note { .. } => {}

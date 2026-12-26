@@ -50,6 +50,8 @@ enum Command {
     Bench(BenchArgs),
     /// Show scene metadata and map dimensions
     Info(InfoArgs),
+    /// Write a Java 1.18.2 worldgen datapack (plus a resource pack for custom block textures)
+    Datapack(DatapackArgs),
     /// Inspect a schematic / Litematica model (.schem, .nbt, .schematic, .litematic)
     Schem(SchemArgs),
     /// Run the HTTP API server (GET /health, POST /export, GET /status, POST /cancel)
@@ -256,6 +258,21 @@ struct InfoArgs {
 }
 
 #[derive(Args, Debug)]
+struct DatapackArgs {
+    /// Maps directory (height/water/materials/biomes.png + meta.json)
+    #[arg(short, long, value_name = "DIR")]
+    maps: PathBuf,
+
+    /// Output datapack directory (created if missing)
+    #[arg(short, long, value_name = "DIR")]
+    out: PathBuf,
+
+    /// Print the summary as JSON
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
 struct SchemArgs {
     /// Schematic file to inspect (.schem, .nbt, .schematic, .litematic)
     #[arg(value_name = "FILE")]
@@ -426,6 +443,7 @@ fn main() {
         Command::Verify(a) => cmd_verify(a),
         Command::Bench(a) => cmd_bench(a),
         Command::Info(a) => cmd_info(a),
+        Command::Datapack(a) => cmd_datapack(a),
         Command::Schem(a) => cmd_schem(a),
         Command::Serve(a) => serve::serve(&a.addr),
         Command::Script(a) => cmd_script(a),
@@ -1129,6 +1147,10 @@ fn cmd_info(a: InfoArgs) -> Result<(), String> {
         "hmax": meta.hmax,
         "terrain": meta.terrain,
         "biomes": meta.biomes,
+        "features": meta.features,
+        "textures": meta.textures,
+        "feature_count": meta.features.len(),
+        "texture_count": meta.textures.len(),
         "chunks": chunks,
         "regions": regions,
         "files": files,
@@ -1152,6 +1174,37 @@ fn cmd_info(a: InfoArgs) -> Result<(), String> {
             .map(|b| format!("{}={} ({})", b.key, b.id, b.name))
             .collect();
         println!("  biomes: {}", bs.join(", "));
+        println!("  features: {} in the catalog", meta.features.len());
+        for f in &meta.features {
+            println!(
+                "    {} ({:?}, density {}%, spacing {})",
+                f.id, f.kind, f.density, f.spacing
+            );
+        }
+        for b in &meta.biomes {
+            let used: Vec<String> = b
+                .style
+                .as_ref()
+                .map(|s| s.features.iter().map(|u| u.feature.clone()).collect())
+                .unwrap_or_default();
+            if !used.is_empty() {
+                println!("    {} uses: {}", b.key, used.join(", "));
+            }
+        }
+        println!("  textures: {} custom block(s)", meta.textures.len());
+        for t in &meta.textures {
+            let base = if t.base.trim().is_empty() {
+                "minecraft:stone"
+            } else {
+                t.base.trim()
+            };
+            let file = if t.file.trim().is_empty() {
+                format!("textures/{}.png", t.name.to_ascii_lowercase())
+            } else {
+                t.file.clone()
+            };
+            println!("    custom:{} -> {base} ({file})", t.name);
+        }
         for fl in &files {
             println!(
                 "  {}: {} bytes, {}x{}",
@@ -1160,6 +1213,49 @@ fn cmd_info(a: InfoArgs) -> Result<(), String> {
                 fl["width"],
                 fl["height"]
             );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_datapack(a: DatapackArgs) -> Result<(), String> {
+    let meta = SceneMeta::load(&a.maps).map_err(|e| e.to_string())?;
+    let opts = merna_core::DatapackOptions {
+        scene_dir: Some(a.maps.as_path()),
+        pixels: None,
+        fidelity: None,
+    };
+    let rep = merna_core::write_datapack_with(&a.out, &meta, &opts)?;
+    if a.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "out": a.out,
+                "biomes": rep.biomes,
+                "features": rep.features,
+                "dimensions": rep.dimensions,
+                "fidelity_dimensions": rep.fidelity_dimensions,
+                "resource_pack": rep.resource_pack,
+                "skipped": rep.skipped,
+            }))
+            .map_err(|e| e.to_string())?
+        );
+    } else {
+        println!("wrote datapack to {}", a.out.display());
+        println!("  biomes: {}", rep.biomes);
+        println!("  features: {}", rep.features);
+        println!(
+            "  dimensions: {} ({} with painted fidelity)",
+            rep.dimensions, rep.fidelity_dimensions
+        );
+        if rep.resource_pack > 0 {
+            println!(
+                "  resource pack: {} custom texture(s) in resourcepack/",
+                rep.resource_pack
+            );
+        }
+        for s in &rep.skipped {
+            println!("  skipped: {s}");
         }
     }
     Ok(())
@@ -1552,7 +1648,47 @@ fn step_line(step: &merna_script::Step) -> String {
             key, x, z, offset, ..
         } => format!("stamp {key} at ({x}, {z}) {offset:+}"),
         Step::Note { message } => format!("note {message}"),
+        Step::Feature { def } => format!(
+            "feature {} ({:?}, density {}%, spacing {})",
+            def.id, def.kind, def.density, def.spacing
+        ),
+        Step::UseFeature {
+            biome,
+            feature,
+            density,
+            spacing,
+            weight,
+            offset,
+        } => {
+            let mut parts = vec![format!("use_feature {feature} in {biome}")];
+            if let Some(d) = density {
+                parts.push(format!("density {d}%"));
+            }
+            if let Some(s) = spacing {
+                parts.push(format!("spacing {s}"));
+            }
+            if let Some(w) = weight {
+                parts.push(format!("weight {w}"));
+            }
+            if let Some(o) = offset {
+                parts.push(format!("offset {o:+}"));
+            }
+            parts.join(", ")
+        }
+        Step::Texture {
+            name,
+            base,
+            color,
+            file,
+        } => {
+            let mut line = format!("texture custom:{name} base {base} colour {color:?}");
+            if let Some(f) = file {
+                line += &format!(" file {}", f.display());
+            }
+            line
+        }
         Step::Save { dir } => format!("save {}", dir.display()),
+        Step::Datapack { dir } => format!("datapack {}", dir.display()),
         Step::Export {
             out,
             mc_version,

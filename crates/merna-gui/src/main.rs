@@ -13,6 +13,7 @@
 mod biomepreview;
 mod brush;
 mod editor;
+mod features3d;
 mod icons;
 mod modelview;
 mod pixel;

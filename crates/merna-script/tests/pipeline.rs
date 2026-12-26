@@ -299,3 +299,98 @@ fn tree_spacing_scatters_instead_of_filling_every_column() {
     assert!(scene.trees.iter().all(|&t| t == 2));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn features_textures_and_datapack_are_scriptable() {
+    let dir = scratch("datapack");
+    let src = r#"
+        let s = scene_new(#{ id: "dp", title: "DP", width: 32, height: 32, hoff: 64, base: 70 });
+        s.texture(#{ name: "mossy_rock", base: "minecraft:stone", color: [90, 140, 70] });
+        s.feature(#{ id: "moss", kind: "patch", blocks: [#{ name: "custom:mossy_rock", weight: 1 }], density: 100, spacing: 1, surfaces: ["stone"] });
+        s.feature(#{ id: "pines", kind: "tree", tree: "spruce", density: 50, spacing: 8, surfaces: ["grass"] });
+        s.use_feature(#{ biome: "plains", feature: "moss" });
+        s.use_feature(#{ biome: "plains", feature: "pines", density: 25 });
+        s.save("maps");
+        s.datapack(#{ dir: "pack" });
+    "#;
+    let run = run_source(src, &dir, "test").unwrap();
+    assert_eq!(run.pipelines[0].steps.len(), 7);
+    // Canonical TOML keeps all new step kinds and roundtrips exactly.
+    let text = run.pipelines[0].to_toml();
+    assert!(text.contains("op = \"feature\""), "{text}");
+    assert!(text.contains("op = \"use_feature\""), "{text}");
+    assert!(text.contains("op = \"texture\""), "{text}");
+    assert!(text.contains("op = \"datapack\""), "{text}");
+    let back = Pipeline::from_toml(&text).unwrap();
+    assert_eq!(back, run.pipelines[0]);
+
+    let (scene, report) = run.pipelines[0].run(&dir).unwrap();
+    let rep = report.datapack.as_ref().expect("datapack written");
+    assert_eq!(rep.biomes, 1);
+    assert!(rep.features >= 2, "{rep:?}");
+    assert_eq!(rep.resource_pack, 1);
+    assert_eq!(rep.fidelity_dimensions, 1);
+    assert!(dir.join("pack/pack.mcmeta").is_file());
+    assert!(dir.join("pack/data").is_dir());
+    assert!(dir
+        .join("pack/resourcepack/assets/minecraft/textures/block/stone.png")
+        .is_file());
+
+    // The solid-colour texture became a PNG inside the saved scene and the meta points to it.
+    let tex = &scene.meta.textures[0];
+    assert_eq!(tex.file, "textures/mossy_rock.png");
+    let fired = &scene.meta.biomes[0].style.as_ref().unwrap().features;
+    assert_eq!(fired.len(), 2);
+    assert_eq!(fired[1].density, Some(25));
+    let features = Scene::load(&dir.join("maps")).unwrap();
+    assert_eq!(features.meta.features.len(), 2);
+    assert_eq!(features.meta.textures.len(), 1);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn texture_file_is_copied_into_the_scene() {
+    let dir = scratch("texture-file");
+    let art = dir.join("art");
+    fs::create_dir_all(&art).unwrap();
+    let mut px = vec![0u8; 16 * 16 * 4];
+    for chunk in px.chunks_exact_mut(4) {
+        chunk[0] = 20;
+        chunk[1] = 180;
+        chunk[2] = 60;
+        chunk[3] = 255;
+    }
+    merna_core::png::write_rgba_png(&art.join("moss.png"), 16, 16, &px).unwrap();
+    let src = r#"
+        let s = scene_new(#{ id: "t", width: 8, height: 8 });
+        s.texture(#{ name: "Mossy Rock", base: "minecraft:stone", color: [20, 180, 60], file: "art/moss.png" });
+        s.save("maps");
+    "#;
+    let run = run_source(src, &dir, "test").unwrap();
+    let (scene, _) = run.pipelines[0].run(&dir).unwrap();
+    assert_eq!(scene.meta.textures[0].file, "textures/mossy_rock.png");
+    let copied = fs::read(dir.join("maps/textures/mossy_rock.png")).unwrap();
+    assert_eq!(copied, fs::read(art.join("moss.png")).unwrap());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn script_rejects_unknown_feature_and_datapack_without_save() {
+    let dir = scratch("script-errors");
+    let src = r#"
+        let s = scene_new(#{ id: "t", width: 8, height: 8 });
+        s.use_feature(#{ biome: "plains", feature: "nope" });
+    "#;
+    let run = run_source(src, &dir, "test").unwrap();
+    let err = run.pipelines[0].run(&dir).unwrap_err();
+    assert!(err.contains("not in the catalog"), "{err}");
+
+    let src = r#"
+        let s = scene_new(#{ id: "t", width: 8, height: 8 });
+        s.datapack("pack");
+    "#;
+    let run = run_source(src, &dir, "test").unwrap();
+    let err = run.pipelines[0].run(&dir).unwrap_err();
+    assert!(err.contains("save step first"), "{err}");
+    let _ = fs::remove_dir_all(&dir);
+}

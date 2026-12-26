@@ -3,8 +3,11 @@
 //! WorldPainter emitter walks the same list, so all three always agree.
 
 use crate::scene::{clamp_u8, Scene};
+use merna_core::feature::{FeatureDef, FeatureKind, FeatureUse};
 use merna_core::job::{export, ExportOptions, ExportReport};
+use merna_core::meta::TextureDef;
 use merna_core::verify::{verify, VerifyOptions, VerifyReport};
+use merna_core::{write_datapack_with, DatapackOptions, DatapackReport, Palette};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -157,8 +160,37 @@ pub enum Step {
     },
     /// A line in the run report. Useful when a script loops over a data table.
     Note { message: String },
+    /// Add or replace a reusable feature in the scene's feature catalog.
+    Feature { def: FeatureDef },
+    /// Attach a catalog feature to one biome, with optional overrides.
+    UseFeature {
+        biome: String,
+        feature: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        density: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spacing: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        weight: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<i32>,
+    },
+    /// Declare a custom block texture (`custom:<name>` in feature blocks). A solid 16x16 PNG is
+    /// generated from `color` when no `file` is given; `file` points at an existing PNG.
+    Texture {
+        name: String,
+        #[serde(default = "texture_base_default")]
+        base: String,
+        #[serde(default = "texture_color_default")]
+        color: [u8; 3],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file: Option<PathBuf>,
+    },
     /// Write the maps and `meta.json` into a folder.
     Save { dir: PathBuf },
+    /// Write a Minecraft Java 1.18.2 worldgen datapack (plus `resourcepack/` for custom blocks)
+    /// from the saved scene.
+    Datapack { dir: PathBuf },
     /// Export the saved scene into a Minecraft world (optionally verifying it).
     Export {
         out: PathBuf,
@@ -189,6 +221,14 @@ fn tree_density_default() -> u8 {
 
 fn tree_density_is_default(v: &u8) -> bool {
     *v >= 100
+}
+
+fn texture_base_default() -> String {
+    "minecraft:stone".into()
+}
+
+fn texture_color_default() -> [u8; 3] {
+    [128, 128, 128]
 }
 
 /// Where the scene comes from before the first step runs.
@@ -236,6 +276,7 @@ pub struct Report {
     pub saved: Vec<PathBuf>,
     pub export: Option<ExportReport>,
     pub verify: Option<VerifyReport>,
+    pub datapack: Option<DatapackReport>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -532,6 +573,121 @@ impl Pipeline {
             Step::Note { message } => {
                 report.lines.push(format!("note: {message}"));
             }
+            Step::Feature { def } => {
+                let id = def.id.trim();
+                if id.is_empty() {
+                    return Err("feature: id must not be empty".into());
+                }
+                match def.kind {
+                    FeatureKind::Patch if def.blocks.is_empty() => {
+                        return Err(format!("feature {id:?}: a patch needs at least one block"));
+                    }
+                    FeatureKind::Model if def.models.is_empty() => {
+                        return Err(format!(
+                            "feature {id:?}: a model feature needs at least one model"
+                        ));
+                    }
+                    FeatureKind::Tree
+                        if !matches!(
+                            def.tree.trim().to_ascii_lowercase().as_str(),
+                            "oak" | "birch" | "spruce" | "mixed"
+                        ) =>
+                    {
+                        return Err(format!(
+                            "feature {id:?}: tree {:?} is not one of oak, birch, spruce, mixed",
+                            def.tree
+                        ));
+                    }
+                    _ => {}
+                }
+                match scene.meta.features.iter_mut().find(|d| d.id == id) {
+                    Some(slot) => *slot = def.clone(),
+                    None => scene.meta.features.push(def.clone()),
+                }
+                report
+                    .lines
+                    .push(format!("feature {id} ({:?}) in the catalog", def.kind));
+            }
+            Step::UseFeature {
+                biome,
+                feature,
+                density,
+                spacing,
+                weight,
+                offset,
+            } => {
+                let bi = scene.biome_index(biome)? as usize;
+                let known = scene
+                    .meta
+                    .features
+                    .iter()
+                    .any(|d| d.id == *feature || d.label() == *feature);
+                if !known {
+                    let names = scene
+                        .meta
+                        .features
+                        .iter()
+                        .map(|d| d.id.clone())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(format!(
+                        "use_feature: {feature:?} is not in the catalog (known: {names}); add it with a `feature` step first"
+                    ));
+                }
+                let style = scene.meta.biomes[bi]
+                    .style
+                    .get_or_insert_with(Default::default);
+                style.features.push(FeatureUse {
+                    feature: feature.clone(),
+                    density: density.map(|d| d.min(100)),
+                    spacing: spacing.map(|s| s.max(1)),
+                    weight: *weight,
+                    offset: *offset,
+                });
+                let name = scene.meta.biomes[bi].name.clone();
+                report
+                    .lines
+                    .push(format!("use_feature {feature} in {} ({name})", biome));
+            }
+            Step::Texture {
+                name,
+                base,
+                color,
+                file,
+            } => {
+                let name = name.trim();
+                if name.is_empty() {
+                    return Err("texture: name must not be empty".into());
+                }
+                let def = TextureDef {
+                    name: name.to_string(),
+                    file: file
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    color: *color,
+                    base: base.trim().to_string(),
+                };
+                match scene
+                    .meta
+                    .textures
+                    .iter_mut()
+                    .find(|t| t.name.eq_ignore_ascii_case(name))
+                {
+                    Some(slot) => *slot = def,
+                    None => scene.meta.textures.push(def),
+                }
+                // `custom:<name>` must resolve for later terrain/feature checks.
+                scene.palette = Palette::from_meta(&scene.meta)?;
+                report.lines.push(format!(
+                    "texture custom:{name} (base {})",
+                    if base.trim().is_empty() {
+                        "minecraft:stone"
+                    } else {
+                        base.trim()
+                    }
+                ));
+            }
             Step::Save { dir } => {
                 let dir = resolve(base, dir);
                 if mode == Mode::Run {
@@ -543,6 +699,52 @@ impl Pipeline {
                 }
                 report.lines.push(format!("save -> {}", dir.display()));
                 report.saved.push(dir);
+            }
+            Step::Datapack { dir } => {
+                let dir = resolve(base, dir);
+                let maps = scene.dir.clone().ok_or_else(|| {
+                    "datapack: the scene has not been saved yet (add a save step first)".to_string()
+                })?;
+                if mode == Mode::Simulate {
+                    report
+                        .lines
+                        .push(format!("datapack -> {} (not run)", dir.display()));
+                    return Ok(());
+                }
+                // The datapack sampler reads the maps folder for fidelity and custom textures.
+                scene.save(&maps)?;
+                let opts = DatapackOptions {
+                    scene_dir: Some(maps.as_path()),
+                    pixels: None,
+                    fidelity: None,
+                };
+                let rep = write_datapack_with(&dir, &scene.meta, &opts)
+                    .map_err(|e| format!("datapack: {e}"))?;
+                let mut line = format!(
+                    "datapack -> {} ({} biomes, {} features, {} dimensions",
+                    dir.display(),
+                    rep.biomes,
+                    rep.features,
+                    rep.dimensions
+                );
+                if rep.fidelity_dimensions > 0 {
+                    line.push_str(&format!(
+                        ", {} with painted fidelity",
+                        rep.fidelity_dimensions
+                    ));
+                }
+                if rep.resource_pack > 0 {
+                    line.push_str(&format!(
+                        ", {} textures in resourcepack/",
+                        rep.resource_pack
+                    ));
+                }
+                line.push(')');
+                if !rep.skipped.is_empty() {
+                    line.push_str(&format!(", {} skipped", rep.skipped.len()));
+                }
+                report.lines.push(line);
+                report.datapack = Some(rep);
             }
             Step::Export {
                 out,

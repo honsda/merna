@@ -39,7 +39,7 @@ fn one_u16() -> u16 {
 }
 
 /// One weighted choice: a block state string (patch) or a schematic key (model).
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(default)]
 pub struct FeatureBlock {
     pub name: String,
@@ -49,7 +49,7 @@ pub struct FeatureBlock {
 
 /// A reusable feature definition: what to stamp and how it is scattered. Biomes reference it by
 /// `id` through [`FeatureUse`] and may override its density, spacing, weight and vertical offset.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct FeatureDef {
     /// Stable id referenced by per-biome feature lists.
@@ -218,11 +218,34 @@ pub fn each_candidate(
     z1: i32,
     mut f: impl FnMut(i32, i32, u64),
 ) {
+    each_candidate_while(seed, salt, spacing, x0, z0, x1, z1, |x, z, h| {
+        f(x, z, h);
+        true
+    });
+}
+
+/// [`each_candidate`] with early exit: `f` returns `false` to stop iterating.
+///
+/// The stop is checked between candidates, so a caller that tracks a work budget can return
+/// `false` once the budget is spent even on very large maps.
+#[allow(clippy::too_many_arguments)]
+pub fn each_candidate_while(
+    seed: u64,
+    salt: u32,
+    spacing: u8,
+    x0: i32,
+    z0: i32,
+    x1: i32,
+    z1: i32,
+    mut f: impl FnMut(i32, i32, u64) -> bool,
+) {
     let step = spacing.max(1) as i32;
     if step == 1 {
         for z in z0..=z1 {
             for x in x0..=x1 {
-                f(x, z, cell_hash(seed, salt, x, z));
+                if !f(x, z, cell_hash(seed, salt, x, z)) {
+                    return;
+                }
             }
         }
         return;
@@ -241,7 +264,9 @@ pub fn each_candidate(
             if x < x0 || x > x1 || z < z0 || z > z1 {
                 continue;
             }
-            f(x, z, h);
+            if !f(x, z, h) {
+                return;
+            }
         }
     }
 }
@@ -341,6 +366,22 @@ pub fn surface_matches(
             _ => name == s || profile == s,
         }
     })
+}
+
+/// Scatter salt derived from the feature id, so two features with the default `salt = 0` still
+/// decorrelate instead of sharing candidate columns.
+pub fn feature_salt(def: &FeatureDef) -> u32 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in def.id.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let base = (mix64(h) >> 32) as u32 | 1;
+    if def.salt == 0 {
+        base
+    } else {
+        base ^ def.salt
+    }
 }
 
 /// Built-in catalog presets used by the biome window's "Add from densities" action. Block ids

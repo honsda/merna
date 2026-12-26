@@ -6,16 +6,22 @@
 //! * `data/<namespace>/worldgen/biome/<path>.json` - biome colours, climate and feature list;
 //! * `data/merna/worldgen/configured_feature/*.json` and `placed_feature/*.json` for patches and
 //!   trees (models/schematics are skipped, see `README.txt` in the pack);
-//! * `data/merna/dimension/*.json` - one custom dimension per biome, using the overworld noise
-//!   settings with a fixed biome source, so the biome can actually be visited and generated.
+//! * `data/merna/worldgen/noise_settings/*.json` - per-dimension 1.18.2 noise settings with the
+//!   painted sea level and surface material rules (approximate, see [`crate::fidelity`]);
+//! * `data/merna/dimension/*.json` - one custom dimension per biome, using the overworld-like
+//!   dimension type with the biome fixed, so the biome can actually be visited and generated;
+//! * `resourcepack/` - a 1.18.x resource pack (pack_format 8) overriding the base block textures
+//!   of custom blocks painted in the editor (see [`crate::resourcepack`]).
 //!
 //! This is intentionally conservative: it only emits data a vanilla 1.18.2 client accepts, and
-//! writes a `README.txt` describing what is not represented (schematic models, custom block
-//! textures). It never overwrites arbitrary files outside `dir`.
+//! writes a `README.txt` describing what is not represented (schematic models, approximate
+//! terrain/surface fidelity). It never overwrites arbitrary files outside `dir`.
 
 use crate::feature::{FeatureDef, FeatureKind, FeatureUse};
+use crate::fidelity::{self, Fidelity};
 use crate::meta::{SceneMeta, TextureDef};
-use crate::palette::parse_block;
+use crate::palette::{parse_block, Palette};
+use crate::resourcepack;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -29,21 +35,82 @@ pub struct DatapackReport {
     pub features: usize,
     /// Number of custom dimensions written.
     pub dimensions: usize,
+    /// Dimensions that received custom noise settings with painted surface/water fidelity.
+    pub fidelity_dimensions: usize,
+    /// Custom block textures written into `resourcepack/`.
+    pub resource_pack: usize,
     /// Things that could not be represented (shown in the pack README and the GUI).
     pub skipped: Vec<String>,
 }
 
+/// Extra inputs for [`write_datapack_with`].
+#[derive(Debug, Clone, Default)]
+pub struct DatapackOptions<'a> {
+    /// Scene folder used to read custom texture PNGs (`meta.textures[].file`) and, when no
+    /// precomputed fidelity is given, the painted rasters for surface/water fidelity.
+    pub scene_dir: Option<&'a Path>,
+    /// In-memory custom texture pixels (`name.to_ascii_lowercase()` -> RGBA bytes), preferred over
+    /// files on disk (the editor keeps painted textures in memory until saved).
+    pub pixels: Option<&'a HashMap<String, Vec<u8>>>,
+    /// Precomputed painted-scene summary (e.g. from the editor's in-memory rasters). When absent
+    /// and `scene_dir` is set, the rasters are sampled from disk.
+    pub fidelity: Option<&'a Fidelity>,
+}
+
 /// Write a complete datapack for `meta` into `dir` (created if missing).
 pub fn write_datapack(dir: &Path, meta: &SceneMeta) -> Result<DatapackReport, String> {
+    write_datapack_with(dir, meta, &DatapackOptions::default())
+}
+
+/// [`write_datapack`] with scene-folder textures and painted-map fidelity.
+pub fn write_datapack_with(
+    dir: &Path,
+    meta: &SceneMeta,
+    opts: &DatapackOptions<'_>,
+) -> Result<DatapackReport, String> {
     std::fs::create_dir_all(dir)
         .map_err(|e| format!("datapack: cannot create {}: {e}", dir.display()))?;
     let mut report = DatapackReport::default();
     let textures = texture_bases(&meta.textures);
-    let catalog: HashMap<&str, &FeatureDef> = meta
-        .features
-        .iter()
-        .map(|d| (d.id.as_str(), d))
-        .collect();
+    let catalog: HashMap<&str, &FeatureDef> =
+        meta.features.iter().map(|d| (d.id.as_str(), d)).collect();
+
+    // Painted-map summary for dimension fidelity: explicit input first, then scene rasters.
+    let fidelity_owned: Option<Fidelity> = match opts.fidelity.filter(|f| f.has_data()) {
+        Some(f) => Some(f.clone()),
+        None => match opts.scene_dir {
+            Some(scene_dir) => match Palette::from_meta(meta)
+                .and_then(|pal| fidelity::fidelity_from_scene(scene_dir, meta, &pal))
+            {
+                Ok(f) if f.has_data() => Some(f),
+                Ok(_) => None,
+                Err(e) => {
+                    report.skipped.push(format!("dimension fidelity: {e}"));
+                    None
+                }
+            },
+            None => None,
+        },
+    };
+    let fidelity = fidelity_owned.as_ref();
+
+    // Custom block texture resource pack alongside the datapack.
+    if !meta.textures.is_empty() {
+        match resourcepack::write_resource_pack(
+            &dir.join("resourcepack"),
+            meta,
+            opts.scene_dir,
+            opts.pixels,
+        ) {
+            Ok(rp) => {
+                report.resource_pack = rp.textures;
+                for s in rp.skipped {
+                    report.skipped.push(format!("resource pack: {s}"));
+                }
+            }
+            Err(e) => report.skipped.push(format!("resource pack: {e}")),
+        }
+    }
 
     write_json(
         &dir.join("pack.mcmeta"),
@@ -153,6 +220,19 @@ pub fn write_datapack(dir: &Path, meta: &SceneMeta) -> Result<DatapackReport, St
         // `/execute in merna:<id> run tp @s 0 100 0`.
         let dim = format!("{}_{}", slug(&namespace), path);
         let dim = unique(&mut used_dimensions, dim);
+        let mut dim_settings = "minecraft:overworld".to_string();
+        if let Some(fid) = fidelity {
+            if let Some(bf) = fid.biome(&biome.key) {
+                let settings = fidelity::noise_settings(fid.sea_level, fidelity::surface_rule(bf))?;
+                write_json(
+                    &dir.join("data/merna/worldgen/noise_settings")
+                        .join(format!("{dim}.json")),
+                    &settings,
+                )?;
+                dim_settings = format!("merna:{dim}");
+                report.fidelity_dimensions += 1;
+            }
+        }
         write_json(
             &dir.join("data")
                 .join("merna")
@@ -162,7 +242,7 @@ pub fn write_datapack(dir: &Path, meta: &SceneMeta) -> Result<DatapackReport, St
                 "type": "merna:overworld_like",
                 "generator": {
                     "type": "minecraft:noise",
-                    "settings": "minecraft:overworld",
+                    "settings": dim_settings,
                     "biome_source": {
                         "type": "minecraft:fixed",
                         "biome": format!("{namespace}:{path}"),
@@ -227,20 +307,18 @@ fn write_feature(
                 (density as u32).clamp(1, 64),
             )
         }
-        FeatureKind::Tree => {
-            (
-                json!({
-                    "type": "minecraft:tree",
-                    "config": tree_config(
-                        &def.tree,
-                        def.trunk,
-                        def.canopy,
-                        textures,
-                    ),
-                }),
-                ((density as u32) / 10).clamp(1, 16),
-            )
-        }
+        FeatureKind::Tree => (
+            json!({
+                "type": "minecraft:tree",
+                "config": tree_config(
+                    &def.tree,
+                    def.trunk,
+                    def.canopy,
+                    textures,
+                ),
+            }),
+            ((density as u32) / 10).clamp(1, 16),
+        ),
         FeatureKind::Model => {
             return Err(format!("model feature {:?} is not emitted", def.id));
         }
@@ -283,12 +361,7 @@ fn write_feature(
 }
 
 /// Minecraft `tree` configured-feature config for a built-in tree kind.
-fn tree_config(
-    kind: &str,
-    trunk: u8,
-    canopy: u8,
-    textures: &HashMap<String, String>,
-) -> Value {
+fn tree_config(kind: &str, trunk: u8, canopy: u8, textures: &HashMap<String, String>) -> Value {
     let k = kind.to_ascii_lowercase();
     let (log, leaves, base_h, rand_a) = if k.starts_with("birch") {
         ("minecraft:birch_log", "minecraft:birch_leaves", 5, 2)
@@ -523,30 +596,58 @@ fn write_readme(dir: &Path, meta: &SceneMeta, report: &DatapackReport) -> Result
     text.push_str("==============================================================\n\n");
     text.push_str(&format!("Scene: {} ({})\n\n", meta.id, meta.title));
     text.push_str(&format!(
-        "Wrote {} biome(s), {} patch/tree feature(s) and {} custom dimension(s).\n\n",
+        "Wrote {} biome(s), {} patch/tree feature(s) and {} custom dimension(s).\n",
         report.biomes, report.features, report.dimensions
     ));
-    text.push_str("How to use\n----------\n");
+    if report.resource_pack > 0 {
+        text.push_str(&format!(
+            "Also wrote resourcepack/ with {} painted custom block texture(s) (pack_format 8).\n",
+            report.resource_pack
+        ));
+    }
+    text.push_str("\nHow to use\n----------\n");
     text.push_str("1. Put this folder in <world>/datapacks/ (or the world's datapacks folder).\n");
     text.push_str("2. Run `/reload` in game.\n");
     text.push_str("3. Each biome has a custom dimension. Teleport with:\n");
-    text.push_str("   /execute in merna:<biome> run tp @s 0 100 0\n\n");
-    text.push_str("What is generated\n-----------------\n");
+    text.push_str("   /execute in merna:<biome> run tp @s 0 100 0\n");
+    if report.resource_pack > 0 {
+        text.push_str("4. Copy `resourcepack/` into <world>/resourcepacks/ (or into the\n");
+        text.push_str("   resourcepacks folder of the instance) and enable it, so custom blocks\n");
+        text.push_str("   show their painted textures on their base vanilla blocks.\n");
+    }
+    text.push_str("\nWhat is generated\n-----------------\n");
     text.push_str("- Biome colours, climate, category and spawn settings.\n");
     text.push_str("- Patch features: weighted block patches scattered on the surface.\n");
     text.push_str("- Tree features: vanilla tree shapes for oak, birch, spruce and jungle.\n");
     text.push_str("- Dimensions use the merna:overworld_like dimension type (built from the\n");
     text.push_str("  vanilla overworld values, so 1.18.2 loads it from the pack) with\n");
-    text.push_str("  minecraft:overworld noise generation and the biome fixed, so terrain, caves\n");
-    text.push_str("  and features come from vanilla's overworld generator.\n\n");
-    text.push_str("Limitations\n-----------\n");
+    text.push_str(
+        "  minecraft:overworld noise generation and the biome fixed, so terrain, caves\n",
+    );
+    text.push_str("  and features come from vanilla's overworld generator.\n");
+    if report.fidelity_dimensions > 0 {
+        text.push_str(&format!(
+            "- {} of {} dimension(s) use custom 1.18.2 noise settings (data/merna/\n",
+            report.fidelity_dimensions, report.dimensions
+        ));
+        text.push_str("  worldgen/noise_settings/): the sea level follows the painted water\n");
+        text.push_str("  surface, and each biome's painted surface materials are placed by a\n");
+        text.push_str("  surface rule with noise-threshold blending between the sampled ground\n");
+        text.push_str("  materials. Terrain height is still vanilla noise, not the painted map.\n");
+    } else {
+        text.push_str("- No painted rasters were available when writing, so dimensions use\n");
+        text.push_str("  vanilla overworld noise settings and surface rules.\n");
+    }
+    text.push_str("\nLimitations\n-----------\n");
     text.push_str("- Schematic model features (boulders, ruins, custom trees) are not emitted:\n");
     text.push_str("  vanilla datapacks cannot place arbitrary .schem models.\n");
     text.push_str("- Custom block textures painted in merna are exported as their base vanilla\n");
-    text.push_str("  block. To see the painted 16x16 texture in game, ship it in a resource pack\n");
-    text.push_str("  that retextures that base block (or register a real block with a mod).\n");
-    text.push_str("- Surface composition (ground mix), water level and the painted map itself are\n");
-    text.push_str("  not part of a biome datapack; use the scene export for a paintable map.\n");
+    text.push_str("  block. When `resourcepack/` was written, copy it into resourcepacks/ to\n");
+    text.push_str("  retexture that base block; complex multi-texture blocks may need extra\n");
+    text.push_str("  asset mappings (see the merna README).\n");
+    text.push_str("- Surface materials, water level and ground blending are approximate: the\n");
+    text.push_str("  painted heightmap itself is not reproduced by the generated dimension.\n");
+    text.push_str("- Use the map scene export for an exact 1:1 paintable world.\n");
     if !report.skipped.is_empty() {
         text.push_str("\nSkipped while writing\n---------------------\n");
         for s in &report.skipped {
@@ -566,6 +667,9 @@ pub fn datapack_paths(dir: &Path, meta: &SceneMeta) -> Vec<PathBuf> {
         dir.join("README.txt"),
         dir.join("data/merna/dimension_type/overworld_like.json"),
     ];
+    if !meta.textures.is_empty() {
+        out.push(dir.join("resourcepack/pack.mcmeta"));
+    }
     let mut used = std::collections::HashSet::new();
     for biome in &meta.biomes {
         if let Some((ns, path)) = biome_location(&biome.key) {
@@ -576,10 +680,7 @@ pub fn datapack_paths(dir: &Path, meta: &SceneMeta) -> Vec<PathBuf> {
                     .join(format!("{path}.json")),
             );
             let dim = unique(&mut used, format!("{}_{}", slug(&ns), path));
-            out.push(
-                dir.join("data/merna/dimension")
-                    .join(format!("{dim}.json")),
-            );
+            out.push(dir.join("data/merna/dimension").join(format!("{dim}.json")));
         }
     }
     out
@@ -632,7 +733,8 @@ mod tests {
         assert!(plains.is_file(), "vanilla-key biome path");
         assert!(meadow.is_file(), "custom namespace biome path");
         assert!(
-            dir.join("data/merna/dimension/minecraft_plains.json").is_file(),
+            dir.join("data/merna/dimension/minecraft_plains.json")
+                .is_file(),
             "a bare biome key still gets a dimension under merna:"
         );
         assert!(dir.join("pack.mcmeta").is_file());
@@ -726,5 +828,134 @@ mod tests {
             assert!(p.is_file(), "listed but missing: {}", p.display());
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writes_resource_pack_and_fidelity_from_scene_dir() {
+        use crate::png::write_gray_png;
+        let root = std::env::temp_dir().join(format!("merna-datapack-fid-{}", std::process::id()));
+        let scene = root.join("scene");
+        let out = root.join("pack");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(scene.join("textures")).unwrap();
+        let n = 16 * 16;
+        // hoff 64: height PNG 128 -> world Y 64; water PNG 134 -> water surface Y 70.
+        let mut m = meta();
+        m.hoff = 64;
+        let water = vec![134u8; n];
+        let mut materials = vec![0u8; n]; // GRASS with some SAND
+        for z in 0..16usize {
+            for x in 0..3usize {
+                materials[z * 16 + x] = 3;
+            }
+        }
+        let mut biomes = vec![0u8; n];
+        for i in 12 * 16..n {
+            biomes[i] = 1;
+        }
+        let height = vec![128u8; n];
+        write_gray_png(&scene.join("height.png"), 16, 16, &height).unwrap();
+        write_gray_png(&scene.join("water.png"), 16, 16, &water).unwrap();
+        write_gray_png(&scene.join("materials.png"), 16, 16, &materials).unwrap();
+        write_gray_png(&scene.join("biomes.png"), 16, 16, &biomes).unwrap();
+        crate::png::write_rgba_png(
+            &scene.join("textures/mossy_rock.png"),
+            16,
+            16,
+            &vec![99u8; n * 4],
+        )
+        .unwrap();
+        let opts = DatapackOptions {
+            scene_dir: Some(&scene),
+            pixels: None,
+            fidelity: None,
+        };
+        let report = write_datapack_with(&out, &m, &opts).unwrap();
+        assert_eq!(report.resource_pack, 1);
+        assert_eq!(report.fidelity_dimensions, 2);
+        assert!(
+            !report
+                .skipped
+                .iter()
+                .any(|s| s.starts_with("resource pack")),
+            "skipped: {:?}",
+            report.skipped
+        );
+        // Resource pack (1.18.x format 8) overrides the base block texture.
+        let rp: Value = serde_json::from_str(
+            &std::fs::read_to_string(out.join("resourcepack/pack.mcmeta")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rp["pack"]["pack_format"], 8);
+        assert!(out
+            .join("resourcepack/assets/minecraft/textures/block/moss_block.png")
+            .is_file());
+        // Dimension points at the custom noise settings with painted sea level and surface rule.
+        let dim: Value = serde_json::from_str(
+            &std::fs::read_to_string(out.join("data/merna/dimension/mypack_meadow.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(dim["generator"]["settings"], "merna:mypack_meadow");
+        let settings: Value = serde_json::from_str(
+            &std::fs::read_to_string(
+                out.join("data/merna/worldgen/noise_settings/mypack_meadow.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(settings["sea_level"], 70);
+        let rule = serde_json::to_string(&settings["surface_rule"]).unwrap();
+        assert!(rule.contains("minecraft:grass_block"));
+        assert!(rule.contains("minecraft:dirt"));
+        assert!(rule.contains("minecraft:noise_threshold"));
+        assert!(settings["noise_router"]["final_density"].is_object());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn accepts_in_memory_fidelity_and_texture_pixels() {
+        let root = std::env::temp_dir().join(format!("merna-datapack-mem-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let m = meta();
+        let mut fid = Fidelity {
+            sea_level: 55,
+            biomes: HashMap::new(),
+        };
+        fid.biomes.insert(
+            "mypack:meadow".to_string(),
+            crate::fidelity::BiomeFidelity {
+                materials: vec![("minecraft:grass_block".into(), 1.0)],
+                subsurface: "minecraft:dirt".into(),
+            },
+        );
+        let mut pixels = HashMap::new();
+        pixels.insert("mossy_rock".to_string(), vec![128u8; 16 * 16 * 4]);
+        let opts = DatapackOptions {
+            scene_dir: None,
+            pixels: Some(&pixels),
+            fidelity: Some(&fid),
+        };
+        let report = write_datapack_with(&root, &m, &opts).unwrap();
+        assert_eq!(report.resource_pack, 1);
+        assert_eq!(report.fidelity_dimensions, 1);
+        assert!(root
+            .join("resourcepack/assets/minecraft/textures/block/moss_block.png")
+            .is_file());
+        let settings: Value = serde_json::from_str(
+            &std::fs::read_to_string(
+                root.join("data/merna/worldgen/noise_settings/mypack_meadow.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(settings["sea_level"], 55);
+        // The other biome had no fidelity entry and keeps vanilla overworld settings.
+        let plains: Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join("data/merna/dimension/minecraft_plains.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(plains["generator"]["settings"], "minecraft:overworld");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

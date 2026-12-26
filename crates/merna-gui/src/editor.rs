@@ -148,6 +148,12 @@ pub struct Editor {
     /// Folder or zip the current pack came from, shown next to the load buttons.
     pub pack_source: Option<PathBuf>,
     pub pack_error: Option<String>,
+    /// Bumped whenever terrain/biome rasters change, to invalidate the 3D feature cache.
+    pub(crate) feature_rev: u64,
+    /// Cached baked-feature voxels for the main 3D view: `(cache key, voxels)`.
+    pub(crate) feature_cache: Option<(u64, crate::features3d::FeatureVoxels)>,
+    /// Last time the feature cache was rebuilt (throttles rebuilds while sliders move).
+    pub(crate) last_feature_build: Option<Instant>,
 }
 
 impl Editor {
@@ -221,7 +227,63 @@ impl Editor {
             pack_rx: None,
             pack_source: None,
             pack_error: None,
+            feature_rev: 0,
+            feature_cache: None,
+            last_feature_build: None,
         }
+    }
+
+    /// Mark the world as changed: stale scene, stale 2D preview and stale 3D feature cache.
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+        self.preview_dirty = true;
+        self.feature_rev = self.feature_rev.wrapping_add(1);
+    }
+
+    /// Stable seed for scattered features in the main 3D view, derived from the scene id exactly
+    /// like the exporter's default seed.
+    pub(crate) fn feature_seed(&self) -> u64 {
+        merna_core::job::fnv1a64(self.world.id.as_bytes()) & 0x0000_FFFF_FFFF_FFFF
+    }
+
+    /// Key covering everything the main-view feature voxels depend on: the rasters revision, biome
+    /// feature lists and tree styles, the feature catalog, and the schematic keys.
+    pub(crate) fn feature_cache_key(&self) -> u64 {
+        fn add(h: &mut u64, bytes: &[u8]) {
+            for &b in bytes {
+                *h ^= b as u64;
+                *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        add(&mut h, self.world.id.as_bytes());
+        add(&mut h, &self.world.width.to_le_bytes());
+        add(&mut h, &self.world.height.to_le_bytes());
+        add(&mut h, &self.feature_rev.to_le_bytes());
+        add(
+            &mut h,
+            &[self.world.tree_style.trunk, self.world.tree_style.canopy],
+        );
+        for b in &self.world.biomes {
+            add(&mut h, b.key.as_bytes());
+            add(&mut h, b.name.as_bytes());
+            if let Ok(json) = serde_json::to_vec(&b.style.features) {
+                add(&mut h, &json);
+            }
+        }
+        if let Ok(json) = serde_json::to_vec(&self.world.features) {
+            add(&mut h, &json);
+        }
+        for s in &self.world.schematics {
+            add(&mut h, s.def.key.as_bytes());
+            add(&mut h, s.def.label().as_bytes());
+        }
+        for t in &self.world.textures {
+            add(&mut h, t.def.name.as_bytes());
+            add(&mut h, &t.def.color);
+            add(&mut h, t.def.base.as_bytes());
+        }
+        h
     }
 
     /// Drop the preview texture (called when the editor tab is hidden or the world changes) and
@@ -330,8 +392,7 @@ impl Editor {
         self.world.biome = s.biome;
         self.world.tree = s.tree;
         self.world.structures = s.structures;
-        self.dirty = true;
-        self.preview_dirty = true;
+        self.mark_dirty();
     }
 
     fn push_undo(&mut self) {
@@ -616,8 +677,7 @@ impl Editor {
             z,
             offset: self.structure_offset,
         });
-        self.dirty = true;
-        self.preview_dirty = true;
+        self.mark_dirty();
     }
 
     /// Import a schematic as a tree (`kind = "tree"`) or structure (`kind = "structure"`).
@@ -668,8 +728,7 @@ impl Editor {
         self.world
             .schematics
             .push(world::SchematicEntry { def, bp });
-        self.dirty = true;
-        self.preview_dirty = true;
+        self.mark_dirty();
         Ok(key)
     }
 
@@ -707,8 +766,7 @@ impl Editor {
                 last_dab: now,
                 flatten_target: ft,
             });
-            self.dirty = true;
-            self.preview_dirty = true;
+            self.mark_dirty();
             return;
         };
         let (mut lx, mut lz, ft, last_dab) = (s.last.x, s.last.y, s.flatten_target, s.last_dab);
@@ -741,8 +799,7 @@ impl Editor {
             }
         }
         if did {
-            self.dirty = true;
-            self.preview_dirty = true;
+            self.mark_dirty();
         }
     }
 }
@@ -934,15 +991,7 @@ impl MernaApp {
     /// created on demand, and the biome window is shown over it.
     pub fn open_biome_workshop(&mut self, ctx: &egui::Context) {
         if self.editor.is_none() {
-            let w = WorldMap::new_flat(
-                "biome_workshop",
-                "Biome workshop",
-                128,
-                128,
-                64,
-                0,
-                0,
-            );
+            let w = WorldMap::new_flat("biome_workshop", "Biome workshop", 128, 128, 64, 0, 0);
             self.editor = Some(Editor::from_world(w, None));
         }
         self.mode = Mode::Editor;
@@ -2318,8 +2367,7 @@ fn editor_tools_ui(ui: &mut egui::Ui, ed: &mut Editor, _actions: &mut Vec<Act>) 
                         .clicked()
                     {
                         ed.world.structures.clear();
-                        ed.dirty = true;
-                        ed.preview_dirty = true;
+                        ed.mark_dirty();
                     }
                 });
                 ui.label(
@@ -2512,8 +2560,7 @@ fn add_biome(ed: &mut Editor) -> Result<usize, String> {
     });
     let idx = ed.world.biomes.len() - 1;
     ed.biome = idx;
-    ed.dirty = true;
-    ed.preview_dirty = true;
+    ed.mark_dirty();
     Ok(idx)
 }
 
@@ -2540,8 +2587,7 @@ fn duplicate_biome(ed: &mut Editor, sel: usize) -> Result<usize, String> {
     });
     let idx = ed.world.biomes.len() - 1;
     ed.biome = idx;
-    ed.dirty = true;
-    ed.preview_dirty = true;
+    ed.mark_dirty();
     Ok(idx)
 }
 
@@ -2584,8 +2630,7 @@ fn remove_biome(ed: &mut Editor, sel: usize) -> bool {
         }
     }
     ed.biome = ed.biome.min(ed.world.biomes.len() - 1);
-    ed.dirty = true;
-    ed.preview_dirty = true;
+    ed.mark_dirty();
     true
 }
 
@@ -2678,7 +2723,7 @@ fn biome_window(ctx: &egui::Context, ed: &mut Editor) {
                 if ui
                     .button("Save datapack")
                     .on_hover_text(
-                        "Write a Minecraft Java 1.18.2 datapack (pack.mcmeta, data/, README.txt) that generates with these biomes, colours and patch/tree features",
+                        "Write a Minecraft Java 1.18.2 datapack (pack.mcmeta, data/, README.txt) that generates with these biomes, colours and patch/tree features; custom block textures go into resourcepack/ and the painted water level and surface materials shape each dimension's noise settings",
                     )
                     .clicked()
                 {
@@ -2741,16 +2786,25 @@ fn save_map_scene_from_biome(ed: &mut Editor) {
 }
 
 /// Write the biome definitions as a Minecraft Java 1.18.2 datapack into a folder the user picks.
+/// Custom textures go into `resourcepack/` and the painted rasters feed per-dimension noise
+/// settings (sea level + surface material rules).
 fn save_datapack_from_biome(ed: &mut Editor) {
     let start = ed.saved_dir.clone().or_else(|| ed.world.source_dir.clone());
     let Some(dir) = pick_folder(
-        "Choose an empty folder for the biome datapack (pack.mcmeta, data/, README.txt)",
+        "Choose an empty folder for the biome datapack (pack.mcmeta, data/, resourcepack/, README.txt)",
         start,
     ) else {
         return;
     };
     let meta = ed.world.to_scene_meta();
-    match merna_core::write_datapack(&dir, &meta) {
+    let pixels = ed.world.texture_pixels();
+    let fidelity = ed.world.fidelity();
+    let opts = merna_core::DatapackOptions {
+        scene_dir: ed.world.source_dir.as_deref(),
+        pixels: Some(&pixels),
+        fidelity: Some(&fidelity),
+    };
+    match merna_core::write_datapack_with(&dir, &meta, &opts) {
         Ok(report) => {
             let mut msg = format!(
                 "Wrote datapack to {}: {} biome(s), {} feature(s), {} dimension(s)",
@@ -2759,6 +2813,18 @@ fn save_datapack_from_biome(ed: &mut Editor) {
                 report.features,
                 report.dimensions
             );
+            if report.fidelity_dimensions > 0 {
+                msg.push_str(&format!(
+                    ", {} with painted fidelity",
+                    report.fidelity_dimensions
+                ));
+            }
+            if report.resource_pack > 0 {
+                msg.push_str(&format!(
+                    ", {} texture(s) in resourcepack/",
+                    report.resource_pack
+                ));
+            }
             if !report.skipped.is_empty() {
                 msg.push_str(&format!(
                     ", {} skipped (see README.txt)",
@@ -2792,13 +2858,8 @@ fn biome_editor(ui: &mut egui::Ui, ctx: &egui::Context, ed: &mut Editor) {
         egui::CollapsingHeader::new("3D generation preview")
             .default_open(true)
             .show(ui, |ui| {
-                ed.biome_preview.ui(
-                    ui,
-                    ctx,
-                    &ed.world,
-                    &style,
-                    ed.pack.as_ref(),
-                );
+                ed.biome_preview
+                    .ui(ui, ctx, &ed.world, &style, ed.pack.as_ref());
             });
     }
 
@@ -3119,12 +3180,12 @@ fn biome_editor(ui: &mut egui::Ui, ctx: &egui::Context, ed: &mut Editor) {
         }
     }
     if do_identity {
-        ed.dirty = true;
-        ed.preview_dirty = true;
+        ed.mark_dirty();
     }
     if do_ground {
         let mix = ed.world.biomes[sel].style.ground.clone();
         let n = ed.world.apply_ground_mix(sel, &mix);
+        ed.mark_dirty();
         let name = ed.world.biomes[sel].name.clone();
         ed.status = Some((
             format!("Ground mix applied to {n} columns of {name}."),
@@ -3138,6 +3199,7 @@ fn biome_editor(ui: &mut egui::Ui, ctx: &egui::Context, ed: &mut Editor) {
         let n = ed
             .world
             .scatter_biome_trees(sel, st.trees, st.small_trees, 4, density);
+        ed.mark_dirty();
         let msg = if st.trees == 0 && st.small_trees == 0 {
             format!("No tree density set for {name}.")
         } else {
@@ -3192,8 +3254,7 @@ fn biome_editor(ui: &mut egui::Ui, ctx: &egui::Context, ed: &mut Editor) {
         do_features = true;
     }
     if do_features {
-        ed.dirty = true;
-        ed.preview_dirty = true;
+        ed.mark_dirty();
     }
 }
 

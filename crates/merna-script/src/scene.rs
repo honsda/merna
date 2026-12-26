@@ -6,7 +6,7 @@
 
 use merna_core::meta::{BiomeDef, SceneMeta};
 use merna_core::palette::{Palette, DEFAULT_MATERIAL_NAMES};
-use merna_core::png::{write_gray_png, RowReader};
+use merna_core::png::{write_gray_png, write_rgba_png, RowReader};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -176,6 +176,7 @@ impl Scene {
             // A cleared tree layer must not leave the previous painting behind.
             let _ = fs::remove_file(&trees);
         }
+        self.write_textures(dir)?;
         // Keep the height summary honest after the script moved things around.
         let (mut lo, mut hi) = (i32::MAX, i32::MIN);
         for &v in &self.height {
@@ -199,6 +200,48 @@ impl Scene {
         fs::write(dir.join("meta.json"), text)
             .map_err(|e| format!("scene: cannot write meta.json: {e}"))?;
         self.dir = Some(dir.to_path_buf());
+        Ok(())
+    }
+
+    /// Keep the scene self-contained for custom block textures: a texture with no usable PNG
+    /// gets a solid 16x16 PNG from its colour, and a PNG stored elsewhere is copied into
+    /// `textures/`. Both end up referenced relative to the scene folder.
+    fn write_textures(&mut self, dir: &Path) -> Result<(), String> {
+        if self.meta.textures.is_empty() {
+            return Ok(());
+        }
+        let tex_dir = dir.join("textures");
+        fs::create_dir_all(&tex_dir)
+            .map_err(|e| format!("scene: cannot create {}: {e}", tex_dir.display()))?;
+        for tex in &mut self.meta.textures {
+            let name = tex.name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let rel = format!("textures/{}.png", texture_slug(name));
+            let target = dir.join(&rel);
+            if let Some(src) = texture_source(dir, &tex.file) {
+                if src.is_file() {
+                    if src != target {
+                        fs::copy(&src, &target).map_err(|e| {
+                            format!(
+                                "scene: cannot copy texture {} to {}: {e}",
+                                src.display(),
+                                target.display()
+                            )
+                        })?;
+                        tex.file = rel;
+                    }
+                    continue;
+                }
+            }
+            let mut pixels = Vec::with_capacity(16 * 16 * 4);
+            for _ in 0..16 * 16 {
+                pixels.extend_from_slice(&[tex.color[0], tex.color[1], tex.color[2], 255]);
+            }
+            write_rgba_png(&target, 16, 16, &pixels)?;
+            tex.file = rel;
+        }
         Ok(())
     }
 
@@ -279,6 +322,38 @@ pub fn norm(s: &str) -> String {
         .trim_start_matches("minecraft:")
         .to_ascii_lowercase()
         .replace([' ', '-'], "_")
+}
+
+/// Where an existing texture file lives: absolute paths as-is, else relative to the scene dir.
+fn texture_source(dir: &Path, file: &str) -> Option<PathBuf> {
+    let file = file.trim();
+    if file.is_empty() {
+        return None;
+    }
+    let p = Path::new(file);
+    Some(if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        dir.join(p)
+    })
+}
+
+/// File stem for a texture name: lowercase ASCII letters, digits, underscores and dashes only.
+fn texture_slug(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+        } else if !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    let out = out.trim_matches('_').to_string();
+    if out.is_empty() {
+        "texture".into()
+    } else {
+        out
+    }
 }
 
 /// Block names differ by an optional `_block` suffix (`sand` / `sand_block`, `snow` / `snow_block`).

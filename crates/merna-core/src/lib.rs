@@ -33,6 +33,7 @@
 pub mod chunk;
 pub mod datapack;
 pub mod feature;
+pub mod fidelity;
 pub mod job;
 pub mod level;
 pub mod meta;
@@ -40,6 +41,7 @@ pub mod nbt;
 pub mod palette;
 pub mod png;
 pub mod region;
+pub mod resourcepack;
 pub mod schem;
 pub mod terrain;
 pub mod tree;
@@ -48,10 +50,12 @@ pub mod version;
 
 use std::fmt;
 
-pub use datapack::{write_datapack, DatapackReport};
+pub use datapack::{write_datapack, write_datapack_with, DatapackOptions, DatapackReport};
+pub use fidelity::{BiomeFidelity, ColumnSample, Fidelity};
 pub use job::{export, region_path, CancelToken, ExportOptions, ExportReport, Progress};
 pub use meta::{PaletteDef, SceneMeta};
 pub use palette::Palette;
+pub use resourcepack::{write_resource_pack, ResourcePackReport};
 pub use terrain::known_biomes;
 pub use verify::{verify, VerifyOptions, VerifyReport};
 pub use version::{McVersion, DEFAULT_MCV, MC_VERSIONS};

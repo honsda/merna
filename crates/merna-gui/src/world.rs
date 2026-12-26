@@ -5,9 +5,7 @@
 //! directory (four grayscale PNGs + `meta.json`) that `merna-core` can export or verify.
 
 use merna_core::feature::{builtin_features, FeatureDef};
-use merna_core::meta::{
-    BiomeDef, BiomeStyle, GroundMix, SchematicDef, StructureDef, TextureDef,
-};
+use merna_core::meta::{BiomeDef, BiomeStyle, GroundMix, SchematicDef, StructureDef, TextureDef};
 use merna_core::png::{read_rgba_png, write_gray_png, write_rgba_png, RowReader};
 use merna_core::schem::{self, Blueprint};
 use merna_core::tree::TreeStyle;
@@ -616,6 +614,45 @@ impl WorldMap {
         }
     }
 
+    /// Painted-map summary (sea level and per-biome surface materials) used to give the generated
+    /// datapack dimension closer surface rules and water level.
+    pub fn fidelity(&self) -> merna_core::Fidelity {
+        let meta = self.to_scene_meta();
+        let palette = match merna_core::Palette::from_meta(&meta) {
+            Ok(p) => p,
+            Err(_) => {
+                return merna_core::Fidelity {
+                    sea_level: 63,
+                    biomes: Default::default(),
+                }
+            }
+        };
+        let width = self.width;
+        merna_core::fidelity::sample_fidelity(&meta, &palette, width, self.height, |x, z| {
+            let i = z as usize * width as usize + x as usize;
+            let h = self.heights[i].round() as i32;
+            let w = self.water[i];
+            merna_core::ColumnSample {
+                mat: self.mat[i],
+                biome: self.biome[i],
+                height: h,
+                water: if w > self.heights[i] + 0.5 {
+                    Some(w.round() as i32)
+                } else {
+                    None
+                },
+            }
+        })
+    }
+
+    /// Painted custom-block pixels keyed by lowercase block name, for the resource pack writer.
+    pub fn texture_pixels(&self) -> std::collections::HashMap<String, Vec<u8>> {
+        self.textures
+            .iter()
+            .map(|t| (t.def.name.trim().to_ascii_lowercase(), t.pixels.clone()))
+            .collect()
+    }
+
     /// Write each custom block texture as an RGBA PNG under `dir/textures` and return the
     /// `meta.textures` entries.
     fn write_textures(&self, dir: &Path) -> Result<Vec<serde_json::Value>, String> {
@@ -747,8 +784,12 @@ fn resolve_relative(dir: &Path, rel: &str) -> Result<PathBuf, String> {
     }
     let p = Path::new(rel);
     if p.is_absolute()
-        || p.components()
-            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::Prefix(_)))
+        || p.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::Prefix(_)
+            )
+        })
     {
         return Err(format!("relative path {rel:?} escapes the scene folder"));
     }
@@ -1449,8 +1490,7 @@ mod tests {
         let png = dir.join("textures/mossy_rock.png");
         assert!(png.is_file(), "texture PNG should be written");
         let meta: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.join("meta.json")).unwrap())
-                .unwrap();
+            serde_json::from_str(&std::fs::read_to_string(dir.join("meta.json")).unwrap()).unwrap();
         assert_eq!(meta["textures"][0]["name"], "mossy_rock");
         assert_eq!(meta["textures"][0]["file"], "textures/mossy_rock.png");
         assert_eq!(meta["textures"][0]["base"], "minecraft:moss_block");
@@ -1461,7 +1501,10 @@ mod tests {
         assert_eq!(t.def.name, "mossy_rock");
         assert_eq!(t.def.base, "minecraft:moss_block");
         assert_eq!(t.def.file, "textures/mossy_rock.png");
-        assert_eq!(t.pixels, w.textures[0].pixels, "pixels must survive the roundtrip");
+        assert_eq!(
+            t.pixels, w.textures[0].pixels,
+            "pixels must survive the roundtrip"
+        );
         assert_eq!(t.def.color, w.textures[0].def.color);
         assert_eq!(back.custom_color("custom:mossy_rock"), Some(t.color_f32()));
 
