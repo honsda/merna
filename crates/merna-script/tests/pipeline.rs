@@ -379,7 +379,11 @@ fn relative_script_path_resolves_outputs_once_against_the_script_folder() {
     // `merna script run examples/coast.rhai` passes a relative script path. Paths inside the
     // script resolve against the script folder when the pipeline is built, and must not be joined
     // with that folder a second time when the pipeline is executed (`run_file`, then `run(base)`).
-    let dir = scratch("relative-path");
+    // Keep the scratch folder on the same drive as the workspace: the test needs a relative path
+    // from the current directory, and Windows CI checks out on D: while the temp dir is on C:.
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("relative-path");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
     let script_dir = dir.join("scripts");
     fs::create_dir_all(&script_dir).unwrap();
     let script = script_dir.join("demo.rhai");
