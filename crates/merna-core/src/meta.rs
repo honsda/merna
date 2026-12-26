@@ -120,6 +120,9 @@ impl BiomeStyle {
         s.fog = v.fog;
         s.sky = v.sky;
         s.features = Vec::new();
+        if let Some(g) = GroundMix::for_vanilla_key(v.key) {
+            s.ground = g;
+        }
         s
     }
 
@@ -230,53 +233,98 @@ impl BiomeStyle {
 }
 
 impl GroundMix {
+    /// Ground for a vanilla 1.18.2 biome key, or `None` when the generic heuristic already fits.
+    ///
+    /// This is the block you actually see on top: vanilla's surface rule (in the
+    /// `minecraft:overworld` noise settings) plus the biome's own features. Snowy biomes keep a
+    /// snow layer in vanilla, so their visible surface is snow even though the surface rule
+    /// places grass underneath. Podzol only appears in old-growth taiga (surface rule) and
+    /// bamboo jungle (the bamboo feature); nowhere else in the overworld.
+    fn for_vanilla_key(k: &str) -> Option<GroundMix> {
+        let b = |name: &str, weight: u8| GroundBlock {
+            name: name.into(),
+            weight,
+        };
+        let blocks: Vec<GroundBlock> = match k {
+            // Barren dimensions and the void have no real surface.
+            "the_void" => vec![b("STONE", 100)],
+            // Sand: desert and beaches are sand over sandstone; no gravel.
+            "desert" => vec![b("SAND", 100)],
+            "beach" => vec![b("SAND", 100)],
+            "snowy_beach" => vec![b("SAND", 80), b("DEEP_SNOW", 20)],
+            // Snow and ice.
+            "snowy_plains" => vec![b("DEEP_SNOW", 100)],
+            "snowy_taiga" => vec![b("DEEP_SNOW", 85), b("GRASS", 15)],
+            "ice_spikes" => vec![b("DEEP_SNOW", 100)],
+            "grove" => vec![b("DEEP_SNOW", 80), b("STONE", 20)],
+            "snowy_slopes" => vec![b("DEEP_SNOW", 65), b("STONE", 35)],
+            "frozen_peaks" => vec![b("DEEP_SNOW", 85), b("STONE", 15)],
+            "jagged_peaks" => vec![b("DEEP_SNOW", 55), b("STONE", 45)],
+            "frozen_ocean" | "deep_frozen_ocean" => vec![b("DEEP_SNOW", 70), b("STONE", 30)],
+            // Stone.
+            "dripstone_caves" => vec![b("STONE", 100)],
+            "stony_peaks" => vec![b("STONE", 90), b("GRAVEL", 10)],
+            "stony_shore" => vec![b("STONE", 70), b("GRAVEL", 30)],
+            // Windswept hills expose stone and gravel through a grassy cover.
+            "windswept_hills" => vec![b("GRASS", 55), b("STONE", 45)],
+            "windswept_gravelly_hills" => vec![b("GRASS", 50), b("GRAVEL", 30), b("STONE", 20)],
+            "windswept_savanna" => vec![b("GRASS", 70), b("STONE", 30)],
+            // Badlands are red sand over terracotta; wooded badlands keep a grass cover.
+            "badlands" | "eroded_badlands" => {
+                vec![b("RED_SAND", 50), b("MESA", 35), b("GRAVEL", 15)]
+            }
+            "wooded_badlands" => vec![b("GRASS", 55), b("RED_SAND", 25), b("MESA", 20)],
+            // Podzol appears only here (surface rule) and in bamboo jungle (the bamboo feature).
+            "old_growth_pine_taiga" | "old_growth_spruce_taiga" => {
+                vec![b("GRASS", 68), b("PODZOL", 32)]
+            }
+            "bamboo_jungle" => vec![b("GRASS", 88), b("PODZOL", 12)],
+            _ => return None,
+        };
+        Some(GroundMix {
+            mode: GroundMode::Smooth,
+            scale: 6,
+            blocks,
+        })
+    }
+
+    /// Generic ground for a biome key (used for user-made biomes and as the vanilla fallback).
     fn for_key(k: &str, barren: bool) -> GroundMix {
         let blocks: Vec<GroundBlock> = if barren {
             vec![GroundBlock {
                 name: "STONE".into(),
                 weight: 100,
             }]
-        } else if k.contains("snow") || k.contains("frozen") {
-            vec![
-                GroundBlock {
-                    name: "DEEP_SNOW".into(),
-                    weight: 72,
-                },
-                GroundBlock {
-                    name: "STONE".into(),
-                    weight: 28,
-                },
-            ]
+        } else if k.contains("snow") || k.contains("frozen") || k.contains("ice") {
+            vec![GroundBlock {
+                name: "DEEP_SNOW".into(),
+                weight: 100,
+            }]
         } else if k.contains("badlands") || k.contains("mesa") {
             vec![
                 GroundBlock {
-                    name: "MESA".into(),
-                    weight: 60,
-                },
-                GroundBlock {
                     name: "RED_SAND".into(),
-                    weight: 30,
+                    weight: 55,
+                },
+                GroundBlock {
+                    name: "MESA".into(),
+                    weight: 35,
                 },
                 GroundBlock {
                     name: "GRAVEL".into(),
                     weight: 10,
                 },
             ]
-        } else if k.contains("desert") || k.contains("beach") {
-            vec![
-                GroundBlock {
-                    name: "SAND".into(),
-                    weight: 75,
-                },
-                GroundBlock {
-                    name: "GRAVEL".into(),
-                    weight: 15,
-                },
-                GroundBlock {
-                    name: "DESERT".into(),
-                    weight: 10,
-                },
-            ]
+        } else if k.contains("desert") {
+            vec![GroundBlock {
+                name: "SAND".into(),
+                weight: 100,
+            }]
+        } else if k.contains("beach") || k.contains("shore") {
+            vec![GroundBlock {
+                name: "SAND".into(),
+                weight: 100,
+            }]
         } else if k.contains("ocean") || k.contains("river") {
             vec![
                 GroundBlock {
@@ -304,20 +352,17 @@ impl GroundMix {
                 },
             ]
         } else if k.contains("hills") {
-            // Windswept hills/forest keep a grass surface with gravel patches.
             vec![
                 GroundBlock {
                     name: "GRASS".into(),
-                    weight: 72,
+                    weight: 55,
                 },
                 GroundBlock {
-                    name: "GRAVEL".into(),
-                    weight: 28,
+                    name: "STONE".into(),
+                    weight: 45,
                 },
             ]
         } else if k.contains("bamboo") {
-            // Vanilla only generates podzol in bamboo jungle: the bamboo feature drops it with a
-            // 20% chance, so the surface is mostly grass with scattered podzol.
             vec![
                 GroundBlock {
                     name: "GRASS".into(),
@@ -611,6 +656,7 @@ impl SceneMeta {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vanilla::vanilla_biomes;
 
     fn weights(key: &str) -> Vec<(String, u8)> {
         BiomeStyle::for_key(key)
@@ -625,31 +671,112 @@ mod tests {
         weights(key).iter().any(|(n, w)| n == block && *w > 0)
     }
 
+    fn only(key: &str, block: &str) -> bool {
+        let w = weights(key);
+        w.len() == 1 && w[0].0 == block && w[0].1 > 0
+    }
+
+    /// Podzol is a vanilla surface block only in old-growth taiga (the surface rule) and bamboo
+    /// jungle (the bamboo feature). Every other biome must be podzol-free.
     #[test]
-    fn vanilla_biomes_do_not_get_podzol_or_stone_speckles() {
-        // Vanilla overworld surfaces are grass over dirt; podzol only generates in bamboo jungle
-        // (the bamboo feature) and stone only on stony/gravelly peaks.
+    fn only_vanilla_podzol_biomes_have_podzol() {
+        let expected = [
+            "old_growth_pine_taiga",
+            "old_growth_spruce_taiga",
+            "bamboo_jungle",
+        ];
+        for v in vanilla_biomes() {
+            let wants = expected.contains(&v.key);
+            assert_eq!(
+                has(v.key, "PODZOL"),
+                wants,
+                "{} podzol: {:?}",
+                v.key,
+                weights(v.key)
+            );
+        }
+    }
+
+    /// Grass-biome surfaces are grass over dirt; no stray stone or gravel.
+    #[test]
+    fn grassy_vanilla_biomes_are_plain_grass() {
         for key in [
             "plains",
             "sunflower_plains",
             "forest",
+            "flower_forest",
             "birch_forest",
+            "dark_forest",
+            "old_growth_birch_forest",
             "taiga",
-            "jungle",
             "savanna",
+            "savanna_plateau",
+            "jungle",
+            "sparse_jungle",
             "meadow",
             "swamp",
+            "windswept_forest",
+            "mushroom_fields",
         ] {
-            assert!(!has(key, "PODZOL"), "{key} must not have podzol");
-            assert!(!has(key, "STONE"), "{key} must not have surface stone");
-            assert_eq!(weights(key), vec![("GRASS".to_string(), 100)], "{key}");
+            assert!(
+                only(key, "GRASS"),
+                "{key} should be plain grass: {:?}",
+                weights(key)
+            );
         }
-        assert!(has("bamboo_jungle", "PODZOL"), "bamboo jungle drops podzol");
-        assert!(!has("bamboo_jungle", "STONE"));
-        assert!(has("stony_peaks", "STONE"));
-        assert!(has("stony_shore", "GRAVEL"));
-        assert!(has("windswept_hills", "GRAVEL"));
-        assert!(!has("windswept_hills", "STONE"));
+    }
+
+    /// Sandy biomes are sand; no gravel or stone.
+    #[test]
+    fn sandy_vanilla_biomes_are_sand() {
+        for key in ["desert", "beach"] {
+            assert!(only(key, "SAND"), "{key}: {:?}", weights(key));
+        }
+        assert!(has("snowy_beach", "SAND"), "snowy beach is sand under snow");
+    }
+
+    /// Snowy biomes show snow; they must not sprinkle stone across a flat surface.
+    #[test]
+    fn snowy_vanilla_biomes_are_snowy() {
+        for key in [
+            "snowy_plains",
+            "snowy_taiga",
+            "ice_spikes",
+            "grove",
+            "snowy_slopes",
+            "frozen_peaks",
+            "jagged_peaks",
+        ] {
+            assert!(
+                has(key, "DEEP_SNOW"),
+                "{key} must be snowy: {:?}",
+                weights(key)
+            );
+        }
+        assert!(only("ice_spikes", "DEEP_SNOW"));
+        assert!(only("snowy_plains", "DEEP_SNOW"));
+    }
+
+    /// Badlands are red sand and terracotta; wooded badlands keep a grass cover.
+    #[test]
+    fn badlands_vanilla_ground() {
+        for key in ["badlands", "eroded_badlands"] {
+            assert!(
+                has(key, "RED_SAND") && has(key, "MESA"),
+                "{key}: {:?}",
+                weights(key)
+            );
+        }
+        assert!(has("wooded_badlands", "GRASS"), "wooded badlands is grassy");
+    }
+
+    /// Stone biomes are stone and gravel, never grass.
+    #[test]
+    fn stony_vanilla_biomes_are_stone() {
+        for key in ["stony_peaks", "stony_shore"] {
+            assert!(has(key, "STONE"), "{key}: {:?}", weights(key));
+            assert!(!has(key, "GRASS"), "{key} should not be grassy");
+        }
     }
 
     #[test]
