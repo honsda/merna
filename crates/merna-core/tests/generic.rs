@@ -622,3 +622,109 @@ fn baked_features_export_sink_and_verify() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn custom_texture_block_exports_as_its_base() {
+    use merna_core::nbt;
+    use merna_core::region::read_region_raw;
+    use merna_core::verify::ChunkView;
+
+    let root = scratch("custom-block");
+    let maps = root.join("maps");
+    make_scene(&maps, "custom", 16, 16);
+    let n = 16 * 16;
+    // Flat dry grass, biome 0 (plains) everywhere.
+    write_png(
+        &maps.join("height.png"),
+        16,
+        16,
+        &vec![(64 + HOFF) as u8; n],
+    );
+    write_png(&maps.join("water.png"), 16, 16, &vec![0u8; n]);
+    write_png(&maps.join("materials.png"), 16, 16, &vec![0u8; n]);
+    write_png(&maps.join("biomes.png"), 16, 16, &vec![0u8; n]);
+
+    // A 16x16 RGBA custom block texture, exactly as the GUI pixel editor writes it.
+    fs::create_dir_all(maps.join("textures")).unwrap();
+    {
+        let file = fs::File::create(maps.join("textures/mossy_rock.png")).unwrap();
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), 16, 16);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().unwrap();
+        let px: Vec<u8> = [90u8, 120, 70, 255]
+            .iter()
+            .copied()
+            .cycle()
+            .take(16 * 16 * 4)
+            .collect();
+        writer.write_image_data(&px).unwrap();
+    }
+
+    let mut meta: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(maps.join("meta.json")).unwrap()).unwrap();
+    meta["textures"] = serde_json::json!([
+        {"name": "mossy_rock", "file": "textures/mossy_rock.png", "color": [90, 120, 70], "base": "minecraft:moss_block"}
+    ]);
+    meta["features"] = serde_json::json!([
+        {
+            "id": "rocks",
+            "label": "Rocks",
+            "kind": "patch",
+            "blocks": [{"name": "custom:mossy_rock", "weight": 100}],
+            "density": 100,
+            "spacing": 1,
+            "weight": 100,
+            "surfaces": ["grass"]
+        }
+    ]);
+    meta["biomes"][0]["style"] = serde_json::json!({"features": [{"feature": "rocks"}]});
+    fs::write(
+        maps.join("meta.json"),
+        serde_json::to_string_pretty(&meta).unwrap(),
+    )
+    .unwrap();
+
+    let out = root.join("world");
+    export(&ExportOptions::new(&maps, &out), None, None).unwrap();
+    check_world(&maps, &out);
+
+    // The chunk palette must carry the base block state, never `custom:`.
+    let mut dec = libdeflater::Decompressor::new();
+    let mut placed = 0usize;
+    for raw in read_region_raw(&out.join("region/r.0.0.mca")).unwrap() {
+        let mut cap = 64 * 1024usize;
+        let bytes = loop {
+            let mut buf = vec![0u8; cap];
+            match dec.zlib_decompress(&raw.payload, &mut buf) {
+                Ok(len) => {
+                    buf.truncate(len);
+                    break buf;
+                }
+                Err(libdeflater::DecompressionError::InsufficientSpace) if cap < 64 << 20 => {
+                    cap *= 2
+                }
+                Err(e) => panic!("zlib: {e}"),
+            }
+        };
+        let cv = ChunkView::from_nbt(&nbt::read_compound(&bytes).unwrap()).unwrap();
+        for z in 0..16i32 {
+            for x in 0..16i32 {
+                assert_ne!(
+                    cv.block(x, 65, z),
+                    "custom:mossy_rock",
+                    "a custom block id must not reach the world"
+                );
+                if cv.block(x, 65, z) == "minecraft:moss_block" {
+                    placed += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        placed > 100,
+        "expected the custom patch across the surface, got {placed}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

@@ -631,6 +631,10 @@ mod tests {
         let meadow = dir.join("data/mypack/worldgen/biome/meadow.json");
         assert!(plains.is_file(), "vanilla-key biome path");
         assert!(meadow.is_file(), "custom namespace biome path");
+        assert!(
+            dir.join("data/merna/dimension/minecraft_plains.json").is_file(),
+            "a bare biome key still gets a dimension under merna:"
+        );
         assert!(dir.join("pack.mcmeta").is_file());
         assert!(dir.join("README.txt").is_file());
 
@@ -709,6 +713,18 @@ mod tests {
         let report = write_datapack(&dir, &m).unwrap();
         assert_eq!(report.biomes, 2);
         assert!(report.skipped.iter().any(|s| s.contains("no usable key")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn datapack_paths_match_written_files() {
+        let dir = std::env::temp_dir().join(format!("merna-datapack-paths-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let m = meta();
+        write_datapack(&dir, &m).unwrap();
+        for p in datapack_paths(&dir, &m) {
+            assert!(p.is_file(), "listed but missing: {}", p.display());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
