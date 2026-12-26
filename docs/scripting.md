@@ -178,8 +178,9 @@ Two more things worth knowing:
 
 * the generated file uses absolute paths, so it runs from any working directory;
 * **do not link WorldPainter's jars into merna.** WorldPainter is GPLv3; the emitter reproduces the
-  *call surface* from public documentation and source inspection, which keeps merna MIT. Copying
-  their Java or shipping their jars would relicense the whole project.
+  *call surface* from public documentation and source inspection only, so merna's own code stays
+  independent of it. Copying their Java or shipping their jars would bring their code and license
+  into the project.
 
 ## From Rust
 

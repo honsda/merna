@@ -522,13 +522,26 @@ extrapolations. What needs no extrapolation is memory: tens of megabytes against
 
 ## Licensing
 
-merna is released under the **MIT License**. See [`LICENSE`](LICENSE) for the full text. Every crate
-in the workspace (`merna-core`, `merna-build`, `merna-script`, `merna-cli`, `merna-gui`) declares
-`license = "MIT"`.
+merna is **source-available** under the **GNU Affero General Public License, version 3 only**
+(`AGPL-3.0-only`) plus the **Commons Clause License Condition v1.0**. See [`LICENSE`](LICENSE) for
+the full text; every crate in the workspace (`merna-core`, `merna-build`, `merna-script`,
+`merna-cli`, `merna-gui`) points at it with `license-file = "../../LICENSE"`.
 
-You are free to use, modify and redistribute merna, including in commercial and closed-source
-projects, provided the copyright notice and permission notice are retained. The software is provided
-"as is", without warranty of any kind.
+What that means in practice:
+
+* **Free to use, modify and share** for everything except selling merna — personal projects,
+  modpacks, servers, schools and studios included. The software is provided "as is", without
+  warranty of any kind.
+* **No reselling.** You may not sell merna, a modified version, or a service whose value comes
+  mostly from merna (such as paid hosting of `merna serve`).
+* **Forks stay open.** If you distribute a modified version, or let other people use one over a
+  network, you must publish its source under the same license.
+* **Commercial licenses** for resale, paid hosting or embedding in a commercial product are
+  available from the copyright holder on request.
+* **Forks should rebrand.** The merna name and logo identify the original project; modified
+  versions should use their own name.
+* Copies distributed before this license took effect were released under the MIT License; that
+  grant is not revoked for those copies.
 
 **Third-party attribution.** WorldPainter (<https://github.com/Captain-Chaos/WorldPainter>, GPL-3.0)
 was used as a **reference implementation for comparison only** — analyzed at commit `8e3329a`,
