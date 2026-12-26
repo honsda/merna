@@ -52,7 +52,13 @@ pub const B_BIRCH_LOG: u16 = 22;
 pub const B_BIRCH_LEAVES: u16 = 23;
 pub const B_SPRUCE_LOG: u16 = 24;
 pub const B_SPRUCE_LEAVES: u16 = 25;
-pub const BLOCK_COUNT: usize = 26;
+// Cave blocks: written by the cave carver and by underground-biome surface decoration.
+pub const B_CAVE_AIR: u16 = 26;
+pub const B_LAVA: u16 = 27;
+pub const B_MOSS_BLOCK: u16 = 28;
+pub const B_SCULK: u16 = 29;
+pub const B_DRIPSTONE_BLOCK: u16 = 30;
+pub const BLOCK_COUNT: usize = 31;
 /// Tree blocks accepted by `verify` above the terrain surface.
 pub const TREE_BLOCKS: [u16; 6] = [
     B_OAK_LOG,
@@ -105,6 +111,11 @@ pub const BLOCKS: [(&str, &[(&str, &str)]); BLOCK_COUNT] = [
         "minecraft:spruce_leaves",
         &[("distance", "1"), ("persistent", "true")],
     ),
+    ("minecraft:cave_air", &[]),
+    ("minecraft:lava", &[("level", "0")]),
+    ("minecraft:moss_block", &[]),
+    ("minecraft:sculk", &[]),
+    ("minecraft:dripstone_block", &[]),
 ];
 
 /// Look up a global block id by its resource name (used by `verify`).
@@ -121,6 +132,37 @@ pub fn block_name(id: u16) -> &'static str {
         .get(id as usize)
         .map(|(n, _)| *n)
         .unwrap_or("minecraft:stone")
+}
+
+/// Resolve an underground-biome floor material. Accepts the scene terrain keys used elsewhere
+/// (`MOSS_BLOCK`, `DRIPSTONE_BLOCK`, `SCULK`, ...) and full `minecraft:` block names.
+pub fn cave_surface_id(name: &str) -> Option<u16> {
+    let raw = name.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let bare = raw
+        .strip_prefix("minecraft:")
+        .unwrap_or(raw)
+        .to_ascii_lowercase();
+    let id = match bare.as_str() {
+        "grass" | "grass_block" => B_GRASS_BLOCK,
+        "podzol" => B_PODZOL,
+        "stone" => B_STONE,
+        "deepslate" => B_DEEPSLATE,
+        "dirt" => B_DIRT,
+        "sand" => B_SAND,
+        "gravel" => B_GRAVEL,
+        "mud" => B_MUD,
+        "snow" | "snow_block" => B_SNOW_BLOCK,
+        "red_sand" => B_RED_SAND,
+        "moss" | "moss_block" => B_MOSS_BLOCK,
+        "sculk" => B_SCULK,
+        "dripstone" | "dripstone_block" => B_DRIPSTONE_BLOCK,
+        "water" => B_WATER,
+        _ => return block_id_by_name(&format!("minecraft:{bare}")),
+    };
+    Some(id)
 }
 
 /// Terrain material indices as produced by the scene builder (`materials.png`).
@@ -518,6 +560,15 @@ pub struct BiomeEntry {
     /// Full resource name: `minecraft:<key>` for bare keys, the key itself when it carries a
     /// namespace (`mypack:meadow`), or a fallback from the numeric id.
     pub name: String,
+    /// When set, this biome is written only into chunk sections inside this Y range; `above` is
+    /// written elsewhere in the same column.
+    pub under: Option<(i32, i32)>,
+    /// Block used for carved cave floors/ceilings in this underground biome.
+    pub floor: Option<u16>,
+    /// Percent of cave surfaces that get `floor`.
+    pub coverage: u8,
+    /// Numeric id written above the underground range (surface biome of the column).
+    pub above: Option<u16>,
 }
 
 /// Numeric biome ids used by the scenes -> resource names (1.18.2 / DataVersion 2860).
@@ -561,7 +612,7 @@ const BIOME_ID_NAMES: &[(u16, &str)] = &[
 
 impl BiomeTable {
     pub fn from_meta(meta: &SceneMeta) -> BiomeTable {
-        let entries = meta
+        let mut entries: Vec<BiomeEntry> = meta
             .biomes
             .iter()
             .map(|b: &BiomeDef| {
@@ -582,10 +633,146 @@ impl BiomeTable {
                     id: b.id,
                     key: b.key.clone(),
                     name,
+                    under: None,
+                    floor: None,
+                    coverage: 0,
+                    above: None,
                 }
             })
             .collect();
+        // Underground placement: resolve each biome's style, Y range, floor block and the surface
+        // biome used above it (its explicit `above` key, else the first surface biome).
+        let meta_under: Vec<Option<crate::meta::UndergroundStyle>> = meta
+            .biomes
+            .iter()
+            .map(|b| b.style.as_ref().map(|s| s.under.clone()))
+            .collect();
+        for (i, u) in meta_under.iter().enumerate() {
+            let Some(u) = u else { continue };
+            if !u.enabled || entries[i].under.is_some() {
+                continue;
+            }
+            let lo = u.min_y.clamp(MIN_Y, MAX_Y - 1);
+            let hi = u.max_y.clamp(lo + 1, MAX_Y);
+            entries[i].under = Some((lo, hi));
+            entries[i].floor = cave_surface_id(&u.floor);
+            entries[i].coverage = u.coverage.min(100);
+        }
+        let first_surface = entries.iter().find(|e| e.under.is_none()).map(|e| e.id);
+        let ids_by_key: Vec<(String, u16)> = meta
+            .biomes
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.key.to_ascii_lowercase(), entries[i].id))
+            .collect();
+        for i in 0..entries.len() {
+            if entries[i].under.is_none() {
+                continue;
+            }
+            let want = meta_under[i]
+                .as_ref()
+                .map(|u| u.above.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let mut above = None;
+            if !want.is_empty() {
+                let bare = want.strip_prefix("minecraft:").unwrap_or(&want);
+                above = ids_by_key.iter().find_map(|(k, id)| {
+                    let kb = k.strip_prefix("minecraft:").unwrap_or(k);
+                    (*id != entries[i].id && (k == &want || kb == bare)).then_some(*id)
+                });
+            }
+            // Never place an underground biome above another one.
+            if above.is_some_and(|id| entries.iter().any(|e| e.id == id && e.under.is_some())) {
+                above = None;
+            }
+            entries[i].above = Some(above.or(first_surface).unwrap_or(entries[i].id));
+        }
         BiomeTable { entries }
+    }
+
+    /// Numeric id written above the surface for a painted biome index (the biome itself for
+    /// surface biomes, its `above` biome for underground ones).
+    pub fn surface_id(&self, index: usize) -> u16 {
+        match self.entries.get(index) {
+            Some(e) => e.above.unwrap_or(e.id),
+            None => 1,
+        }
+    }
+
+    /// `(id, lo, hi, floor, coverage)` for an underground biome index.
+    pub fn under_of(&self, index: usize) -> Option<(u16, i32, i32, u16, u8)> {
+        let e = self.entries.get(index)?;
+        let (lo, hi) = e.under?;
+        Some((e.id, lo, hi, e.floor.unwrap_or(0), e.coverage))
+    }
+
+    /// Y range of an underground biome id, used by verification.
+    pub fn under_range(&self, id: u16) -> Option<(i32, i32)> {
+        self.entries.iter().find(|e| e.id == id)?.under
+    }
+
+    /// Cave floor block and coverage percent for an underground biome id.
+    pub fn under_decoration(&self, id: u16) -> Option<(u16, u8)> {
+        let e = self.entries.iter().find(|e| e.id == id)?;
+        e.under?;
+        Some((e.floor.unwrap_or(0), e.coverage))
+    }
+
+    /// Biome id a section starting at `ymin` gets for a cell whose surface biome is `surface` and
+    /// underground biome is `under` (0 = none).
+    pub fn cell_biome(&self, surface: u16, under: u16, ymin: i32) -> u16 {
+        if under != 0 {
+            if let Some((lo, hi)) = self.under_range(under) {
+                if ymin >= lo && ymin <= hi {
+                    return under;
+                }
+            }
+        }
+        surface
+    }
+
+    /// Majority surface and underground biome ids per 4x4 cell for 16x16 map biome indices.
+    pub fn cells(&self, btmp: &[u8; 256]) -> ([u16; 16], [u16; 16]) {
+        let mut surface = [1u16; 16];
+        let mut under = [0u16; 16];
+        for z4 in 0..4usize {
+            for x4 in 0..4usize {
+                let mut sc = [0u16; 16];
+                let mut uc = [0u16; 16];
+                let mut any_under = false;
+                for dz in 0..4usize {
+                    let base = (z4 * 4 + dz) * 16 + x4 * 4;
+                    for dx in 0..4usize {
+                        let bi = btmp[base + dx] as usize;
+                        sc[dz * 4 + dx] = self.surface_id(bi);
+                        if let Some((id, _, _, _, _)) = self.under_of(bi) {
+                            uc[dz * 4 + dx] = id;
+                            any_under = true;
+                        }
+                    }
+                }
+                let cell = z4 * 4 + x4;
+                surface[cell] = majority_biome_id(&sc);
+                if any_under {
+                    // Cells mixing surface and cave columns keep the cave biome: the cave id is
+                    // only written inside the underground range, so this cannot leak upwards.
+                    let mut best = 0u16;
+                    let mut best_n = 0usize;
+                    for &id in uc.iter() {
+                        if id == 0 {
+                            continue;
+                        }
+                        let n = uc.iter().filter(|&&o| o == id).count();
+                        if n > best_n || (n == best_n && (best == 0 || id < best)) {
+                            best = id;
+                            best_n = n;
+                        }
+                    }
+                    under[cell] = best;
+                }
+            }
+        }
+        (surface, under)
     }
 
     #[inline]
@@ -627,6 +814,10 @@ impl Default for BiomeTable {
                 id: 1,
                 key: "plains".into(),
                 name: "minecraft:plains".into(),
+                under: None,
+                floor: None,
+                coverage: 0,
+                above: None,
             }],
         }
     }
@@ -652,5 +843,47 @@ mod tests {
         assert_eq!(table.name_by_id(501), "mypack:meadow");
         assert_eq!(table.id_by_name("mypack:meadow"), Some(501));
         assert_eq!(table.id_by_name("minecraft:plains"), Some(1));
+    }
+
+    #[test]
+    fn underground_biomes_resolve_range_floor_and_surface() {
+        let meta = SceneMeta::parse(
+            r#"{
+            "id":"cave_test","size":16,"hoff":0,
+            "biomes":[
+                {"key":"plains","id":1,"name":"Plains"},
+                {"key":"lush_caves","id":50,"name":"Lush Caves","style":{"under":{
+                    "enabled":true,"min_y":-64,"max_y":32,
+                    "floor":"MOSS_BLOCK","coverage":65}}},
+                {"key":"dripstone_caves","id":49,"name":"Dripstone Caves","style":{"under":{
+                    "enabled":true,"min_y":-64,"max_y":40,
+                    "floor":"minecraft:dripstone_block","coverage":45,"above":"plains"}}}
+            ]
+        }"#,
+        )
+        .unwrap();
+        let table = BiomeTable::from_meta(&meta);
+        // Both cave biomes resolve their surface biome: the explicit one, else the first surface.
+        assert_eq!(table.surface_id(0), 1);
+        assert_eq!(table.surface_id(1), 1);
+        assert_eq!(table.surface_id(2), 1);
+        assert_eq!(table.under_of(1), Some((50, -64, 32, B_MOSS_BLOCK, 65)));
+        assert_eq!(
+            table.under_of(2),
+            Some((49, -64, 40, B_DRIPSTONE_BLOCK, 45))
+        );
+        assert_eq!(table.under_of(0), None);
+        // Biomes are per 4x4 cell and per section: the section starting at Y 32 is the last
+        // underground one for lush caves, 48 is already the surface biome.
+        assert_eq!(table.cell_biome(1, 50, -16), 50);
+        assert_eq!(table.cell_biome(1, 50, 32), 50);
+        assert_eq!(table.cell_biome(1, 50, 48), 1);
+        assert_eq!(table.cell_biome(1, 0, -16), 1);
+
+        // A painted cave column keeps its surface biome above and its id below.
+        let btmp = [1u8; 256];
+        let (surface, under) = table.cells(&btmp);
+        assert_eq!(surface[0], 1);
+        assert_eq!(under[0], 50);
     }
 }

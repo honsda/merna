@@ -599,6 +599,7 @@ impl MernaApp {
                 maps: opts.maps.clone(),
                 world: opts.out.clone(),
                 reference,
+                seed: opts.seed,
             };
             let mut outcome = Outcome {
                 kind: JobKind::Verify,

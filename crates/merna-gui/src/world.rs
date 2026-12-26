@@ -5,7 +5,9 @@
 //! directory (four grayscale PNGs + `meta.json`) that `merna-core` can export or verify.
 
 use merna_core::feature::{builtin_features, FeatureDef};
-use merna_core::meta::{BiomeDef, BiomeStyle, GroundMix, SchematicDef, StructureDef, TextureDef};
+use merna_core::meta::{
+    BiomeDef, BiomeStyle, CaveSettings, GroundMix, SchematicDef, StructureDef, TextureDef,
+};
 use merna_core::png::{read_rgba_png, write_gray_png, write_rgba_png, RowReader};
 use merna_core::schem::{self, Blueprint};
 use merna_core::tree::TreeStyle;
@@ -189,6 +191,8 @@ pub struct WorldMap {
     pub features: Vec<FeatureDef>,
     /// Custom blocks painted in the pixel editor (16 x 16 RGBA textures).
     pub textures: Vec<TextureEntry>,
+    /// Deterministic cave carving settings (off by default).
+    pub caves: CaveSettings,
     /// Directory the scene was loaded from (used to keep schematic files in place on save).
     pub source_dir: Option<PathBuf>,
 }
@@ -250,6 +254,7 @@ impl WorldMap {
             structures: Vec::new(),
             features: builtin_features(),
             textures: Vec::new(),
+            caves: CaveSettings::default(),
             source_dir: None,
         }
     }
@@ -308,6 +313,7 @@ impl WorldMap {
                     structures: Vec::new(),
                     features: Vec::new(),
                     textures: Vec::new(),
+                    caves: CaveSettings::default(),
                     extra: serde_json::Value::Null,
                 }
             }
@@ -452,6 +458,7 @@ impl WorldMap {
                 meta.features
             },
             textures,
+            caves: meta.caves,
             source_dir: Some(dir.to_path_buf()),
         })
     }
@@ -558,6 +565,7 @@ impl WorldMap {
             "structures": structures,
             "features": features,
             "textures": textures,
+            "caves": self.caves,
         });
         let text = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
         std::fs::write(dir.join("meta.json"), text)
@@ -610,6 +618,7 @@ impl WorldMap {
             structures: self.structures.clone(),
             features: self.features.clone(),
             textures: self.textures.iter().map(|t| t.def.clone()).collect(),
+            caves: self.caves,
             extra: serde_json::Value::Null,
         }
     }

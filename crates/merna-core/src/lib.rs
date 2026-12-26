@@ -30,6 +30,7 @@
 //! println!("{} chunks in {:.1} ms", report.chunks, report.elapsed_ms);
 //! ```
 
+pub mod cave;
 pub mod chunk;
 pub mod datapack;
 pub mod feature;
@@ -54,7 +55,7 @@ use std::fmt;
 pub use datapack::{write_datapack, write_datapack_with, DatapackOptions, DatapackReport};
 pub use fidelity::{BiomeFidelity, ColumnSample, Fidelity};
 pub use job::{export, region_path, CancelToken, ExportOptions, ExportReport, Progress};
-pub use meta::{PaletteDef, SceneMeta};
+pub use meta::{CaveSettings, CaveStyle, PaletteDef, SceneMeta};
 pub use palette::Palette;
 pub use resourcepack::{write_resource_pack, ResourcePackReport};
 pub use terrain::block_name;

@@ -301,8 +301,7 @@ fn body(ui: &mut egui::Ui, ctx: &egui::Context, ed: &mut Editor) {
                     ed.world.textures.remove(idx);
                     ed.dirty = true;
                     ed.pixel.editing = None;
-                    ed.pixel.message =
-                        Some((format!("Deleted custom block {name}."), false));
+                    ed.pixel.message = Some((format!("Deleted custom block {name}."), false));
                     ed.biome_preview.new_seed();
                 }
             }
@@ -327,10 +326,26 @@ fn body(ui: &mut egui::Ui, ctx: &egui::Context, ed: &mut Editor) {
     // -- tools & colour -----------------------------------------------------
     ui.horizontal(|ui| {
         for (tool, label, hint) in [
-            (PixelTool::Pencil, "Pencil", "Paint the selected colour (left-drag)"),
-            (PixelTool::Eraser, "Eraser", "Erase to transparent (left-drag or right-drag)"),
-            (PixelTool::Fill, "Fill", "Flood-fill the connected area of one colour"),
-            (PixelTool::Picker, "Picker", "Pick the colour under the cursor"),
+            (
+                PixelTool::Pencil,
+                "Pencil",
+                "Paint the selected colour (left-drag)",
+            ),
+            (
+                PixelTool::Eraser,
+                "Eraser",
+                "Erase to transparent (left-drag or right-drag)",
+            ),
+            (
+                PixelTool::Fill,
+                "Fill",
+                "Flood-fill the connected area of one colour",
+            ),
+            (
+                PixelTool::Picker,
+                "Picker",
+                "Pick the colour under the cursor",
+            ),
         ] {
             let selected = ed.pixel.tool == tool;
             if ui
@@ -351,7 +366,11 @@ fn body(ui: &mut egui::Ui, ctx: &egui::Context, ed: &mut Editor) {
                 ed.pixel.texture_dirty = true;
             }
         }
-        if ui.button("Clear").on_hover_text("Erase every pixel").clicked() {
+        if ui
+            .button("Clear")
+            .on_hover_text("Erase every pixel")
+            .clicked()
+        {
             push_undo(&mut ed.pixel);
             ed.pixel.pixels.iter_mut().for_each(|b| *b = 0);
             ed.pixel.texture_dirty = true;
@@ -373,12 +392,7 @@ fn body(ui: &mut egui::Ui, ctx: &egui::Context, ed: &mut Editor) {
             } else {
                 egui::Stroke::new(1.0_f32, Color32::from_gray(30))
             };
-            painter.rect_stroke(
-                rect,
-                0.0,
-                stroke,
-                egui::StrokeKind::Inside,
-            );
+            painter.rect_stroke(rect, 0.0, stroke, egui::StrokeKind::Inside);
             if resp.clicked() {
                 ed.pixel.color = rgb;
                 if ed.pixel.tool == PixelTool::Eraser || ed.pixel.tool == PixelTool::Picker {
@@ -413,8 +427,7 @@ fn canvas(ui: &mut egui::Ui, ctx: &egui::Context, ed: &mut Editor) {
         ed.pixel.texture_dirty = false;
     }
     let side = ui.available_width().clamp(160.0, 288.0).floor();
-    let (rect, resp) =
-        ui.allocate_exact_size(Vec2::splat(side), Sense::click_and_drag());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click_and_drag());
     let painter = ui.painter_at(rect);
     let cell = side / TEXTURE_SIZE as f32;
 
@@ -441,12 +454,18 @@ fn canvas(ui: &mut egui::Ui, ctx: &egui::Context, ed: &mut Editor) {
         let t = i as f32 * cell;
         let col = Color32::from_white_alpha(18);
         painter.line_segment(
-            [Pos2::new(rect.left() + t, rect.top()), Pos2::new(rect.left() + t, rect.bottom())],
-            egui::Stroke::new(1.0, col),
+            [
+                Pos2::new(rect.left() + t, rect.top()),
+                Pos2::new(rect.left() + t, rect.bottom()),
+            ],
+            egui::Stroke::new(1.0_f32, col),
         );
         painter.line_segment(
-            [Pos2::new(rect.left(), rect.top() + t), Pos2::new(rect.right(), rect.top() + t)],
-            egui::Stroke::new(1.0, col),
+            [
+                Pos2::new(rect.left(), rect.top() + t),
+                Pos2::new(rect.right(), rect.top() + t),
+            ],
+            egui::Stroke::new(1.0_f32, col),
         );
     }
 
@@ -506,7 +525,8 @@ fn canvas(ui: &mut egui::Ui, ctx: &egui::Context, ed: &mut Editor) {
     ui.horizontal(|ui| {
         ui.label(RichText::new("16 x 16 RGBA").small().color(crate::MUTED));
         let (r, _) = ui.allocate_exact_size(Vec2::new(14.0, 14.0), Sense::hover());
-        ui.painter().rect_filled(r, 0.0, Color32::from_rgb(avg[0], avg[1], avg[2]));
+        ui.painter()
+            .rect_filled(r, 0.0, Color32::from_rgb(avg[0], avg[1], avg[2]));
         ui.label(
             RichText::new(format!("avg #{:02x}{:02x}{:02x}", avg[0], avg[1], avg[2]))
                 .small()
@@ -542,10 +562,7 @@ fn apply_pointer(pe: &mut PixelEditor, tool: PixelTool, erase: bool, cell: (i32,
         }
     }
     let from = pe.last_cell.unwrap_or(cell);
-    let steps = (cell.0 - from.0)
-        .abs()
-        .max((cell.1 - from.1).abs())
-        .max(1);
+    let steps = (cell.0 - from.0).abs().max((cell.1 - from.1).abs()).max(1);
     for s in 1..=steps.max(1) {
         // When from == cell, steps is 1 and this paints the single cell.
         let denom = if from == cell { 1 } else { steps };

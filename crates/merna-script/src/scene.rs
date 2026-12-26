@@ -79,6 +79,7 @@ impl Scene {
             structures: Vec::new(),
             features: Vec::new(),
             textures: Vec::new(),
+            caves: Default::default(),
             extra: serde_json::Value::Null,
         };
         let palette = Palette::from_meta(&meta)?;

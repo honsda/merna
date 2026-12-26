@@ -784,6 +784,7 @@ impl Pipeline {
                         maps: maps.clone(),
                         world: out.clone(),
                         reference: None,
+                        seed: None,
                     })
                     .map_err(|e| format!("verify: {e}"))?;
                     report.lines.push(format!(

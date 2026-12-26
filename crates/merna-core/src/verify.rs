@@ -5,7 +5,7 @@
 
 use crate::chunk::{block_at, DATA_VERSION};
 use crate::level::gzip_decompress;
-use crate::meta::SceneMeta;
+use crate::meta::{CaveSettings, SceneMeta};
 use crate::nbt::{self, Value};
 use crate::palette::Palette as BlockPalette;
 use crate::png::RowReader;
@@ -26,6 +26,9 @@ pub struct VerifyOptions {
     /// Optional WorldPainter reference world directory (containing `region/r.x.z.mca`).
     #[serde(default)]
     pub reference: Option<PathBuf>,
+    /// World seed used for cave carving; defaults to the same rule as the exporter.
+    #[serde(default)]
+    pub seed: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -453,8 +456,23 @@ fn expected_block(
     depth: i32,
     mesa: bool,
     mesa_off: f32,
+    caves: &CaveSettings,
+    seed: u64,
+    wx: i32,
+    wz: i32,
 ) -> u16 {
-    block_at(y, h, w, top, sub, depth, mesa, mesa_off)
+    let b = block_at(y, h, w, top, sub, depth, mesa, mesa_off);
+    if caves.active()
+        && y <= h - 2
+        && y >= caves.min_y.max(MIN_Y + 1)
+        && y <= caves.max_y
+        && crate::chunk::is_carvable(b)
+        && caves.carves(seed, wx, y, wz)
+    {
+        caves.carved_block(y)
+    } else {
+        b
+    }
 }
 
 fn push_capped(samples: &mut Vec<String>, s: String) {
@@ -488,6 +506,8 @@ fn check_chunk(
     height: usize,
     hoff: i32,
     sunk_deco: bool,
+    caves: &CaveSettings,
+    seed: u64,
 ) -> ChunkCheck {
     let mut meta_errors: Vec<String> = Vec::new();
     let mut samples: Vec<String> = Vec::new();
@@ -508,29 +528,32 @@ fn check_chunk(
     }
 
     // biome cells for the chunk
-    let mut cells = [0u16; 16];
+    let mut btmp = [0u8; 256];
     for z4 in 0..4usize {
         for x4 in 0..4usize {
-            let mut cell = [0u16; 16];
             for dz in 0..4usize {
                 let wz = (cz * 16 + (z4 * 4) as i32 + dz as i32) as usize;
                 let wz = wz.min(height - 1);
                 for dx in 0..4usize {
                     let wx = (cx * 16 + (x4 * 4) as i32 + dx as i32) as usize;
                     let wx = wx.min(width - 1);
-                    let bi = (maps.b[wz * width + wx] as usize).min(biome_n - 1);
-                    cell[dz * 4 + dx] = biomes.id_at(bi);
+                    btmp[(z4 * 4 + dz) * 16 + x4 * 4 + dx] =
+                        (maps.b[wz * width + wx] as usize).min(biome_n - 1) as u8;
                 }
             }
-            cells[z4 * 4 + x4] = majority_biome_id(&cell);
         }
     }
+    let (cells, under_cells) = biomes.cells(&btmp);
     // check biome cells in every section
     for sy in MIN_SECTION..=MAX_SECTION {
         for z4 in 0..4usize {
             for x4 in 0..4usize {
                 biome_cells_checked += 1;
-                let want = biomes.name_by_id(cells[z4 * 4 + x4]);
+                let want = biomes.name_by_id(biomes.cell_biome(
+                    cells[z4 * 4 + x4],
+                    under_cells[z4 * 4 + x4],
+                    sy * 16,
+                ));
                 let got = cv.biome(x4 as i32 * 4, sy * 16, z4 as i32 * 4);
                 if got != want {
                     biome_mismatches += 1;
@@ -593,7 +616,9 @@ fn check_chunk(
             let mut bad = 0u64;
             let mut first_bad: Option<(i32, String, String)> = None;
             for y in MIN_Y..MAX_Y {
-                let want = expected_block(y, h, w, top, sub, depth, mesa, mesa_off);
+                let want = expected_block(
+                    y, h, w, top, sub, depth, mesa, mesa_off, caves, seed, wx as i32, wz as i32,
+                );
                 let got = cv.block(x as i32, y, z as i32);
                 blocks_checked += 1;
                 let want_name = pal.name(want);
@@ -602,7 +627,22 @@ fn check_chunk(
                 // submerged patches also write into the sunk band at/below the surface.
                 let sunk_band =
                     sunk_deco && y <= h.max(w) && y >= h.max(w) - (crate::tree::SUB_DY as i32 - 1);
-                let ok = got == want_name || (want == B_AIR && y > h.max(w)) || sunk_band;
+                // Carved caves and their moss/dripstone/sculk surfaces are deterministic but
+                // depend on neighbouring blocks, so any cave block is accepted in the cave range.
+                let cave_band = caves.active()
+                    && y <= h - 2
+                    && y >= caves.min_y.max(MIN_Y + 1)
+                    && y <= caves.max_y
+                    && matches!(
+                        got,
+                        "minecraft:cave_air"
+                            | "minecraft:lava"
+                            | "minecraft:moss_block"
+                            | "minecraft:sculk"
+                            | "minecraft:dripstone_block"
+                    );
+                let ok =
+                    got == want_name || (want == B_AIR && y > h.max(w)) || sunk_band || cave_band;
                 if !ok {
                     bad += 1;
                     if first_bad.is_none() {
@@ -662,6 +702,8 @@ fn check_world(
     nchunks_x: usize,
     nchunks_z: usize,
     sunk_deco: bool,
+    caves: &CaveSettings,
+    seed: u64,
 ) -> Result<Vec<RegionCheck>, String> {
     let files = list_regions(world)?;
     files
@@ -698,6 +740,8 @@ fn check_world(
                         maps.height,
                         hoff,
                         sunk_deco,
+                        caves,
+                        seed,
                     );
                     rc.meta_errors.extend(c.meta_errors);
                     rc.biome_cells_checked += c.biome_cells_checked;
@@ -750,6 +794,11 @@ pub fn verify(opts: &VerifyOptions) -> Result<VerifyReport, MernaError> {
     let hoff = meta.hoff;
     let nchunks_x = (width + 15) / 16;
     let nchunks_z = (height + 15) / 16;
+    // Same seed rule as the exporter, so cave carving verifies against the exported world.
+    let seed = opts
+        .seed
+        .unwrap_or_else(|| (fnv1a64(meta.id.as_bytes()) & 0x0000_FFFF_FFFF_FFFF) as i64)
+        as u64;
     let t_scan = std::time::Instant::now();
     let region_checks = check_world(
         &opts.world,
@@ -761,6 +810,8 @@ pub fn verify(opts: &VerifyOptions) -> Result<VerifyReport, MernaError> {
         nchunks_x,
         nchunks_z,
         sunk_deco,
+        &meta.caves,
+        seed,
     )
     .map_err(MernaError::msg)?;
     let t_world = t_scan.elapsed();

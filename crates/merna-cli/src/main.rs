@@ -202,6 +202,10 @@ struct VerifyArgs {
     #[arg(long, value_name = "DIR")]
     reference: Option<PathBuf>,
 
+    /// World seed used for cave carving (default: FNV-1a of the scene id)
+    #[arg(short, long)]
+    seed: Option<i64>,
+
     /// Print the report as JSON
     #[arg(long)]
     json: bool,
@@ -615,6 +619,7 @@ fn cmd_export(a: ExportArgs) -> Result<(), String> {
             maps: opts.maps.clone(),
             world: opts.out.clone(),
             reference: a.reference.clone(),
+            seed: opts.seed,
         })
         .map_err(|e| e.to_string());
         if let Some(sp) = &sp {
@@ -710,6 +715,7 @@ fn cmd_build(a: BuildArgs) -> Result<(), String> {
                 maps: out.clone(),
                 world: world.clone(),
                 reference: None,
+                seed: None,
             })
             .map_err(|e| e.to_string());
             if let Some(sp) = &sp {
@@ -930,6 +936,7 @@ fn cmd_verify(a: VerifyArgs) -> Result<(), String> {
         maps: a.maps,
         world: a.world,
         reference: a.reference,
+        seed: a.seed,
     };
     let sp = spinner(a.quiet || a.json, "verifying world against maps…");
     let result = verify(&opts);
@@ -994,6 +1001,7 @@ fn cmd_bench(a: BenchArgs) -> Result<(), String> {
                 maps: a.maps.clone(),
                 world: out.clone(),
                 reference: a.reference.clone(),
+                seed: None,
             })
             .map_err(|e| e.to_string())?;
             if !vr.ok {

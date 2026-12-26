@@ -17,7 +17,9 @@ use eframe::egui::{self, Color32, RichText};
 use merna_core::feature::{
     ensure_builtin, FeatureBlock, FeatureDef, FeatureKind, FeatureUse, WaterRule,
 };
-use merna_core::meta::{BiomeStyle, GroundBlock, GroundMode, StructureDef};
+use merna_core::meta::{
+    BiomeStyle, CaveSettings, CaveStyle, GroundBlock, GroundMode, StructureDef,
+};
 use merna_core::vanilla::{vanilla_biome, vanilla_biomes};
 use merna_core::{CancelToken, Progress};
 use std::path::{Path, PathBuf};
@@ -50,17 +52,19 @@ pub enum BiomeTab {
     Features,
     Structures,
     Ground,
+    Underground,
     Blocks,
     Catalog,
 }
 
 impl BiomeTab {
-    pub const ALL: [BiomeTab; 7] = [
+    pub const ALL: [BiomeTab; 8] = [
         BiomeTab::Identity,
         BiomeTab::Colours,
         BiomeTab::Features,
         BiomeTab::Structures,
         BiomeTab::Ground,
+        BiomeTab::Underground,
         BiomeTab::Blocks,
         BiomeTab::Catalog,
     ];
@@ -72,6 +76,7 @@ impl BiomeTab {
             BiomeTab::Features => "Features",
             BiomeTab::Structures => "Structures",
             BiomeTab::Ground => "Ground",
+            BiomeTab::Underground => "Underground",
             BiomeTab::Blocks => "Blocks",
             BiomeTab::Catalog => "Catalog",
         }
@@ -1930,6 +1935,69 @@ fn editor_world_ui(ui: &mut egui::Ui, ed: &mut Editor, actions: &mut Vec<Act>) {
         .small()
         .color(MUTED),
     );
+    ui.add_space(4.0);
+    egui::CollapsingHeader::new(RichText::new("Caves").strong())
+        .default_open(ed.world.caves.enabled)
+        .show(ui, |ui| {
+            let mut changed = false;
+            {
+                let c = &mut ed.world.caves;
+                changed |= ui
+                    .checkbox(&mut c.enabled, "Carve caves")
+                    .on_hover_text("Deterministic 3D noise caves, written below the surface only")
+                    .changed();
+                egui::ComboBox::from_id_salt("cave_style")
+                    .selected_text(c.style.label())
+                    .show_ui(ui, |ui| {
+                        for style in CaveStyle::ALL {
+                            changed |= ui
+                                .selectable_value(&mut c.style, style, style.label())
+                                .changed();
+                        }
+                    });
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut c.density, 1..=100)
+                            .text("density %")
+                            .clamping(egui::SliderClamping::Always),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(&mut c.min_y, -64..=250).text("bottom Y"))
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(&mut c.max_y, -63..=250).text("top Y"))
+                    .changed();
+                if c.max_y <= c.min_y {
+                    c.max_y = c.min_y + 1;
+                }
+                let mut lava = c.lava_level != CaveSettings::NO_LAVA;
+                if ui
+                    .checkbox(&mut lava, "Lava below Y")
+                    .on_hover_text("Fill carved caves at or below this Y with lava")
+                    .changed()
+                {
+                    c.lava_level = if lava { -54 } else { CaveSettings::NO_LAVA };
+                    changed = true;
+                }
+                if lava {
+                    changed |= ui
+                        .add(egui::Slider::new(&mut c.lava_level, -64..=64).text("lava Y"))
+                        .changed();
+                }
+                ui.label(
+                    RichText::new(
+                        "Caves keep the top two blocks solid, so heightmaps and trees stay valid. \
+                         Underground biomes paint their floor/ceiling blocks on the carved surfaces.",
+                    )
+                    .small()
+                    .color(MUTED),
+                );
+            }
+            if changed {
+                ed.mark_dirty();
+            }
+        });
     if let Some(d) = &ed.saved_dir {
         ui.add(
             egui::Label::new(
@@ -2700,6 +2768,75 @@ fn add_biome(ed: &mut Editor) -> Result<usize, String> {
     Ok(idx)
 }
 
+/// Add a ready-made underground biome: the two vanilla 1.18.2 cave biomes, a 1.19-style deep
+/// dark, or a blank custom cave biome.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CavePreset {
+    LushCaves,
+    DripstoneCaves,
+    DeepDark,
+    Custom,
+}
+
+impl CavePreset {
+    fn key(self) -> &'static str {
+        match self {
+            CavePreset::LushCaves => "lush_caves",
+            CavePreset::DripstoneCaves => "dripstone_caves",
+            CavePreset::DeepDark => "deep_dark",
+            CavePreset::Custom => "cave_biome",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            CavePreset::LushCaves => "Lush caves (vanilla 1.18.2)",
+            CavePreset::DripstoneCaves => "Dripstone caves (vanilla 1.18.2)",
+            CavePreset::DeepDark => "Deep dark (1.19+ style)",
+            CavePreset::Custom => "Blank cave biome",
+        }
+    }
+}
+
+fn add_underground_biome(ed: &mut Editor, preset: CavePreset) -> Result<usize, String> {
+    if ed.world.biomes.len() >= 256 {
+        return Err("A scene can hold at most 256 biomes.".into());
+    }
+    let base = preset.key();
+    // Vanilla keys must keep their fixed id when it is free; everything else takes the next id.
+    let vanilla = vanilla_biome(base).filter(|v| {
+        !ed.world
+            .biomes
+            .iter()
+            .any(|b| b.key == base || b.id == v.id)
+    });
+    let (key, id) = match vanilla {
+        Some(v) => (base.to_string(), v.id),
+        None => (
+            unique_biome_key(&ed.world, "minecraft", base),
+            next_biome_id(&ed.world),
+        ),
+    };
+    let style = BiomeStyle::for_key(base);
+    let name = match preset {
+        CavePreset::LushCaves => "Lush Caves".to_string(),
+        CavePreset::DripstoneCaves => "Dripstone Caves".to_string(),
+        CavePreset::DeepDark => "Deep Dark (1.19+ style)".to_string(),
+        CavePreset::Custom => "Cave biome".to_string(),
+    };
+    ed.world.biomes.push(world::BiomeRow {
+        key,
+        id,
+        name,
+        style,
+    });
+    let idx = ed.world.biomes.len() - 1;
+    ed.biome = idx;
+    ed.biome_tab = BiomeTab::Underground;
+    ed.mark_dirty();
+    Ok(idx)
+}
+
 /// Duplicate the selected biome (colours, features and ground mix) under a new editable key.
 fn duplicate_biome(ed: &mut Editor, sel: usize) -> Result<usize, String> {
     if ed.world.biomes.len() >= 256 {
@@ -2794,6 +2931,15 @@ fn view_settings_menu(ui: &mut egui::Ui, ed: &mut Editor) {
     });
 }
 
+/// Picker label for a biome, marking underground (cave) biomes.
+fn biome_label(b: &world::BiomeRow) -> String {
+    if b.style.under.enabled {
+        format!("{} ({}, underground)", b.name, b.id)
+    } else {
+        format!("{} ({})", b.name, b.id)
+    }
+}
+
 /// The biome editor body: pick, create, duplicate and delete biomes, then edit the selected
 /// biome's identity (name, namespace/key, numeric id), colours, features and ground mix. It is
 /// shared by the Biome editor view in the main window (side menu, welcome screen and Biome tool).
@@ -2807,13 +2953,10 @@ fn biome_editor_panel(ui: &mut egui::Ui, ctx: &egui::Context, ed: &mut Editor) {
         let mut pick = sel;
         egui::ComboBox::from_id_salt("biome_pick")
             .width(170.0)
-            .selected_text(format!(
-                "{} ({})",
-                ed.world.biomes[sel].name, ed.world.biomes[sel].id
-            ))
+            .selected_text(biome_label(&ed.world.biomes[sel]))
             .show_ui(ui, |ui| {
                 for (i, b) in ed.world.biomes.iter().enumerate() {
-                    ui.selectable_value(&mut pick, i, format!("{} ({})", b.name, b.id));
+                    ui.selectable_value(&mut pick, i, biome_label(b));
                 }
             });
         if pick != sel {
@@ -2828,6 +2971,32 @@ fn biome_editor_panel(ui: &mut egui::Ui, ctx: &egui::Context, ed: &mut Editor) {
                 Ok(idx) => {
                     let name = ed.world.biomes[idx].name.clone();
                     ed.status = Some((format!("Created biome {name}."), false));
+                }
+                Err(e) => ed.status = Some((e, true)),
+            }
+        }
+        let mut add_cave: Option<CavePreset> = None;
+        ui.menu_button("Add underground...", |ui| {
+            ui.label(RichText::new("Cave biomes").small().color(MUTED));
+            for preset in [
+                CavePreset::LushCaves,
+                CavePreset::DripstoneCaves,
+                CavePreset::DeepDark,
+                CavePreset::Custom,
+            ] {
+                if ui.button(preset.label()).clicked() {
+                    add_cave = Some(preset);
+                    ui.close_menu();
+                }
+            }
+        })
+        .response
+        .on_hover_text("Add a cave biome with its Y range, floor block and surface biome ready to edit");
+        if let Some(preset) = add_cave {
+            match add_underground_biome(ed, preset) {
+                Ok(idx) => {
+                    let name = ed.world.biomes[idx].name.clone();
+                    ed.status = Some((format!("Added underground biome {name}."), false));
                 }
                 Err(e) => ed.status = Some((e, true)),
             }
@@ -3161,6 +3330,15 @@ fn biome_editor(ui: &mut egui::Ui, ed: &mut Editor) {
     let mut do_identity = false;
     let mut do_preset: Option<String> = None;
     let catalog: Vec<FeatureDef> = ed.world.features.clone();
+    // Surface biome choices for the "above" picker of underground biomes.
+    let above_choices: Vec<(String, String)> = ed
+        .world
+        .biomes
+        .iter()
+        .enumerate()
+        .filter(|(i, b)| *i != sel && !b.style.under.enabled)
+        .map(|(_, b)| (b.key.clone(), b.name.clone()))
+        .collect();
     {
         let row = &mut ed.world.biomes[sel];
         ensure_ground_blocks(&mut row.style.ground.blocks, &mats);
@@ -3249,6 +3427,144 @@ fn biome_editor(ui: &mut egui::Ui, ed: &mut Editor) {
                         }
                     });
             });
+        }
+
+        if tab == BiomeTab::Underground {
+            ui.add_space(4.0);
+            let mut changed = false;
+            egui::CollapsingHeader::new("Underground placement")
+                .default_open(true)
+                .show(ui, |ui| {
+                    changed |= ui
+                        .checkbox(
+                            &mut row.style.under.enabled,
+                            "Write this biome underground only",
+                        )
+                        .on_hover_text(
+                            "Paint it on the map like any biome: its id goes into the chunk \
+                             sections between the two Y levels, and the chosen surface biome \
+                             above them.",
+                        )
+                        .changed();
+                    ui.add_enabled_ui(row.style.under.enabled, |ui| {
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(&mut row.style.under.min_y, -64..=250)
+                                    .text("bottom Y"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(&mut row.style.under.max_y, -63..=250)
+                                    .text("top Y"),
+                            )
+                            .changed();
+                        if row.style.under.max_y <= row.style.under.min_y {
+                            row.style.under.max_y = row.style.under.min_y + 1;
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label("Cave surface");
+                            let shown = if row.style.under.floor.trim().is_empty() {
+                                "(stone / deepslate)".to_string()
+                            } else {
+                                row.style.under.floor.clone()
+                            };
+                            egui::ComboBox::from_id_salt("under_floor")
+                                .selected_text(shown)
+                                .show_ui(ui, |ui| {
+                                    for (value, label) in [
+                                        ("", "(stone / deepslate)"),
+                                        ("MOSS_BLOCK", "Moss block"),
+                                        ("DRIPSTONE_BLOCK", "Dripstone block"),
+                                        ("SCULK", "Sculk (1.19+)"),
+                                        ("DEEPSLATE", "Deepslate"),
+                                        ("STONE", "Stone"),
+                                        ("GRAVEL", "Gravel"),
+                                        ("SAND", "Sand"),
+                                    ] {
+                                        changed |= ui
+                                            .selectable_value(
+                                                &mut row.style.under.floor,
+                                                value.to_string(),
+                                                label,
+                                            )
+                                            .changed();
+                                    }
+                                });
+                        });
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(&mut row.style.under.coverage, 0..=100)
+                                    .text("surface coverage %"),
+                            )
+                            .changed();
+                        ui.horizontal(|ui| {
+                            ui.label("Above this biome");
+                            let shown = if row.style.under.above.trim().is_empty() {
+                                "first surface biome".to_string()
+                            } else {
+                                row.style.under.above.clone()
+                            };
+                            egui::ComboBox::from_id_salt("under_above")
+                                .selected_text(shown)
+                                .show_ui(ui, |ui| {
+                                    changed |= ui
+                                        .selectable_value(
+                                            &mut row.style.under.above,
+                                            String::new(),
+                                            "First surface biome",
+                                        )
+                                        .changed();
+                                    for (key, name) in &above_choices {
+                                        changed |= ui
+                                            .selectable_value(
+                                                &mut row.style.under.above,
+                                                key.clone(),
+                                                name.clone(),
+                                            )
+                                            .changed();
+                                    }
+                                });
+                        });
+                    });
+                });
+            egui::CollapsingHeader::new("How vanilla defines cave biomes")
+                .default_open(true)
+                .show(ui, |ui| {
+                    for (name, text) in [
+                        (
+                            "Lush caves (1.18.2, id 50, category underground)",
+                            "Temperature 0.5, downfall 0.5, rain. Multi-noise biome placed by high \
+                             humidity, so it is common under dark forests, bamboo jungles and \
+                             old-growth taigas and rare elsewhere; it can also appear under oceans \
+                             and deserts. Floors and ceilings are moss blocks with moss carpets, \
+                             grass, azalea bushes and cave vines; glow berries, axolotls and \
+                             tropical fish spawn. Carvers: cave, cave_extra_underground, canyon.",
+                        ),
+                        (
+                            "Dripstone caves (1.18.2, id 49, category underground)",
+                            "Temperature 0.8, downfall 0.4, rain. Multi-noise biome placed by high \
+                             continentalness: common inland and under mountains, essentially never \
+                             under oceans or coasts. Dripstone blocks and pointed dripstone cover \
+                             the surfaces. Carvers: cave, cave_extra_underground, canyon.",
+                        ),
+                        (
+                            "Deep dark (1.19+, not a 1.18.2 biome)",
+                            "Stays in the deepslate layer (roughly Y -64..-8) under low-erosion \
+                             mountains and plateaus. Sculk patches, sculk veins, sensors, \
+                             shriekers and catalysts cover the floors, with amethyst geodes, \
+                             monster rooms and ancient cities. Use a custom key (deep_dark) and \
+                             pick Sculk only when the world targets 1.19 or newer.",
+                        ),
+                    ] {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(name).strong());
+                        ui.label(RichText::new(text).small().color(MUTED));
+                    }
+                });
+            if changed {
+                do_identity = true;
+            }
         }
 
         if tab == BiomeTab::Colours {
@@ -4747,6 +5063,7 @@ pub fn spawn_export_job(
                         maps: opts.maps.clone(),
                         world: opts.out.clone(),
                         reference,
+                        seed: opts.seed,
                     };
                     match merna_core::verify(&vo) {
                         Ok(v) => outcome.verify = Some(v),

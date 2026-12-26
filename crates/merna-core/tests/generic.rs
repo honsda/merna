@@ -72,6 +72,7 @@ fn check_world(maps: &Path, out: &Path) -> merna_core::VerifyReport {
         maps: maps.to_path_buf(),
         world: out.to_path_buf(),
         reference: None,
+        seed: None,
     })
     .unwrap();
     assert!(vr.ok, "verify failed: {vr:?}");
@@ -450,6 +451,7 @@ fn every_listed_version_tags_the_world_and_verifies() {
             maps: maps.clone(),
             world: out,
             reference: None,
+            seed: None,
         })
         .unwrap();
         assert!(vr.ok, "{}: {vr:?}", v.name);
@@ -725,6 +727,130 @@ fn custom_texture_block_exports_as_its_base() {
         placed > 100,
         "expected the custom patch across the surface, got {placed}"
     );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn caves_carve_and_underground_biome_verifies() {
+    use merna_core::nbt;
+    use merna_core::region::read_region_raw;
+    use merna_core::verify::ChunkView;
+
+    let root = scratch("caves");
+    let maps = root.join("maps");
+    make_scene(&maps, "caves", 32, 32);
+    let n = 32 * 32;
+    // Flat dry grass at world Y 64, grass material.
+    write_png(
+        &maps.join("height.png"),
+        32,
+        32,
+        &vec![(64 + HOFF) as u8; n],
+    );
+    write_png(&maps.join("water.png"), 32, 32, &vec![0u8; n]);
+    write_png(&maps.join("materials.png"), 32, 32, &vec![0u8; n]);
+    // Chunk x = 0 is painted with the lush caves biome (index 1), the rest with plains.
+    let mut biome_png = vec![0u8; n];
+    for z in 0..32usize {
+        for x in 0..16usize {
+            biome_png[z * 32 + x] = 1;
+        }
+    }
+    write_png(&maps.join("biomes.png"), 32, 32, &biome_png);
+
+    let mut meta: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(maps.join("meta.json")).unwrap()).unwrap();
+    meta["biomes"] = serde_json::json!([
+        {"key": "plains", "id": 1, "name": "Plains"},
+        {"key": "lush_caves", "id": 50, "name": "Lush Caves", "style": {
+            "under": {
+                "enabled": true, "min_y": -64, "max_y": 32,
+                "floor": "MOSS_BLOCK", "coverage": 65
+            }
+        }}
+    ]);
+    meta["caves"] = serde_json::json!({
+        "enabled": true, "style": "cheese", "density": 90,
+        "min_y": -64, "max_y": 60, "lava_level": -54
+    });
+    fs::write(
+        maps.join("meta.json"),
+        serde_json::to_string_pretty(&meta).unwrap(),
+    )
+    .unwrap();
+
+    let out = root.join("world");
+    let mut opts = ExportOptions::new(&maps, &out);
+    opts.force = true;
+    export(&opts, None, None).unwrap();
+    let vr = check_world(&maps, &out);
+    assert_eq!(vr.block_mismatches, 0);
+
+    let mut dec = libdeflater::Decompressor::new();
+    for raw in read_region_raw(&out.join("region/r.0.0.mca")).unwrap() {
+        let (cx, cz) = ((raw.local_index & 31) as i32, (raw.local_index >> 5) as i32);
+        if cx >= 2 || cz >= 2 {
+            continue;
+        }
+        let mut cap = 64 * 1024usize;
+        let bytes = loop {
+            let mut buf = vec![0u8; cap];
+            match dec.zlib_decompress(&raw.payload, &mut buf) {
+                Ok(len) => {
+                    buf.truncate(len);
+                    break buf;
+                }
+                Err(libdeflater::DecompressionError::InsufficientSpace) if cap < 64 << 20 => {
+                    cap *= 2
+                }
+                Err(e) => panic!("zlib: {e}"),
+            }
+        };
+        let cv = ChunkView::from_nbt(&nbt::read_compound(&bytes).unwrap()).unwrap();
+        let mut air = 0usize;
+        let mut lava = 0usize;
+        let mut moss = 0usize;
+        for z in 0..16i32 {
+            for x in 0..16i32 {
+                assert_eq!(cv.block(x, -64, z), "minecraft:bedrock");
+                assert_eq!(cv.block(x, 64, z), "minecraft:grass_block");
+                assert_eq!(cv.block(x, 63, z), "minecraft:dirt");
+                for y in -63..=60 {
+                    match cv.block(x, y, z) {
+                        "minecraft:cave_air" => air += 1,
+                        "minecraft:lava" => lava += 1,
+                        "minecraft:moss_block" => moss += 1,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        // Both chunks are carved: the stone and dirt layers are replaced by cave air.
+        assert!(air > 500, "chunk ({cx},{cz}) carved only {air} cave blocks");
+        // The cave band never reaches the top two blocks of the column.
+        for z in 0..16i32 {
+            for x in 0..16i32 {
+                assert_ne!(cv.block(x, 62, z), "minecraft:lava");
+            }
+        }
+        if cx == 0 {
+            // Lush caves: moss lines carved surfaces and the biome id fills the cave sections.
+            assert!(moss > 0, "lush caves chunk has no moss_block surfaces");
+            // Below the lava level the carved deepslate is lava, not air.
+            assert!(lava > 0, "lush caves chunk has no lava below Y -54");
+            assert_eq!(cv.biome(0, -48, 0), "minecraft:lush_caves");
+            assert_eq!(cv.biome(15, -16, 15), "minecraft:lush_caves");
+            assert_eq!(cv.biome(0, 32, 0), "minecraft:lush_caves");
+            assert_eq!(cv.biome(0, 48, 0), "minecraft:plains");
+            assert_eq!(cv.biome(0, 64, 0), "minecraft:plains");
+        } else {
+            // Plains columns have no underground biome: cave air, but no moss and no cave id.
+            assert_eq!(moss, 0, "plains chunk must not get cave floors");
+            assert_eq!(cv.biome(0, -48, 0), "minecraft:plains");
+            assert_eq!(cv.biome(0, 32, 0), "minecraft:plains");
+        }
+    }
 
     let _ = fs::remove_dir_all(&root);
 }

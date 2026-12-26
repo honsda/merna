@@ -95,6 +95,11 @@ itself when you open the World or Biome editor) and the logo or **>>** brings it
   pack), tinted per biome, plus the biome's baked features (surface patches, trees and schematic
   models) placed by the same scatter rules the exporter uses; drag to orbit, right-drag to pan,
   wheel to zoom. **View settings** toggles **Minecraft textures** and **Lighting** in both editors.
+  The **Caves** collapsible in the side panel carves deterministic 3D caves into the exported world:
+  cheese chambers, spaghetti tunnels, thin noodles or a mix, with a density slider, a bottom/top Y
+  range and an optional lava level. Carving keeps the top two blocks of every column solid, so
+  heightmaps, trees and structures stay valid, and it is off by default, so an untouched scene still
+  exports exactly the same bytes as before.
 * **Model review** — a rotatable, textured 3D view of an imported structure or tree, using your
   installed vanilla Minecraft textures automatically or a resource pack you load. Non-cube blocks
   (lanterns, chains, plants, carpets, slabs, stairs, walls, trapdoors, azalea, leaves) render as
@@ -113,7 +118,7 @@ editor for custom blocks still opens as its own small floating window on top.
 The view is split into two halves (drag the divider to resize): the **top half** is itself split
 into a top-down map of the generated plot on the left and the live seeded 3D preview on the right
 (drag that divider too), and the **bottom half** holds the tools in Blender-style tabs, with the biome
-picker (new, duplicate, delete) and the save buttons pinned above them:
+picker (new, add underground..., duplicate, delete) and the save buttons pinned above them:
 
 * **Identity** — name, namespace/key, numeric id and the vanilla biome preset (all 61 vanilla
   1.18.2 biomes, listed as `id name (category)`). Picking one sets its exact vanilla colours and
@@ -130,6 +135,24 @@ picker (new, duplicate, delete) and the save buttons pinned above them:
   plus rotation, mirror, surface, slope and water-rule settings.
 * **Ground** — the weighted ground mix (smooth clumps or rough speckle), **Apply ground mix** and
   **Scatter trees**.
+* **Underground** — turns the biome into a cave biome: the exporter writes its id only into the
+  chunk sections between **bottom Y** and **top Y**, and the chosen surface biome above them, so
+  one column can be a normal surface biome at the top and a cave biome below. **Cave surface** picks
+  the block that lines carved caves (moss, dripstone, sculk, deepslate, stone, gravel, sand or
+  nothing) and **surface coverage %** how much of it gets that block; **Add underground...** in the
+  picker header adds lush caves, dripstone caves, a 1.19-style deep dark or a blank cave biome with
+  those fields filled in. The same tab explains how vanilla defines its cave biomes:
+  * *Lush caves* (id 50, category underground): the multi-noise placement rule puts them where
+    humidity is high, so they sit under dark forests, bamboo jungles and old-growth taigas and can
+    reach under oceans and deserts; moss blocks, moss carpets, azalea and glow berries line the
+    caves, with axolotls and tropical fish. Temperature 0.5, downfall 0.5, rain.
+  * *Dripstone caves* (id 49, category underground): placed by high continentalness, so they are
+    common inland and under mountains and essentially never under oceans; the surfaces are
+    dripstone blocks and pointed dripstone. Temperature 0.8, downfall 0.4, rain.
+  * *Deep dark* (1.19+, so not a 1.18.2 biome): the deepslate layer (roughly Y -64..-8) under
+    low-erosion mountains, floored with sculk, sculk veins, sensors, shriekers and catalysts, with
+    amethyst geodes, monster rooms and ancient cities. Sculk only exists from 1.19 on, so the
+    preset keeps the stone-safe floor and the editor leaves the block choice to you.
 * **Blocks** — your custom 16 × 16 blocks and the button that opens the pixel editor.
 * **Catalog** — the shared feature catalog (patches of weighted block states, schematic models,
   built-in trees), which lists your custom blocks as `custom:<name>`.
@@ -192,8 +215,8 @@ Live progress during a 4096 × 4096 export, with **Cancel** (stops after the cur
 | **Scripting** | deterministic, sandboxed `.rhai` pipelines (heights, noise, filters, materials, biomes, trees, structures, features, custom textures, datapacks); inspect, show as TOML or translate to WorldPainter `wpscript` |
 | **Data → maps** | GeoTIFF rasters + GeoPackage/GeoJSON/Shapefile vectors, CRS reprojection, hydrology, two-pass material/biome rules, custom palettes |
 | **HTTP API** | `merna serve` exposes export/verify/status as JSON endpoints |
-| **Editor** | brushes, biome editor with baked features (patches, models, trees), undo/redo, live 2D preview, 3D orbit view with baked features, model review with textures |
-| **Biome workshop** | standalone biome editor (no world needed): live 3D generation preview on the top half with seed loop, Blender-style tabs below (Identity, Colours, Features, Structures, Ground, Blocks, Catalog), 16 x 16 custom block pixel editor, save as a paintable map scene or a generating 1.18.2 datapack with painted surface/water fidelity and a resource pack |
+| **Editor** | brushes, biome editor with baked features (patches, models, trees), cave settings (cheese/spaghetti/noodle/mix, density, Y range, lava) and underground biomes, undo/redo, live 2D preview, 3D orbit view with baked features, model review with textures |
+| **Biome workshop** | standalone biome editor (no world needed): live 3D generation preview on the top half with seed loop, Blender-style tabs below (Identity, Colours, Features, Structures, Ground, Underground, Blocks, Catalog), 16 x 16 custom block pixel editor, save as a paintable map scene or a generating 1.18.2 datapack with painted surface/water fidelity and a resource pack |
 | **Verification** | world-vs-maps (blocks, heightmaps, biomes) and world-vs-WorldPainter-reference |
 
 ---

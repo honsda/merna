@@ -242,11 +242,28 @@ pub fn write_datapack_with(
                 // Index 9 is VEGETAL_DECORATION in 1.18.2, where vanilla scatters grass, flowers
                 // and trees - the right stage for merna's patches and trees.
                 features[9] = placed;
+                // Underground biomes get vanilla's cave carvers so the fixed-biome dimension
+                // still has caves and tunnel networks to explore.
+                let carvers = if style.under.enabled {
+                    json!({
+                        "air": [
+                            "minecraft:cave",
+                            "minecraft:cave_extra_underground",
+                            "minecraft:canyon"
+                        ]
+                    })
+                } else {
+                    json!({})
+                };
                 json!({
                     "temperature": climate(&biome.key).0,
                     "downfall": climate(&biome.key).1,
                     "precipitation": climate(&biome.key).2,
-                    "category": category(&biome.key),
+                    "category": if style.under.enabled {
+                        "underground"
+                    } else {
+                        category(&biome.key)
+                    },
                     "effects": {
                         "sky_color": rgb_int(style.sky),
                         "fog_color": rgb_int(style.fog),
@@ -257,7 +274,7 @@ pub fn write_datapack_with(
                     },
                     "spawners": {},
                     "spawn_costs": {},
-                    "carvers": {},
+                    "carvers": carvers,
                     "features": features,
                 })
             }

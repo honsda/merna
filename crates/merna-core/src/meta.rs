@@ -65,6 +65,159 @@ impl Default for GroundMix {
     }
 }
 
+/// Shape of the deterministic cave fields written by the exporter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CaveStyle {
+    /// One low-frequency blob field: wide, rounded chambers (vanilla "cheese" caves).
+    Cheese,
+    /// Two fields that both have to be near their threshold: long winding tunnels ("spaghetti").
+    Spaghetti,
+    /// Narrow, twisting tubes carved from one field ("noodle").
+    Noodle,
+    /// Cheese chambers plus spaghetti tunnels; the closest single setting to vanilla caves.
+    Mix,
+}
+
+impl Default for CaveStyle {
+    fn default() -> Self {
+        CaveStyle::Mix
+    }
+}
+
+impl CaveStyle {
+    pub const ALL: [CaveStyle; 4] = [
+        CaveStyle::Mix,
+        CaveStyle::Cheese,
+        CaveStyle::Spaghetti,
+        CaveStyle::Noodle,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CaveStyle::Mix => "Mix (cheese + tunnels)",
+            CaveStyle::Cheese => "Cheese (wide chambers)",
+            CaveStyle::Spaghetti => "Spaghetti (tunnels)",
+            CaveStyle::Noodle => "Noodle (thin tubes)",
+        }
+    }
+}
+
+/// How caves are carved into the exported chunks. Off by default, so scenes that never touch the
+/// setting keep byte-identical output.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CaveSettings {
+    pub enabled: bool,
+    pub style: CaveStyle,
+    /// Cave size/threshold, percent: higher carves more.
+    pub density: u8,
+    /// Deepest world Y a cave may reach (never below the bedrock layer).
+    pub min_y: i32,
+    /// Shallowest world Y a cave may reach (caves never break the surface).
+    pub max_y: i32,
+    /// Carved blocks at or below this Y become lava, like vanilla's lava aquifers.
+    /// `i32::MIN` disables lava (air everywhere).
+    pub lava_level: i32,
+}
+
+impl CaveSettings {
+    /// `lava_level` value that fills caves with air instead of lava.
+    pub const NO_LAVA: i32 = i32::MIN;
+
+    /// True when carving would do anything.
+    pub fn active(&self) -> bool {
+        self.enabled
+            && self.max_y > self.min_y
+            && self.density > 0
+            && self.min_y < crate::terrain::MAX_Y
+    }
+}
+
+impl Default for CaveSettings {
+    fn default() -> Self {
+        CaveSettings {
+            enabled: false,
+            style: CaveStyle::Mix,
+            density: 45,
+            min_y: -60,
+            max_y: 200,
+            lava_level: -54,
+        }
+    }
+}
+
+/// Underground placement for a biome: the exporter writes this biome's id only into the chunk
+/// sections inside `min_y..=max_y`, and `above` (or the scene's first surface biome) everywhere
+/// above it. Vanilla lush caves and dripstone caves are multi-noise biomes that behave this way;
+/// the deep dark (1.19+) is limited to the deepslate layer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UndergroundStyle {
+    pub enabled: bool,
+    pub min_y: i32,
+    pub max_y: i32,
+    /// Cave floor/ceiling material: a terrain key (`MOSS_BLOCK`, `DRIPSTONE_BLOCK`, `SCULK`, ...)
+    /// or a `minecraft:` block id. Empty leaves cave surfaces as stone/deepslate.
+    pub floor: String,
+    /// Share of carved cave surfaces that get `floor`, percent.
+    pub coverage: u8,
+    /// Biome key used above `max_y`; empty picks the scene's first non-underground biome.
+    pub above: String,
+}
+
+impl Default for UndergroundStyle {
+    fn default() -> Self {
+        UndergroundStyle {
+            enabled: false,
+            min_y: -64,
+            max_y: 32,
+            floor: String::new(),
+            coverage: 0,
+            above: String::new(),
+        }
+    }
+}
+
+impl UndergroundStyle {
+    /// Vanilla 1.18.2 cave-biome placement, plus a 1.19-style deep dark preset. Empty for surface
+    /// biomes.
+    pub fn for_key(key: &str) -> UndergroundStyle {
+        let k = key.to_ascii_lowercase();
+        let k = k.strip_prefix("minecraft:").unwrap_or(&k);
+        let mut u = UndergroundStyle {
+            enabled: true,
+            ..UndergroundStyle::default()
+        };
+        match k {
+            "lush_caves" => {
+                u.max_y = 32;
+                u.floor = "MOSS_BLOCK".into();
+                u.coverage = 65;
+            }
+            "dripstone_caves" => {
+                u.max_y = 40;
+                u.floor = "DRIPSTONE_BLOCK".into();
+                u.coverage = 45;
+            }
+            "deep_dark" => {
+                // The deep dark stays in the deepslate layer (1.19+); sculk is only valid in
+                // 1.19+, so the 1.18.2-safe default leaves the stone untouched.
+                u.min_y = -64;
+                u.max_y = -8;
+                u.floor = String::new();
+                u.coverage = 0;
+            }
+            k if k.contains("cave") || k.contains("underground") || k.contains("deepslate") => {
+                u.floor = "STONE".into();
+                u.coverage = 20;
+            }
+            _ => return UndergroundStyle::default(),
+        }
+        u
+    }
+}
+
 /// Minecraft-style presentation and decoration for one biome. Colours are sRGB bytes; the feature
 /// densities are percentages (0 = off) used when scattering trees and when a datapack is generated
 /// from the scene.
@@ -90,6 +243,8 @@ pub struct BiomeStyle {
     /// no baked vegetation; the legacy densities above are presets the editor can expand into
     /// this list.
     pub features: Vec<FeatureUse>,
+    /// Underground placement (enabled for cave biomes such as lush caves / dripstone caves).
+    pub under: UndergroundStyle,
 }
 
 impl Default for BiomeStyle {
@@ -120,6 +275,7 @@ impl BiomeStyle {
         s.fog = v.fog;
         s.sky = v.sky;
         s.features = Vec::new();
+        s.under = UndergroundStyle::for_key(v.key);
         if let Some(g) = GroundMix::for_vanilla_key(v.key) {
             s.ground = g;
         }
@@ -146,7 +302,44 @@ impl BiomeStyle {
         if let Some(v) = crate::vanilla::vanilla_biome(bare) {
             return BiomeStyle::for_vanilla(v);
         }
-        BiomeStyle::heuristic(bare, BiomeStyle::is_barren_key(bare))
+        if bare == "deep_dark" {
+            return BiomeStyle::deep_dark();
+        }
+        let mut s = BiomeStyle::heuristic(bare, BiomeStyle::is_barren_key(bare));
+        s.under = UndergroundStyle::for_key(bare);
+        s
+    }
+
+    /// A 1.19-style deep dark: dark colours, no vegetation, sculk/deepslate floor, deep placement.
+    /// Minecraft 1.18.2 has no sculk, so the block choice is left to the editor.
+    pub fn deep_dark() -> BiomeStyle {
+        let mut s = BiomeStyle::heuristic("deep_dark_caves", false);
+        s.grass = [84, 110, 92];
+        s.foliage = [76, 100, 84];
+        s.water = [63, 118, 228];
+        s.water_fog = [5, 5, 51];
+        s.fog = [12, 12, 16];
+        s.sky = [12, 12, 16];
+        s.plants = 0;
+        s.flowers = 0;
+        s.small_trees = 0;
+        s.trees = 0;
+        s.ground = GroundMix {
+            mode: GroundMode::Rough,
+            scale: 8,
+            blocks: vec![
+                GroundBlock {
+                    name: "SCULK".into(),
+                    weight: 70,
+                },
+                GroundBlock {
+                    name: "DEEPSLATE".into(),
+                    weight: 30,
+                },
+            ],
+        };
+        s.under = UndergroundStyle::for_key("deep_dark");
+        s
     }
 
     fn heuristic(k: &str, barren: bool) -> BiomeStyle {
@@ -219,6 +412,7 @@ impl BiomeStyle {
             trees,
             ground,
             features: Vec::new(),
+            under: UndergroundStyle::default(),
         }
     }
 
@@ -527,6 +721,9 @@ pub struct SceneMeta {
     /// Custom block textures painted in the editor (`textures/<name>.png`).
     #[serde(default)]
     pub textures: Vec<TextureDef>,
+    /// Deterministic cave carving (off by default).
+    #[serde(default)]
+    pub caves: CaveSettings,
     /// `waterCells` etc. are kept out of the struct on purpose.
     #[serde(skip)]
     pub extra: serde_json::Value,
@@ -609,6 +806,10 @@ impl SceneMeta {
             .get("textures")
             .and_then(|v| serde_json::from_value::<Vec<TextureDef>>(v.clone()).ok())
             .unwrap_or_default();
+        let caves = value
+            .get("caves")
+            .and_then(|v| serde_json::from_value::<CaveSettings>(v.clone()).ok())
+            .unwrap_or_default();
         Ok(SceneMeta {
             id,
             title,
@@ -625,6 +826,7 @@ impl SceneMeta {
             structures,
             features,
             textures,
+            caves,
             extra: value,
         })
     }

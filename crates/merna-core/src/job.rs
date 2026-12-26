@@ -11,7 +11,7 @@ use crate::palette::{parse_block, Palette};
 use crate::png::RowReader;
 use crate::region::write_region;
 use crate::schem::{self, Blueprint};
-use crate::terrain::{majority_biome_id, mesa_offset, BiomeTable, MAT_MESA};
+use crate::terrain::{mesa_offset, BiomeTable, MAT_MESA};
 use crate::tree::{self, TreeKind, TreeSpec, TreeStyle, DECO_DY, SUB_DY};
 use crate::MernaError;
 use libdeflater::{CompressionError, CompressionLvl, Compressor};
@@ -267,16 +267,18 @@ fn fill_columns(
 
     // Majority biome per 4x4 cell, reproducing WorldPainter's getMostPrevalentBiome exactly
     // (early win at 8 occurrences in row-major order, otherwise lowest numeric id on ties).
-    for z4 in 0..4usize {
-        for x4 in 0..4usize {
-            let mut cell = [0u16; 16];
-            for dz in 0..4usize {
-                let base = (z4 * 4 + dz) * 16 + x4 * 4;
-                for dx in 0..4usize {
-                    cell[dz * 4 + dx] = biomes.id_at(btmp[base + dx] as usize);
-                }
+    // Underground biomes also get a cave id per cell and keep the surface biome above their range.
+    let (surface, under) = biomes.cells(&btmp);
+    cols.biome_cell = surface;
+    cols.under_cell = under;
+    cols.under_floor = [0; 16];
+    cols.under_cov = [0; 16];
+    for cell in 0..16usize {
+        if under[cell] != 0 {
+            if let Some((floor, cov)) = biomes.under_decoration(under[cell]) {
+                cols.under_floor[cell] = floor;
+                cols.under_cov[cell] = cov;
             }
-            cols.biome_cell[z4 * 4 + x4] = majority_biome_id(&cell);
         }
     }
 }
@@ -1587,7 +1589,17 @@ fn build_region(
                 fill_trees(&mut w.cols, cx, cz, band, hoff, seed, trees, style, deco);
                 fill_features(&mut w.cols, cx, cz, band, hoff, seed, style, deco, pal);
                 fill_structures(&mut w.cols, cx, cz, band, hoff, deco);
-                build_chunk_nbt(cx, cz, &w.cols, biomes, pal, &mut w.cscratch, &mut w.nbt);
+                build_chunk_nbt(
+                    cx,
+                    cz,
+                    &w.cols,
+                    biomes,
+                    pal,
+                    &mut w.cscratch,
+                    &meta.caves,
+                    seed as u64,
+                    &mut w.nbt,
+                );
                 let raw_len = w.nbt.len() as u64;
                 let clen = w.compress();
                 out.push((li, w.comp[..clen].to_vec(), raw_len));

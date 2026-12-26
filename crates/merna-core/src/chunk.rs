@@ -8,6 +8,7 @@
 //! * `Heightmaps` with MOTION_BLOCKING / OCEAN_FLOOR / WORLD_SURFACE (9 bits, 37 longs each);
 //! * `block_entities` empty, no `fluid_ticks`.
 
+use crate::meta::CaveSettings;
 use crate::nbt::*;
 use crate::palette::Palette;
 use crate::terrain::*;
@@ -27,6 +28,12 @@ pub struct ChunkColumns {
     pub mesa_off: [f32; 256],
     /// 4x4 biome cells (index `z4 * 4 + x4`), numeric Minecraft biome ids.
     pub biome_cell: [u16; 16],
+    /// Underground biome id per 4x4 cell (0 = no cave biome in the cell). Written only inside the
+    /// biome's Y range; `biome_cell` stays in use above it.
+    pub under_cell: [u16; 16],
+    /// Cave floor/ceiling block per 4x4 cell (0 = leave cave surfaces alone) and coverage percent.
+    pub under_floor: [u16; 16],
+    pub under_cov: [u8; 16],
     /// Decoration overlay (trees, structures): column-major `[ci * DECO_DY + dy]`,
     /// dy = `y - max(h, w) - 1` (0 = empty).
     pub deco: [u16; 256 * DECO_DY],
@@ -48,6 +55,9 @@ impl Default for ChunkColumns {
             depth: [0; 256],
             mesa_off: [0.0; 256],
             biome_cell: [1; 16],
+            under_cell: [0; 16],
+            under_floor: [0; 16],
+            under_cov: [0; 16],
             deco: [0; 256 * DECO_DY],
             deco_top: i32::MIN,
             sub: [0; 256 * SUB_DY],
@@ -137,6 +147,15 @@ pub fn block_at(
     }
 }
 
+/// Blocks caves are allowed to carve through: the natural stone/dirt layers only.
+#[inline]
+pub fn is_carvable(b: u16) -> bool {
+    matches!(
+        b,
+        B_STONE | B_DEEPSLATE | B_DIRT | B_GRAVEL | B_SAND | B_MUD | B_RED_SAND
+    ) || (B_TERRACOTTA..=B_RED_TERRACOTTA).contains(&b)
+}
+
 fn write_block_entry(out: &mut Vec<u8>, pal: &Palette, b: u16) {
     let def = pal.block(b);
     let (name, props) = (def.name.as_str(), def.props.as_slice());
@@ -166,8 +185,12 @@ fn write_palette_list(out: &mut Vec<u8>, table: &Palette, pal: &[u16]) {
     }
 }
 
-fn write_section_biomes(out: &mut Vec<u8>, cols: &ChunkColumns, biomes: &BiomeTable) {
-    let mut ids = cols.biome_cell;
+fn write_section_biomes(out: &mut Vec<u8>, cols: &ChunkColumns, biomes: &BiomeTable, ymin: i32) {
+    let mut cell_ids = [0u16; 16];
+    for cell in 0..16usize {
+        cell_ids[cell] = biomes.cell_biome(cols.biome_cell[cell], cols.under_cell[cell], ymin);
+    }
+    let mut ids = cell_ids;
     ids.sort_unstable();
     let mut k = 0usize;
     for i in 0..16 {
@@ -191,9 +214,10 @@ fn write_section_biomes(out: &mut Vec<u8>, cols: &ChunkColumns, biomes: &BiomeTa
         let mut data = [0i64; 16];
         let mut local = [0u64; 16];
         for cell in 0..16 {
-            local[cell] = ids.binary_search(&cols.biome_cell[cell]).unwrap() as u64;
+            local[cell] = ids.binary_search(&cell_ids[cell]).unwrap() as u64;
         }
-        // 64 cells: index = (y4 << 4) | (z4 << 2) | x4; 2D biome so every y4 slice is identical.
+        // 64 cells: index = (y4 << 4) | (z4 << 2) | x4; the biome id is constant per 4x4 cell
+        // (underground biomes already resolved for this section's Y), so every y4 slice matches.
         let mut li = 0usize;
         let mut sh = 0u32;
         for i in 0..64 {
@@ -216,15 +240,23 @@ fn write_section_biomes(out: &mut Vec<u8>, cols: &ChunkColumns, biomes: &BiomeTa
 
 fn write_section_blocks(
     out: &mut Vec<u8>,
+    cx: i32,
+    cz: i32,
     sy: i32,
     cols: &ChunkColumns,
     table: &Palette,
+    biomes: &BiomeTable,
     sc: &mut ChunkScratch,
     min_layer_bottom: i32,
     max_top: i32,
+    caves: &CaveSettings,
+    seed: u64,
 ) {
     let ymin = sy * 16;
     let ymax = ymin + 15;
+    let cave_lo = caves.min_y.max(MIN_Y + 1);
+    // Sections outside the cave Y range can still use the uniform fast paths.
+    let cave_hit = caves.active() && ymax >= cave_lo && ymin <= caves.max_y;
     w_tag(out, TAG_COMPOUND, "block_states");
 
     // --- fast path: section is entirely air ---
@@ -235,7 +267,7 @@ fn write_section_blocks(
     }
 
     // --- fast path: section lies entirely below every top layer ---
-    if ymax < min_layer_bottom {
+    if ymax < min_layer_bottom && !cave_hit {
         if sy == MIN_SECTION {
             // Y = -64 is bedrock, -63..-49 is deepslate: 2 palette entries, 256 longs.
             write_palette_list(out, table, &[B_BEDROCK, B_DEEPSLATE]);
@@ -266,6 +298,21 @@ fn write_section_blocks(
     // --- general path: fill the 4096 block states ---
     let mut mask = [0u64; MAX_BLOCKS / 64];
     let blocks = &mut *sc.blocks;
+    let wx0 = cx * 16;
+    let wz0 = cz * 16;
+    // Cave floor decoration only inside sections where the cell's underground biome applies.
+    let mut floors = [0u16; 16];
+    if caves.active() {
+        for cell in 0..16usize {
+            let u = cols.under_cell[cell];
+            if u != 0
+                && biomes.cell_biome(cols.biome_cell[cell], u, ymin) == u
+                && cols.under_floor[cell] != 0
+            {
+                floors[cell] = cols.under_floor[cell];
+            }
+        }
+    }
     for lz in 0..16usize {
         for lx in 0..16usize {
             let ci = lz * 16 + lx;
@@ -279,6 +326,8 @@ fn write_section_blocks(
             let surface = h.max(w);
             let deco = &cols.deco[ci * DECO_DY..(ci + 1) * DECO_DY];
             let sunk = &cols.sub[ci * SUB_DY..(ci + 1) * SUB_DY];
+            let wx = wx0 + lx as i32;
+            let wz = wz0 + lz as i32;
             for ly in 0..16usize {
                 let y = ymin + ly as i32;
                 let dy = y - surface - 1;
@@ -304,11 +353,44 @@ fn write_section_blocks(
                     if under != 0 {
                         under
                     } else {
-                        block_at(y, h, w, top, sub, depth, sc.mesa[ci] != 0, mesa_off)
+                        let mut b = block_at(y, h, w, top, sub, depth, sc.mesa[ci] != 0, mesa_off);
+                        // Caves: keep the top layer and the block below it solid, never carve
+                        // bedrock/water/decoration, and stay inside the configured Y range.
+                        if caves.active()
+                            && y <= h - 2
+                            && y >= cave_lo
+                            && y <= caves.max_y
+                            && is_carvable(b)
+                            && caves.carves(seed, wx, y, wz)
+                        {
+                            b = caves.carved_block(y);
+                        }
+                        b
                     }
                 };
                 blocks[(ly << 8) | base] = b;
                 mask[(b >> 6) as usize] |= 1u64 << (b & 63);
+            }
+
+            // Underground biome surfaces: moss/dripstone/sculk on solid blocks touching a carved
+            // cave, deterministically chosen by the coverage percentage.
+            let cell = ((lz >> 2) << 2) | (lx >> 2);
+            let floor = floors[cell];
+            if floor != 0 {
+                let cov = cols.under_cov[cell];
+                for ly in 0..16usize {
+                    let idx = (ly << 8) | base;
+                    if !is_carvable(blocks[idx]) {
+                        continue;
+                    }
+                    let above = ly + 1 < 16 && blocks[idx + 256] == B_CAVE_AIR;
+                    let below = ly > 0 && blocks[idx - 256] == B_CAVE_AIR;
+                    if (above || below) && crate::cave::covers(seed, wx, ymin + ly as i32, wz, cov)
+                    {
+                        blocks[idx] = floor;
+                        mask[(floor >> 6) as usize] |= 1u64 << (floor & 63);
+                    }
+                }
             }
         }
     }
@@ -402,6 +484,8 @@ pub fn build_chunk_nbt(
     biomes: &BiomeTable,
     pal: &Palette,
     sc: &mut ChunkScratch,
+    caves: &CaveSettings,
+    seed: u64,
     out: &mut Vec<u8>,
 ) {
     out.clear();
@@ -465,8 +549,21 @@ pub fn build_chunk_nbt(
         // List element: compound payload only (no tag byte / name).
         w_tag(out, TAG_BYTE, "Y");
         out.push(sy as u8);
-        write_section_biomes(out, cols, biomes);
-        write_section_blocks(out, sy, cols, pal, sc, min_layer_bottom, max_top);
+        write_section_biomes(out, cols, biomes, sy * 16);
+        write_section_blocks(
+            out,
+            cx,
+            cz,
+            sy,
+            cols,
+            pal,
+            biomes,
+            sc,
+            min_layer_bottom,
+            max_top,
+            caves,
+            seed,
+        );
         out.push(TAG_END);
     }
 
@@ -503,7 +600,17 @@ mod tests {
 
         let mut sc = ChunkScratch::new();
         let mut out = Vec::new();
-        build_chunk_nbt(0, 0, &cols, &biomes, &pal, &mut sc, &mut out);
+        build_chunk_nbt(
+            0,
+            0,
+            &cols,
+            &biomes,
+            &pal,
+            &mut sc,
+            &CaveSettings::default(),
+            0,
+            &mut out,
+        );
         let txt = String::from_utf8_lossy(&out);
         assert!(txt.contains("minecraft:oak_log"));
         assert!(txt.contains("minecraft:oak_leaves"));
@@ -513,7 +620,17 @@ mod tests {
         plain.deco = [0; 256 * DECO_DY];
         plain.deco_top = i32::MIN;
         let mut out = Vec::new();
-        build_chunk_nbt(0, 0, &plain, &biomes, &pal, &mut sc, &mut out);
+        build_chunk_nbt(
+            0,
+            0,
+            &plain,
+            &biomes,
+            &pal,
+            &mut sc,
+            &CaveSettings::default(),
+            0,
+            &mut out,
+        );
         assert!(!String::from_utf8_lossy(&out).contains("minecraft:oak_log"));
     }
 
@@ -533,7 +650,17 @@ mod tests {
 
         let mut sc = ChunkScratch::new();
         let mut out = Vec::new();
-        build_chunk_nbt(0, 0, &cols, &biomes, &pal, &mut sc, &mut out);
+        build_chunk_nbt(
+            0,
+            0,
+            &cols,
+            &biomes,
+            &pal,
+            &mut sc,
+            &CaveSettings::default(),
+            0,
+            &mut out,
+        );
         let txt = String::from_utf8_lossy(&out);
         assert!(txt.contains("minecraft:oak_log"));
         assert!(txt.contains("minecraft:oak_leaves"));
@@ -543,7 +670,17 @@ mod tests {
         plain.sub = [0; 256 * SUB_DY];
         plain.sub_bottom = i32::MAX;
         let mut out = Vec::new();
-        build_chunk_nbt(0, 0, &plain, &biomes, &pal, &mut sc, &mut out);
+        build_chunk_nbt(
+            0,
+            0,
+            &plain,
+            &biomes,
+            &pal,
+            &mut sc,
+            &CaveSettings::default(),
+            0,
+            &mut out,
+        );
         assert!(!String::from_utf8_lossy(&out).contains("minecraft:oak_log"));
     }
 
@@ -562,14 +699,34 @@ mod tests {
 
         let mut sc = ChunkScratch::new();
         let mut out = Vec::new();
-        build_chunk_nbt(0, 0, &cols, &biomes, &pal, &mut sc, &mut out);
+        build_chunk_nbt(
+            0,
+            0,
+            &cols,
+            &biomes,
+            &pal,
+            &mut sc,
+            &CaveSettings::default(),
+            0,
+            &mut out,
+        );
         assert!(String::from_utf8_lossy(&out).contains("minecraft:oak_log"));
 
         // Had `sub_bottom` not lowered the fast-path threshold, the block would be dropped.
         let mut broken = cols.clone();
         broken.sub_bottom = i32::MAX;
         let mut out = Vec::new();
-        build_chunk_nbt(0, 0, &broken, &biomes, &pal, &mut sc, &mut out);
+        build_chunk_nbt(
+            0,
+            0,
+            &broken,
+            &biomes,
+            &pal,
+            &mut sc,
+            &CaveSettings::default(),
+            0,
+            &mut out,
+        );
         assert!(!String::from_utf8_lossy(&out).contains("minecraft:oak_log"));
     }
 }
