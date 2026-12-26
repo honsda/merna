@@ -1715,7 +1715,7 @@ fn editor_world_ui(ui: &mut egui::Ui, ed: &mut Editor, actions: &mut Vec<Act>) {
     });
     ui.horizontal(|ui| {
         ui.checkbox(&mut ed.show_3d, "3D view").on_hover_text(
-            "Read-only orbit view of the painted terrain (drag rotates, wheel zooms)",
+            "Read-only orbit view of the painted terrain (drag rotates, right-drag pans, wheel zooms)",
         );
         if ed.show_3d && ui.button("Reset camera").clicked() {
             ed.cam3d.reset();
@@ -1774,7 +1774,7 @@ fn editor_world_ui(ui: &mut egui::Ui, ed: &mut Editor, actions: &mut Vec<Act>) {
     }
     ui.label(
         RichText::new(if ed.show_3d {
-            "3D preview is read-only · drag orbits · wheel zooms · switch back to paint"
+            "3D preview is read-only · drag orbits · right-drag pans · wheel zooms · switch back to paint"
         } else {
             "Left button paints · right/middle drag pans · wheel zooms around the cursor"
         })

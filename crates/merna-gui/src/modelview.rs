@@ -729,10 +729,24 @@ impl ModelViewer {
     }
 
     fn handle_camera(&mut self, resp: &egui::Response, ctx: &egui::Context) {
-        if resp.dragged() {
-            let d = resp.drag_delta();
-            self.cam.yaw -= d.x * 0.008;
-            self.cam.pitch = (self.cam.pitch + d.y * 0.008).clamp(0.06, 1.52);
+        // Left-drag orbits; right-drag (or middle-drag) slides the target to pan.
+        let (primary, pan_btn, pointer_delta, pointer_pos) = ctx.input(|i| {
+            (
+                i.pointer.primary_down(),
+                i.pointer.secondary_down() || i.pointer.middle_down(),
+                i.pointer.delta(),
+                i.pointer.hover_pos(),
+            )
+        });
+        let over = pointer_pos.map(|p| resp.rect.contains(p)).unwrap_or(false) || resp.dragged();
+        if over {
+            if pan_btn {
+                self.cam
+                    .pan(pointer_delta.x, pointer_delta.y, resp.rect.height());
+            } else if primary {
+                self.cam.yaw -= pointer_delta.x * 0.008;
+                self.cam.pitch = (self.cam.pitch + pointer_delta.y * 0.008).clamp(0.06, 1.52);
+            }
         }
         if resp.hovered() {
             let (scroll, zoom) = ctx.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
@@ -967,7 +981,7 @@ fn overlay(p: &egui::Painter, rect: Rect, m: &RenderModel, drawn: usize) {
         rect.left_top() + Vec2::new(10.0, 26.0),
         Align2::LEFT_TOP,
         format!(
-            "{} of {} faces after culling - drag to orbit - wheel zooms - double-click or R resets",
+            "{} of {} faces after culling - drag to orbit - right-drag to pan - wheel zooms - double-click or R resets",
             drawn,
             m.faces.len()
         ),

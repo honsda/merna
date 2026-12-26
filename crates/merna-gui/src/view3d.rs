@@ -11,8 +11,8 @@
 //! shaders or extra dependencies: the whole view is one `egui::Mesh`, rebuilt from the live rasters
 //! each frame.
 //!
-//! The camera orbits the world centre: drag to rotate, wheel/pinch to zoom, double-click or `R`
-//! to return to the default three-quarter view.
+//! The camera orbits its target: left-drag to rotate, right-drag (or middle-drag) to pan,
+//! wheel/pinch to zoom, double-click or `R` to return to the default three-quarter view.
 
 use crate::editor::Editor;
 use crate::world::{self, WorldMap};
@@ -36,8 +36,10 @@ const FOV: f32 = 52.0 * std::f32::consts::PI / 180.0;
 pub struct Camera3d {
     pub yaw: f32,
     pub pitch: f32,
-    /// Distance from the world centre, in world radii.
+    /// Distance from the target, in world radii.
     pub dist: f32,
+    /// The point the camera orbits and looks at; shifted by panning.
+    pub(crate) target: V3,
 }
 
 impl Default for Camera3d {
@@ -46,6 +48,7 @@ impl Default for Camera3d {
             yaw: -0.85,
             pitch: 0.62,
             dist: 1.0,
+            target: V3::new(0.0, 0.0, 0.0),
         }
     }
 }
@@ -54,6 +57,22 @@ impl Camera3d {
     /// Back to the default three-quarter view.
     pub fn reset(&mut self) {
         *self = Camera3d::default();
+    }
+
+    /// Slide the orbit target so the model follows a screen-space drag of `(dx, dy)` pixels, in a
+    /// view `view_h` pixels tall. Used for right-drag panning.
+    pub(crate) fn pan(&mut self, dx: f32, dy: f32, view_h: f32) {
+        if view_h <= 0.0 {
+            return;
+        }
+        let basis = Basis::new(self);
+        // World units per screen pixel at the target's depth.
+        let world_per_px = (self.dist * 2.55) * 2.0 * (FOV * 0.5).tan() / view_h;
+        let shift = basis
+            .right()
+            .scale(-dx * world_per_px)
+            .add(basis.up().scale(dy * world_per_px));
+        self.target = self.target.add(shift);
     }
 }
 
@@ -70,6 +89,9 @@ impl V3 {
     }
     pub(crate) fn sub(self, o: V3) -> V3 {
         V3::new(self.x - o.x, self.y - o.y, self.z - o.z)
+    }
+    pub(crate) fn add(self, o: V3) -> V3 {
+        V3::new(self.x + o.x, self.y + o.y, self.z + o.z)
     }
     pub(crate) fn scale(self, s: f32) -> V3 {
         V3::new(self.x * s, self.y * s, self.z * s)
@@ -105,11 +127,21 @@ impl Basis {
             cam.pitch.sin(),
             cam.pitch.cos() * cam.yaw.sin(),
         );
-        let eye = dir.scale(cam.dist * 2.55);
-        let f = eye.scale(-1.0).normalized();
+        let eye = cam.target.add(dir.scale(cam.dist * 2.55));
+        let f = cam.target.sub(eye).normalized();
         let r = f.cross(V3::new(0.0, 1.0, 0.0)).normalized();
         let u = r.cross(f).normalized();
         Basis { eye, f, r, u }
+    }
+
+    /// The camera's right axis (screen +x).
+    pub(crate) fn right(&self) -> V3 {
+        self.r
+    }
+
+    /// The camera's up axis (screen -y).
+    pub(crate) fn up(&self) -> V3 {
+        self.u
     }
 
     /// Perspective-project a view-space point, returning screen position and depth.
@@ -728,10 +760,24 @@ pub fn ui_viewport(ui: &mut egui::Ui, ctx: &egui::Context, ed: &mut Editor) {
     }
 
     // -- camera input -------------------------------------------------------
-    if resp.dragged() {
-        let d = resp.drag_delta();
-        ed.cam3d.yaw -= d.x * 0.008;
-        ed.cam3d.pitch = (ed.cam3d.pitch + d.y * 0.008).clamp(0.06, 1.52);
+    // Left-drag orbits; right-drag (or middle-drag) slides the target to pan.
+    let (primary, pan_btn, pointer_delta, pointer_pos) = ctx.input(|i| {
+        (
+            i.pointer.primary_down(),
+            i.pointer.secondary_down() || i.pointer.middle_down(),
+            i.pointer.delta(),
+            i.pointer.hover_pos(),
+        )
+    });
+    let over = pointer_pos.map(|p| rect.contains(p)).unwrap_or(false) || resp.dragged();
+    if over {
+        if pan_btn {
+            ed.cam3d
+                .pan(pointer_delta.x, pointer_delta.y, rect.height());
+        } else if primary {
+            ed.cam3d.yaw -= pointer_delta.x * 0.008;
+            ed.cam3d.pitch = (ed.cam3d.pitch + pointer_delta.y * 0.008).clamp(0.06, 1.52);
+        }
     }
     if resp.hovered() {
         let (scroll, zoom) = ctx.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
@@ -768,7 +814,7 @@ pub fn ui_viewport(ui: &mut egui::Ui, ctx: &egui::Context, ed: &mut Editor) {
         rect.left_top() + Vec2::new(10.0, 26.0),
         Align2::LEFT_TOP,
         format!(
-            "{} x {} blocks - 1:1:1 - drag to orbit - wheel zooms - double-click or R resets",
+            "{} x {} blocks - 1:1:1 - drag to orbit - right-drag to pan - wheel zooms - double-click or R resets",
             ed.world.width, ed.world.height
         ),
         FontId::proportional(11.0),
@@ -984,9 +1030,27 @@ mod tests {
         let mut cam = Camera3d::default();
         cam.yaw = 2.0;
         cam.dist = 4.0;
+        cam.pan(30.0, 12.0, 600.0);
         cam.reset();
         assert_eq!(cam.yaw, Camera3d::default().yaw);
         assert_eq!(cam.pitch, Camera3d::default().pitch);
         assert_eq!(cam.dist, Camera3d::default().dist);
+        assert_eq!(cam.target.x, 0.0);
+        assert_eq!(cam.target.y, 0.0);
+        assert_eq!(cam.target.z, 0.0);
+    }
+
+    #[test]
+    fn panning_slides_the_target() {
+        let mut cam = Camera3d::default();
+        let before = cam.target;
+        cam.pan(40.0, 0.0, 600.0);
+        assert!(
+            (cam.target.x - before.x).abs() + (cam.target.z - before.z).abs() > 1e-4,
+            "a horizontal drag must move the target"
+        );
+        // Panning moves the eye with the target, so the model appears to follow the pointer.
+        let eye = Basis::new(&cam).eye;
+        assert!((eye.x - cam.target.x).abs() + (eye.z - cam.target.z).abs() > 0.0);
     }
 }
