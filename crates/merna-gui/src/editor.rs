@@ -6,8 +6,10 @@
 //! scene directory (four PNGs + meta.json) in a scratch folder and runs the same streaming
 //! `merna_core::export` the CLI uses.
 
+use crate::biomepreview::BiomePreview;
 use crate::brush::{self, Builtin, Mask};
 use crate::icons;
+use crate::pixel::PixelEditor;
 use crate::view3d::Camera3d;
 use crate::world::{self, WorldMap};
 use crate::{JobKind, MernaApp, Outcome, GREEN, MUTED, RED};
@@ -135,6 +137,10 @@ pub struct Editor {
     /// The biome editor is shown in its own floating window (opened from the Biome tool or the
     /// side menu). The same window creates, duplicates, deletes and edits biomes.
     pub biome_window_open: bool,
+    /// Seeded 3D generation preview shown in the biome editor window.
+    pub biome_preview: BiomePreview,
+    /// 16 x 16 custom block texture editor.
+    pub pixel: PixelEditor,
     /// Optional resource pack; imported structure/tree blocks are tinted from its average texture
     /// colours in the 3D preview.
     pub pack: Option<crate::textures::TexturePack>,
@@ -209,6 +215,8 @@ impl Editor {
             show_3d: false,
             cam3d: Camera3d::default(),
             biome_window_open: false,
+            biome_preview: BiomePreview::default(),
+            pixel: PixelEditor::default(),
             pack: None,
             pack_rx: None,
             pack_source: None,
@@ -922,6 +930,28 @@ impl MernaApp {
         ctx.request_repaint();
     }
 
+    /// Open the biome editor without loading a world: a scratch "Biome workshop" scene is
+    /// created on demand, and the biome window is shown over it.
+    pub fn open_biome_workshop(&mut self, ctx: &egui::Context) {
+        if self.editor.is_none() {
+            let w = WorldMap::new_flat(
+                "biome_workshop",
+                "Biome workshop",
+                128,
+                128,
+                64,
+                0,
+                0,
+            );
+            self.editor = Some(Editor::from_world(w, None));
+        }
+        self.mode = Mode::Editor;
+        if let Some(ed) = self.editor.as_mut() {
+            ed.biome_window_open = true;
+        }
+        ctx.request_repaint();
+    }
+
     /// Poll the background scene loader and refresh the editor preview texture when needed.
     pub fn editor_poll(&mut self, ctx: &egui::Context) {
         // Any error in the editor is shown in the bottom status area, which is visible whatever
@@ -1119,6 +1149,9 @@ impl MernaApp {
             if ed.biome_window_open {
                 biome_window(ctx, ed);
             }
+            if ed.pixel.open {
+                crate::pixel::window(ctx, ed);
+            }
         }
         for a in actions {
             match a {
@@ -1173,6 +1206,19 @@ impl MernaApp {
             {
                 self.editor_open_picker(ctx);
             }
+            ui.add_space(8.0);
+            if ui
+                .add(
+                    egui::Button::new("Open biome editor")
+                        .min_size(egui::vec2(230.0, 30.0)),
+                )
+                .on_hover_text(
+                    "Create, edit and preview biomes and 16 x 16 custom block textures without loading a world",
+                )
+                .clicked()
+            {
+                self.open_biome_workshop(ctx);
+            }
             if self.world_loading {
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
@@ -1188,7 +1234,7 @@ impl MernaApp {
             ui.add_space(20.0);
             ui.label(
                 RichText::new(
-                    "Tip: drop a maps folder on this window to edit it. The “Export a maps folder” tab still exports an existing scene as-is.",
+                    "Tip: drop a maps folder on this window to edit it. The “Export a maps folder” tab still exports an existing scene as-is. The Biome editor in the side menu works without a world: it opens a scratch map so you can design biomes, preview generation and save a scene or datapack.",
                 )
                 .small()
                 .color(MUTED),
@@ -2619,21 +2665,116 @@ fn biome_window(ctx: &egui::Context, ed: &mut Editor) {
                     }
                 }
             });
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button("Save map scene")
+                    .on_hover_text(
+                        "Save a paintable map scene (height, water, materials, biomes, meta.json, custom textures and schematics) that exports to Minecraft like any other merna scene",
+                    )
+                    .clicked()
+                {
+                    save_map_scene_from_biome(ed);
+                }
+                if ui
+                    .button("Save datapack")
+                    .on_hover_text(
+                        "Write a Minecraft Java 1.18.2 datapack (pack.mcmeta, data/, README.txt) that generates with these biomes, colours and patch/tree features",
+                    )
+                    .clicked()
+                {
+                    save_datapack_from_biome(ed);
+                }
+            });
             ui.separator();
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    biome_editor(ui, ed);
+                    biome_editor(ui, ctx, ed);
                 });
+            if let Some((msg, is_err)) = &ed.status {
+                ui.separator();
+                ui.label(
+                    RichText::new(msg)
+                        .small()
+                        .color(if *is_err { RED } else { GREEN }),
+                );
+            }
         });
     if !open {
         ed.biome_window_open = false;
     }
 }
 
+/// Native folder picker used by the biome window's save buttons.
+fn pick_folder(title: &str, start: Option<PathBuf>) -> Option<PathBuf> {
+    let mut dlg = rfd::FileDialog::new().set_title(title);
+    if let Some(d) = start {
+        if d.is_dir() {
+            dlg = dlg.set_directory(d);
+        }
+    }
+    dlg.pick_folder()
+}
+
+/// Save the world edited in the biome window as a paintable map scene folder. Reuses the known
+/// scene folder when there is one; otherwise asks for a folder.
+fn save_map_scene_from_biome(ed: &mut Editor) {
+    let dir = match ed.saved_dir.clone() {
+        Some(d) => d,
+        None => match pick_folder(
+            "Choose a folder to save the map scene into (height.png, water.png, materials.png, biomes.png, meta.json, textures)",
+            None,
+        ) {
+            Some(d) => d,
+            None => return,
+        },
+    };
+    match ed.world.save(&dir) {
+        Ok(()) => {
+            ed.saved_dir = Some(dir.clone());
+            ed.world.source_dir = Some(dir.clone());
+            ed.dirty = false;
+            ed.status = Some((format!("Saved map scene to {}", dir.display()), false));
+        }
+        Err(e) => ed.status = Some((format!("Save failed: {e}"), true)),
+    }
+}
+
+/// Write the biome definitions as a Minecraft Java 1.18.2 datapack into a folder the user picks.
+fn save_datapack_from_biome(ed: &mut Editor) {
+    let start = ed.saved_dir.clone().or_else(|| ed.world.source_dir.clone());
+    let Some(dir) = pick_folder(
+        "Choose an empty folder for the biome datapack (pack.mcmeta, data/, README.txt)",
+        start,
+    ) else {
+        return;
+    };
+    let meta = ed.world.to_scene_meta();
+    match merna_core::write_datapack(&dir, &meta) {
+        Ok(report) => {
+            let mut msg = format!(
+                "Wrote datapack to {}: {} biome(s), {} feature(s), {} dimension(s)",
+                dir.display(),
+                report.biomes,
+                report.features,
+                report.dimensions
+            );
+            if !report.skipped.is_empty() {
+                msg.push_str(&format!(
+                    ", {} skipped (see README.txt)",
+                    report.skipped.len()
+                ));
+            }
+            msg.push('.');
+            ed.status = Some((msg, false));
+        }
+        Err(e) => ed.status = Some((format!("Datapack failed: {e}"), true)),
+    }
+}
+
 /// Biome editor: colours, environmental colours, feature densities and ground composition for the
 /// biome currently selected in the swatch grid.
-fn biome_editor(ui: &mut egui::Ui, ed: &mut Editor) {
+fn biome_editor(ui: &mut egui::Ui, ctx: &egui::Context, ed: &mut Editor) {
     if ed.world.biomes.is_empty() {
         return;
     }
@@ -2645,6 +2786,97 @@ fn biome_editor(ui: &mut egui::Ui, ed: &mut Editor) {
         .enumerate()
         .map(|(i, k)| (k.clone(), world::terrain_label(i, k)))
         .collect();
+
+    {
+        let style = ed.world.biomes[sel].style.clone();
+        egui::CollapsingHeader::new("3D generation preview")
+            .default_open(true)
+            .show(ui, |ui| {
+                ed.biome_preview.ui(
+                    ui,
+                    ctx,
+                    &ed.world,
+                    &style,
+                    ed.pack.as_ref(),
+                );
+            });
+    }
+
+    {
+        let list: Vec<(String, [u8; 3])> = ed
+            .world
+            .textures
+            .iter()
+            .map(|t| (t.def.name.clone(), t.def.color))
+            .collect();
+        let mut edit_idx: Option<usize> = None;
+        let mut delete_idx: Option<usize> = None;
+        egui::CollapsingHeader::new("Custom blocks (pixel editor)")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(
+                        "16 x 16 textures painted here become custom:<name> blocks you can use in patch features.",
+                    )
+                    .small()
+                    .color(MUTED),
+                );
+                if list.is_empty() {
+                    ui.label(RichText::new("No custom blocks yet.").small().color(MUTED));
+                }
+                for (i, (name, rgb)) in list.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        let (r, _) =
+                            ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                        ui.painter().rect_filled(
+                            r,
+                            0.0,
+                            Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+                        );
+                        ui.label(RichText::new(format!("custom:{name}")).monospace());
+                        if ui.small_button("Edit").clicked() {
+                            edit_idx = Some(i);
+                        }
+                        if ui.small_button("Delete").clicked() {
+                            delete_idx = Some(i);
+                        }
+                    });
+                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("New 16 x 16 texture")
+                        .on_hover_text("Open the pixel editor with a blank canvas")
+                        .clicked()
+                    {
+                        crate::pixel::open_new(ed);
+                    }
+                    if let Some(i) = ed.pixel.editing {
+                        if i < list.len() && ui.button("Edit open texture").clicked() {
+                            ed.pixel.open = true;
+                        }
+                    }
+                });
+            });
+        if let Some(i) = edit_idx {
+            crate::pixel::open_existing(ed, i);
+        }
+        if let Some(i) = delete_idx {
+            if i < ed.world.textures.len() {
+                let name = ed.world.textures[i].def.name.clone();
+                ed.world.textures.remove(i);
+                ed.dirty = true;
+                if ed.pixel.editing == Some(i) {
+                    ed.pixel.editing = None;
+                } else if let Some(e) = ed.pixel.editing.as_mut() {
+                    if *e > i {
+                        *e -= 1;
+                    }
+                }
+                ed.status = Some((format!("Deleted custom block {name}."), false));
+                ed.biome_preview.new_seed();
+            }
+        }
+    }
 
     let mut do_ground = false;
     let mut do_trees = false;
@@ -2858,8 +3090,18 @@ fn biome_editor(ui: &mut egui::Ui, ed: &mut Editor) {
     egui::CollapsingHeader::new("Feature catalog (scene)")
         .default_open(false)
         .show(ui, |ui| {
-            let (changed, removed) =
-                feature_catalog_ui(ui, &mut ed.world.features, &ed.world.schematics);
+            let custom_names: Vec<String> = ed
+                .world
+                .textures
+                .iter()
+                .map(|t| format!("custom:{}", t.def.name))
+                .collect();
+            let (changed, removed) = feature_catalog_ui(
+                ui,
+                &mut ed.world.features,
+                &ed.world.schematics,
+                &custom_names,
+            );
             if changed {
                 do_features = true;
             }
@@ -3004,6 +3246,7 @@ fn feature_catalog_ui(
     ui: &mut egui::Ui,
     catalog: &mut Vec<FeatureDef>,
     schematics: &[world::SchematicEntry],
+    custom_names: &[String],
 ) -> (bool, Option<String>) {
     let mut changed = false;
     let mut removed: Option<String> = None;
@@ -3099,6 +3342,16 @@ fn feature_catalog_ui(
                                 weight: 10,
                             });
                             changed = true;
+                        }
+                        if !custom_names.is_empty() {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Custom blocks from the pixel editor (use as custom:<name>): {}",
+                                    custom_names.join(", ")
+                                ))
+                                .small()
+                                .color(MUTED),
+                            );
                         }
                     }
                     FeatureKind::Model => {

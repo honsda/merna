@@ -5,8 +5,10 @@
 //! directory (four grayscale PNGs + `meta.json`) that `merna-core` can export or verify.
 
 use merna_core::feature::{builtin_features, FeatureDef};
-use merna_core::meta::{BiomeStyle, GroundMix, SchematicDef, StructureDef};
-use merna_core::png::{write_gray_png, RowReader};
+use merna_core::meta::{
+    BiomeDef, BiomeStyle, GroundMix, SchematicDef, StructureDef, TextureDef,
+};
+use merna_core::png::{read_rgba_png, write_gray_png, write_rgba_png, RowReader};
 use merna_core::schem::{self, Blueprint};
 use merna_core::tree::TreeStyle;
 use merna_core::SceneMeta;
@@ -90,6 +92,76 @@ impl SchematicEntry {
     }
 }
 
+/// Edge length of a custom block texture in the pixel editor (16 x 16 for now).
+pub const TEXTURE_SIZE: usize = 16;
+
+/// A custom block painted in the pixel editor: its definition plus RGBA pixels.
+#[derive(Debug, Clone)]
+pub struct TextureEntry {
+    pub def: TextureDef,
+    /// `TEXTURE_SIZE * TEXTURE_SIZE * 4` bytes, row-major RGBA.
+    pub pixels: Vec<u8>,
+}
+
+impl TextureEntry {
+    /// A fresh texture filled with `color`, fully opaque.
+    pub fn blank(name: &str, color: [u8; 3]) -> TextureEntry {
+        let mut pixels = Vec::with_capacity(TEXTURE_SIZE * TEXTURE_SIZE * 4);
+        for _ in 0..TEXTURE_SIZE * TEXTURE_SIZE {
+            pixels.extend_from_slice(&[color[0], color[1], color[2], 255]);
+        }
+        let mut entry = TextureEntry {
+            def: TextureDef {
+                name: name.to_string(),
+                file: String::new(),
+                color,
+                base: "minecraft:stone".into(),
+            },
+            pixels,
+        };
+        entry.refresh_color();
+        entry
+    }
+
+    /// Recompute the stored average RGB from the pixels (alpha-weighted).
+    pub fn refresh_color(&mut self) {
+        self.def.color = average_color(&self.pixels);
+    }
+
+    /// Average RGB as normalised floats for 3D previews.
+    pub fn color_f32(&self) -> [f32; 3] {
+        [
+            self.def.color[0] as f32 / 255.0,
+            self.def.color[1] as f32 / 255.0,
+            self.def.color[2] as f32 / 255.0,
+        ]
+    }
+}
+
+/// Alpha-weighted average RGB of an RGBA pixel buffer.
+pub fn average_color(pixels: &[u8]) -> [u8; 3] {
+    let mut sum = [0u64; 3];
+    let mut wsum = 0u64;
+    for px in pixels.chunks_exact(4) {
+        let a = px[3] as u64;
+        if a == 0 {
+            continue;
+        }
+        sum[0] += px[0] as u64 * a;
+        sum[1] += px[1] as u64 * a;
+        sum[2] += px[2] as u64 * a;
+        wsum += a;
+    }
+    if wsum == 0 {
+        return [0, 0, 0];
+    }
+    [
+        (sum[0] / wsum) as u8,
+        (sum[1] / wsum) as u8,
+        (sum[2] / wsum) as u8,
+    ]
+}
+
 /// In-memory copy of a scene. `heights` and `water` are world Y values (PNG value - `hoff`);
 /// `mat` indexes the terrain material table and `biome` indexes `biomes`.
 #[derive(Debug, Clone)]
@@ -117,6 +189,8 @@ pub struct WorldMap {
     /// Reusable baked-feature catalog (patches, schematic models, trees). Biomes reference these
     /// by id through `BiomeStyle::features`.
     pub features: Vec<FeatureDef>,
+    /// Custom blocks painted in the pixel editor (16 x 16 RGBA textures).
+    pub textures: Vec<TextureEntry>,
     /// Directory the scene was loaded from (used to keep schematic files in place on save).
     pub source_dir: Option<PathBuf>,
 }
@@ -177,6 +251,7 @@ impl WorldMap {
             schematics: Vec::new(),
             structures: Vec::new(),
             features: builtin_features(),
+            textures: Vec::new(),
             source_dir: None,
         }
     }
@@ -234,6 +309,7 @@ impl WorldMap {
                     schematics: Vec::new(),
                     structures: Vec::new(),
                     features: Vec::new(),
+                    textures: Vec::new(),
                     extra: serde_json::Value::Null,
                 }
             }
@@ -337,6 +413,25 @@ impl WorldMap {
             });
         }
 
+        let mut textures = Vec::new();
+        for def in &meta.textures {
+            if def.name.trim().is_empty() {
+                continue;
+            }
+            let loaded = resolve_relative(&dir, &def.file)
+                .and_then(|p| read_rgba_png(&p, TEXTURE_SIZE as u32, TEXTURE_SIZE as u32));
+            let pixels = match loaded {
+                Ok(Some(px)) if px.len() == TEXTURE_SIZE * TEXTURE_SIZE * 4 => px,
+                _ => TextureEntry::blank(&def.name, [128, 128, 128]).pixels,
+            };
+            let mut entry = TextureEntry {
+                def: def.clone(),
+                pixels,
+            };
+            entry.refresh_color();
+            textures.push(entry);
+        }
+
         Ok(WorldMap {
             id: meta.id,
             title: meta.title,
@@ -358,6 +453,7 @@ impl WorldMap {
             } else {
                 meta.features
             },
+            textures,
             source_dir: Some(dir.to_path_buf()),
         })
     }
@@ -442,6 +538,7 @@ impl WorldMap {
             .map(|b| json!({"key": b.key, "id": b.id, "name": b.name, "style": &b.style}))
             .collect();
         let schematics = self.write_schematics(dir)?;
+        let textures = self.write_textures(dir)?;
         let structures: Vec<serde_json::Value> = self
             .structures
             .iter()
@@ -462,11 +559,113 @@ impl WorldMap {
             "schematics": schematics,
             "structures": structures,
             "features": features,
+            "textures": textures,
         });
         let text = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
         std::fs::write(dir.join("meta.json"), text)
             .map_err(|e| format!("cannot write {}: {e}", dir.join("meta.json").display()))?;
         Ok(())
+    }
+
+    /// The `SceneMeta` a save would write, built in memory. Used by the datapack emitter, which
+    /// only needs the biome definitions, feature catalog and custom block textures.
+    pub fn to_scene_meta(&self) -> SceneMeta {
+        let heights = &self.heights;
+        let mut hmin = i32::MAX;
+        let mut hmax = i32::MIN;
+        for &h in heights {
+            let hy = h.round() as i32;
+            hmin = hmin.min(hy);
+            hmax = hmax.max(hy);
+        }
+        if heights.is_empty() {
+            hmin = 0;
+            hmax = 0;
+        }
+        let terrain = if self.terrain.is_empty() {
+            DEFAULT_TERRAIN.iter().map(|s| s.to_string()).collect()
+        } else {
+            self.terrain.clone()
+        };
+        SceneMeta {
+            id: self.id.clone(),
+            title: self.title.clone(),
+            width: self.width,
+            height: self.height,
+            hoff: self.hoff,
+            hmin,
+            hmax,
+            terrain,
+            biomes: self
+                .biomes
+                .iter()
+                .map(|b| BiomeDef {
+                    key: b.key.clone(),
+                    id: b.id,
+                    name: b.name.clone(),
+                    style: Some(b.style.clone()),
+                })
+                .collect(),
+            palette: Vec::new(),
+            tree_style: self.tree_style,
+            schematics: self.schematics.iter().map(|s| s.def.clone()).collect(),
+            structures: self.structures.clone(),
+            features: self.features.clone(),
+            textures: self.textures.iter().map(|t| t.def.clone()).collect(),
+            extra: serde_json::Value::Null,
+        }
+    }
+
+    /// Write each custom block texture as an RGBA PNG under `dir/textures` and return the
+    /// `meta.textures` entries.
+    fn write_textures(&self, dir: &Path) -> Result<Vec<serde_json::Value>, String> {
+        let mut used = std::collections::HashSet::new();
+        let mut out = Vec::with_capacity(self.textures.len());
+        for (i, entry) in self.textures.iter().enumerate() {
+            let name = entry.def.name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            // Keep an existing in-scene file path when possible; otherwise derive one from the
+            // block name so repeated saves overwrite the same PNG.
+            let rel = if !entry.def.file.trim().is_empty()
+                && resolve_relative(dir, &entry.def.file).is_ok()
+            {
+                entry.def.file.clone()
+            } else {
+                format!("textures/{}.png", unique_slug(name, i, &mut used))
+            };
+            let path = dir.join(&rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+            }
+            write_rgba_png(
+                &path,
+                TEXTURE_SIZE as u32,
+                TEXTURE_SIZE as u32,
+                &entry.pixels,
+            )?;
+            out.push(json!({
+                "name": name,
+                "file": rel,
+                "color": entry.def.color,
+                "base": entry.def.base,
+            }));
+        }
+        Ok(out)
+    }
+
+    /// Map a feature block name (`custom:<name>`) to its texture colour, if it is a custom block.
+    pub fn custom_color(&self, block_name: &str) -> Option<[f32; 3]> {
+        let name = block_name
+            .trim()
+            .strip_prefix("custom:")
+            .or_else(|| block_name.trim().strip_prefix("minecraft:custom:"))?;
+        self.textures
+            .iter()
+            .find(|t| t.def.name.eq_ignore_ascii_case(name))
+            .map(|t| t.color_f32())
     }
 
     /// Store the scene's custom models under `dir/schematics` and return the `meta.schematics`
@@ -538,6 +737,22 @@ fn unique_slug(label: &str, index: usize, used: &mut std::collections::HashSet<S
         n += 1;
     }
     name
+}
+
+/// Resolve a scene-relative path, refusing absolute paths, `..` escapes and empty names.
+fn resolve_relative(dir: &Path, rel: &str) -> Result<PathBuf, String> {
+    let rel = rel.trim();
+    if rel.is_empty() {
+        return Err("empty relative path".into());
+    }
+    let p = Path::new(rel);
+    if p.is_absolute()
+        || p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::Prefix(_)))
+    {
+        return Err(format!("relative path {rel:?} escapes the scene folder"));
+    }
+    Ok(dir.join(p))
 }
 
 /// True when `path` already holds exactly the pixels `want` (used to skip rewriting unchanged
@@ -1207,5 +1422,70 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn textures_roundtrip_through_scene_folder() {
+        let dir = std::env::temp_dir().join(format!("merna_world_tex_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut w = WorldMap::new_flat("t", "Test", 8, 8, 64, 0, 0);
+        let mut entry = TextureEntry::blank("mossy_rock", [10, 20, 30]);
+        // Paint a recognisable 2x2 corner and give the block a non-default base.
+        for (x, z, rgba) in [
+            (0u8, 0u8, [255u8, 0u8, 0u8, 255u8]),
+            (1, 0, [0, 255, 0, 255]),
+            (0, 1, [0, 0, 255, 255]),
+            (1, 1, [255, 255, 255, 0]),
+        ] {
+            let i = ((z as usize * TEXTURE_SIZE + x as usize) * 4) as usize;
+            entry.pixels[i..i + 4].copy_from_slice(&rgba);
+        }
+        entry.refresh_color();
+        entry.def.base = "minecraft:moss_block".into();
+        w.textures.push(entry);
+        w.save(&dir).unwrap();
+
+        // The PNG is stored under textures/ and referenced from meta.textures.
+        let png = dir.join("textures/mossy_rock.png");
+        assert!(png.is_file(), "texture PNG should be written");
+        let meta: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("meta.json")).unwrap())
+                .unwrap();
+        assert_eq!(meta["textures"][0]["name"], "mossy_rock");
+        assert_eq!(meta["textures"][0]["file"], "textures/mossy_rock.png");
+        assert_eq!(meta["textures"][0]["base"], "minecraft:moss_block");
+
+        let back = WorldMap::load(&dir).unwrap();
+        assert_eq!(back.textures.len(), 1);
+        let t = &back.textures[0];
+        assert_eq!(t.def.name, "mossy_rock");
+        assert_eq!(t.def.base, "minecraft:moss_block");
+        assert_eq!(t.def.file, "textures/mossy_rock.png");
+        assert_eq!(t.pixels, w.textures[0].pixels, "pixels must survive the roundtrip");
+        assert_eq!(t.def.color, w.textures[0].def.color);
+        assert_eq!(back.custom_color("custom:mossy_rock"), Some(t.color_f32()));
+
+        // Saving again into the same folder keeps the same PNG path (no duplicate files).
+        back.save(&dir).unwrap();
+        let again = WorldMap::load(&dir).unwrap();
+        assert_eq!(again.textures.len(), 1);
+        assert_eq!(again.textures[0].def.file, "textures/mossy_rock.png");
+        let count = std::fs::read_dir(dir.join("textures")).unwrap().count();
+        assert_eq!(count, 1, "re-saving must not leave stale or duplicate PNGs");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scene_meta_carries_biomes_features_and_textures() {
+        let mut w = WorldMap::new_flat("t", "Test", 8, 8, 64, 0, 0);
+        w.biomes[0].key = "mypack:grove".into();
+        w.textures.push(TextureEntry::blank("glow", [1, 2, 3]));
+        let meta = w.to_scene_meta();
+        assert_eq!(meta.biomes.len(), w.biomes.len());
+        assert_eq!(meta.biomes[0].key, "mypack:grove");
+        assert_eq!(meta.features.len(), w.features.len());
+        assert_eq!(meta.textures.len(), 1);
+        assert_eq!(meta.textures[0].name, "glow");
+        assert_eq!(meta.width, 8);
     }
 }

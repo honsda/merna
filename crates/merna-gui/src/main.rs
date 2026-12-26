@@ -10,10 +10,12 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod biomepreview;
 mod brush;
 mod editor;
 mod icons;
 mod modelview;
+mod pixel;
 mod scene;
 mod textures;
 mod view3d;
@@ -1262,26 +1264,18 @@ impl eframe::App for MernaApp {
                 ui.add_space(8.0);
                 ui.separator();
                 ui.add_space(6.0);
-                let has_world = self.editor.is_some();
                 let biome_open = self.mode == Mode::Editor
                     && self.editor.as_ref().is_some_and(|ed| ed.biome_window_open);
                 let resp = ui
-                    .add_enabled_ui(has_world, |ui| {
-                        ui.add_sized(
-                            [ui.available_width(), 28.0],
-                            egui::SelectableLabel::new(biome_open, RichText::new("Biome editor")),
-                        )
-                    })
-                    .inner
-                    .on_hover_text(
-                        "Open the biome editor window to create, copy, delete and edit biomes",
+                    .add_sized(
+                        [ui.available_width(), 28.0],
+                        egui::SelectableLabel::new(biome_open, RichText::new("Biome editor")),
                     )
-                    .on_disabled_hover_text("Open or create a world first");
+                    .on_hover_text(
+                        "Open the biome editor window to create, copy, delete and edit biomes - works without loading a world",
+                    );
                 if resp.clicked() {
-                    self.mode = Mode::Editor;
-                    if let Some(ed) = self.editor.as_mut() {
-                        ed.biome_window_open = true;
-                    }
+                    self.open_biome_workshop(ctx);
                 }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     ui.add_space(4.0);

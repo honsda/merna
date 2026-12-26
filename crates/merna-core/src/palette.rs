@@ -61,6 +61,9 @@ pub struct Material {
 pub struct Palette {
     pub blocks: Vec<BlockDef>,
     pub materials: Vec<Material>,
+    /// Editor custom blocks: `custom:<name>` resolves to the vanilla block state used when the
+    /// scene is exported (custom blocks need a resource pack to show their painted texture).
+    pub custom: HashMap<String, BlockDef>,
 }
 
 fn norm(s: &str) -> String {
@@ -129,7 +132,11 @@ impl Palette {
                 profile: default_profile(i as u8).to_string(),
             });
         }
-        Palette { blocks, materials }
+        Palette {
+            blocks,
+            materials,
+            custom: HashMap::new(),
+        }
     }
 
     /// Resolve `meta.terrain` + `meta.palette` into a table.
@@ -139,6 +146,24 @@ impl Palette {
     /// in one section palette, so that is rejected with a clear message.
     pub fn from_meta(meta: &SceneMeta) -> Result<Palette, String> {
         let mut pal = Palette::builtin();
+        // Custom blocks painted in the editor: `custom:<name>` stands in for the chosen base.
+        for t in &meta.textures {
+            let name = t.name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            let base = if t.base.trim().is_empty() {
+                "minecraft:stone"
+            } else {
+                t.base.trim()
+            };
+            let def = parse_block(base).unwrap_or(BlockDef {
+                name: "minecraft:stone".into(),
+                props: Vec::new(),
+            });
+            pal.custom
+                .insert(format!("custom:{}", name.to_ascii_lowercase()), def);
+        }
         let mut index: HashMap<String, usize> = pal
             .materials
             .iter()
@@ -229,7 +254,13 @@ impl Palette {
 
     /// Add a block state to the table (or return its existing id). The table may hold
     /// [`MAX_BLOCKS`] entries; trees and structures intern their blocks through this.
-    pub fn add(&mut self, def: BlockDef) -> Result<u16, String> {
+    /// Custom block names (`custom:<name>` from `meta.textures`) resolve to their base block.
+    pub fn add(&mut self, mut def: BlockDef) -> Result<u16, String> {
+        if def.props.is_empty() {
+            if let Some(base) = self.custom.get(&def.name.to_ascii_lowercase()) {
+                def = base.clone();
+            }
+        }
         if let Some(i) = self.blocks.iter().position(|b| *b == def) {
             return Ok(i as u16);
         }
@@ -362,5 +393,21 @@ mod tests {
         let b = parse_block("grass_block[snowy=false]").unwrap();
         assert_eq!(b.name, "minecraft:grass_block");
         assert_eq!(b.props, vec![("snowy".to_string(), "false".to_string())]);
+    }
+
+    #[test]
+    fn custom_texture_blocks_resolve_to_their_base() {
+        let json = r#"{"id":"t","width":16,"height":16,"hoff":16,
+            "textures":[{"name":"mossy_rock","file":"textures/mossy_rock.png","color":[90,120,70],"base":"minecraft:moss_block"}]}"#;
+        let m = SceneMeta::parse(json).unwrap();
+        let mut p = Palette::from_meta(&m).unwrap();
+        let id = p.add(parse_block("custom:mossy_rock").unwrap()).unwrap();
+        assert_eq!(p.name(id), "minecraft:moss_block");
+        // Case-insensitive, matching the pixel editor's slugged names.
+        let id2 = p.add(parse_block("custom:Mossy_Rock").unwrap()).unwrap();
+        assert_eq!(id, id2);
+        // A custom name with no texture definition stays as written.
+        let raw = p.add(parse_block("custom:unknown").unwrap()).unwrap();
+        assert_eq!(p.name(raw), "custom:unknown");
     }
 }

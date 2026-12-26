@@ -31,6 +31,7 @@
 //! ```
 
 pub mod chunk;
+pub mod datapack;
 pub mod feature;
 pub mod job;
 pub mod level;
@@ -47,6 +48,7 @@ pub mod version;
 
 use std::fmt;
 
+pub use datapack::{write_datapack, DatapackReport};
 pub use job::{export, region_path, CancelToken, ExportOptions, ExportReport, Progress};
 pub use meta::{PaletteDef, SceneMeta};
 pub use palette::Palette;

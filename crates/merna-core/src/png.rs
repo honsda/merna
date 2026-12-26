@@ -95,6 +95,39 @@ impl RowReader {
         }
         Ok(true)
     }
+
+    /// Read the next row converted to RGBA8 (`width * 4` bytes). Returns `Ok(false)` at end of
+    /// image. Used for loading custom block textures.
+    pub fn read_row_rgba(&mut self, dst: &mut [u8]) -> Result<bool, String> {
+        let w = self.width as usize;
+        if dst.len() < w * 4 {
+            return Err("png: destination RGBA row buffer too small".into());
+        }
+        let row = match self
+            .decoder
+            .next_row()
+            .map_err(|e| format!("png: decode error: {e}"))?
+        {
+            Some(r) => r,
+            None => return Ok(false),
+        };
+        let d = row.data();
+        let ch = self.channels;
+        if d.len() < w * ch {
+            return Err("png: short row".into());
+        }
+        for i in 0..w {
+            let px = &d[i * ch..i * ch + ch];
+            let (r, g, b, a) = match ch {
+                1 => (px[0], px[0], px[0], 255),
+                2 => (px[0], px[0], px[0], px[1]),
+                3 => (px[0], px[1], px[2], 255),
+                _ => (px[0], px[1], px[2], px[3]),
+            };
+            dst[i * 4..i * 4 + 4].copy_from_slice(&[r, g, b, a]);
+        }
+        Ok(true)
+    }
 }
 
 /// Write an 8-bit grayscale PNG (`width * height` bytes, row-major, first channel per pixel).
@@ -128,6 +161,55 @@ pub fn write_gray_png(path: &Path, width: u32, height: u32, data: &[u8]) -> Resu
         .finish()
         .map_err(|e| format!("png: {}: {e}", path.display()))?;
     Ok(())
+}
+
+/// Write an 8-bit RGBA PNG (`width * height * 4` bytes, row-major). Used for custom block
+/// textures painted in the editor.
+pub fn write_rgba_png(path: &Path, width: u32, height: u32, data: &[u8]) -> Result<(), String> {
+    let px = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "png: image dimensions overflow".to_string())?;
+    if data.len() < px {
+        return Err(format!(
+            "png: {}: need {px} bytes for {width}x{height} RGBA, got {}",
+            path.display(),
+            data.len()
+        ));
+    }
+    let file =
+        File::create(path).map_err(|e| format!("png: cannot create {}: {e}", path.display()))?;
+    let w = std::io::BufWriter::with_capacity(1 << 16, file);
+    let mut enc = png::Encoder::new(w, width, height);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut writer = enc
+        .write_header()
+        .map_err(|e| format!("png: {}: {e}", path.display()))?;
+    writer
+        .write_image_data(&data[..px])
+        .map_err(|e| format!("png: {}: {e}", path.display()))?;
+    writer
+        .finish()
+        .map_err(|e| format!("png: {}: {e}", path.display()))?;
+    Ok(())
+}
+
+/// Read a whole RGBA image into `width * height * 4` bytes (grey/RGB images are expanded,
+/// alpha defaults to 255; the result is `None` when the image is not `width` x `height`).
+pub fn read_rgba_png(path: &Path, width: u32, height: u32) -> Result<Option<Vec<u8>>, String> {
+    let mut rd = RowReader::open(path)?;
+    if rd.width() != width || rd.height() != height {
+        return Ok(None);
+    }
+    let mut out = vec![0u8; (width * height * 4) as usize];
+    let stride = width as usize * 4;
+    for y in 0..height as usize {
+        if !rd.read_row_rgba(&mut out[y * stride..(y + 1) * stride])? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(out))
 }
 
 /// A streaming grayscale PNG writer: one `width`-byte row at a time, so a

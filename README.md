@@ -69,7 +69,7 @@ A WorldPainter-style editor over the same engine. The side menu has three sectio
   zoomable, pannable 2D viewport with undo/redo and a live shaded preview. Tools: **Height**
   (raise/lower/flatten/smooth), **Water** (fill/dry), **Material** and **Biome** (paint any of the
   ten surface materials or any biome in the scene, plus a **Biome editor** window (also listed in
-  the side menu) that creates, duplicates and deletes biomes and edits the name, namespace and key,
+  the side menu and usable without loading a world) that creates, duplicates and deletes biomes and edits the name, namespace and key,
   numeric id, colours, plant densities, a weighted ground mix and baked features — vanilla biomes
   keep their fixed namespace and key while custom biomes can use `minecraft:` or their own
   namespace; surface patches (grass,
@@ -85,6 +85,43 @@ A WorldPainter-style editor over the same engine. The side menu has three sectio
   their real shapes with the correct face textures.
 * **Export a maps folder** — the classic front end: pick a maps folder, tune threads, compression,
   seed and level name, then export (optionally verifying block-for-block), with live progress.
+
+### The biome editor
+
+The **Biome editor** is its own window and works without loading a world: pick it in the side menu
+(or **Open biome editor** on the welcome screen) and merna creates a scratch 128 × 128 *Biome
+workshop* map behind it, so the full editor and 3D view stay usable while you design.
+
+* **Biomes** — create, duplicate and delete biomes, edit name, namespace/key and numeric id, colours
+  (grass, foliage, water, water fog, fog, sky), the weighted ground mix (smooth clumps or rough
+  speckle) and baked features. Vanilla biomes lock their namespace and key; custom biomes are free
+  to use `minecraft:` or their own namespace. The shared feature catalog is editable from the same
+  window (patches of weighted block states, schematic models, built-in trees) and lists your custom
+  blocks as `custom:<name>`.
+* **Seeded 3D generation preview** — a 64 × 64 plot generated from the biome's ground mix, terrain
+  noise, patches, trees and schematic models with the same deterministic scatter helpers the
+  exporter uses. **New seed** rerolls it, **Loop seeds** cycles a fresh seed every 1.5 seconds;
+  left-drag orbits, right-drag pans and the wheel zooms. The preview is cached and rebuilds only
+  when the style, seed, feature catalog or custom textures change.
+* **Custom blocks (16 × 16 pixel editor)** — a dedicated window with Pencil, Eraser, Flood fill and
+  Picker tools, a 24-colour palette, custom colour picker, hover outline, undo, clear and right-drag
+  erase. Saving stores the RGBA PNG as `textures/<name>.png` plus a `meta.textures` entry (name,
+  file, average colour, base block) and registers `custom:<name>`. Reference it from any patch
+  feature; previews tint it with the painted average colour. On export the block uses its chosen
+  vanilla **base** block state, so the scene always exports cleanly; seeing the painted texture in
+  game needs a resource pack (or a mod) that retextures that base block.
+* **Save map scene** — writes the usual paintable scene folder (`height.png`, `water.png`,
+  `materials.png`, `biomes.png`, `meta.json`, `textures/`, `schematics/`), which the editor and
+  `merna export` turn into a Minecraft world as usual.
+* **Save datapack** — writes a Minecraft Java **1.18.2** datapack (`pack_format` 9) that
+  *generates* from the editor definitions: `data/<namespace>/worldgen/biome/<path>.json` with
+  colours, climate, category and feature list, `data/merna/worldgen/configured_feature/*.json` and
+  `placed_feature/*.json` for patches and trees (the built-in `merna:` tree configs), one custom
+  dimension per biome under `data/merna/dimension/` using the pack's own
+  `merna:overworld_like` dimension type (vanilla overworld noise settings, biome fixed), and a
+  `README.txt` with usage and limitations. Limitations: schematic model features are skipped and
+  listed in the report; custom block textures export as their base block; the painted map, water
+  level and ground mix are not part of a biome datapack.
 
 ### Creating and opening worlds
 
@@ -113,6 +150,7 @@ Live progress during a 4096 × 4096 export, with **Cancel** (stops after the cur
 | **Data → maps** | GeoTIFF rasters + GeoPackage/GeoJSON/Shapefile vectors, CRS reprojection, hydrology, two-pass material/biome rules, custom palettes |
 | **HTTP API** | `merna serve` exposes export/verify/status as JSON endpoints |
 | **Editor** | brushes, biome editor with baked features (patches, models, trees), undo/redo, live 2D preview, 3D orbit view, model review with textures |
+| **Biome workshop** | standalone biome editor (no world needed): seeded 3D generation preview with seed loop, 16 x 16 custom block pixel editor, save as a paintable map scene or a generating 1.18.2 datapack |
 | **Verification** | world-vs-maps (blocks, heightmaps, biomes) and world-vs-WorldPainter-reference |
 
 ---
@@ -252,7 +290,8 @@ merna-gui --maps C:\path\to\scene --out C:\path\to\world   # open a scene with t
 ```
 
 `merna gui` (and the bare `merna` launcher) returns immediately and detaches the window, so it never
-hangs a script or a terminal. See [Feature previews](#feature-previews) for the editor tour.
+hangs a script or a terminal. The **Biome editor** entry in the side menu works without loading a
+world. See [Feature previews](#feature-previews) for the editor tour.
 
 ### Minecraft versions and saves
 

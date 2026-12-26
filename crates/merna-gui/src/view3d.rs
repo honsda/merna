@@ -471,6 +471,18 @@ fn build_quads_pack(
     rect: Rect,
     pack: Option<&crate::textures::TexturePack>,
 ) -> Vec<Quad> {
+    build_quads_pack_ext(w, cam, rect, pack, None)
+}
+
+/// [`build_quads_pack`] with optional extra feature voxels and per-column ground tint (biome
+/// preview plots).
+fn build_quads_pack_ext(
+    w: &WorldMap,
+    cam: &Camera3d,
+    rect: Rect,
+    pack: Option<&crate::textures::TexturePack>,
+    extras: Option<&QuadExtras>,
+) -> Vec<Quad> {
     let width = w.width as usize;
     let height = w.height as usize;
     if width == 0 || height == 0 {
@@ -486,7 +498,9 @@ fn build_quads_pack(
     let ext = (width.max(height) as f32 * 0.5).max(1.0);
     let inv = 1.0 / ext;
     let (cx, cz) = (width as f32 * 0.5, height as f32 * 0.5);
-    let cy = (w.min_y() + w.max_y()) as f32 * 0.5;
+    let cy = extras
+        .and_then(|e| e.center_y)
+        .unwrap_or((w.min_y() + w.max_y()) as f32 * 0.5);
     // True 1:1:1 blocks: the same scale on every axis, so a one-block step is square.
     let nrm = |x: f32, y: f32, z: f32| V3::new((x - cx) * inv, (y - cy) * inv, (z - cz) * inv);
 
@@ -494,6 +508,7 @@ fn build_quads_pack(
     let mut top = vec![0f32; n];
     let mut wet = vec![f32::NEG_INFINITY; n];
     let mut mat = vec![0u8; n];
+    let mut tint: Vec<Option<[f32; 3]>> = vec![None; n];
     let mut tree_code = vec![0u8; n];
     let mut lowest = f32::MAX;
     for j in 0..rows {
@@ -509,6 +524,9 @@ fn build_quads_pack(
                 wet[k] = w.water[s].round().max(h + 1.0);
             }
             mat[k] = w.mat[s];
+            tint[k] = extras
+                .and_then(|e| e.tint)
+                .and_then(|t| t.get(s).copied().flatten());
             tree_code[k] = w.tree.get(s).copied().unwrap_or(0);
         }
     }
@@ -524,7 +542,7 @@ fn build_quads_pack(
             let k = j * cols + i;
             // `h` is the top solid block's Y; its top surface is the block boundary at h + 1.
             let top_y = top[k] + 1.0;
-            let base = world::material_color(mat[k], top[k] as i32);
+            let base = tint[k].unwrap_or_else(|| world::material_color(mat[k], top[k] as i32));
             // A faint checker makes individual blocks readable on flat terrain.
             let checker = if (x0 + z0) % 2 == 0 { 1.0 } else { 0.96 };
             let tinted = [base[0] * checker, base[1] * checker, base[2] * checker];
@@ -708,6 +726,13 @@ fn build_quads_pack(
         );
     }
 
+    // Extra feature voxels (biome preview plots) sit in the same culled voxel pass as trees and
+    // models; existing voxels win where they overlap.
+    if let Some(extras) = extras {
+        for (&key, &col) in extras.vox {
+            vox.entry(key).or_insert(col);
+        }
+    }
     if !vox.is_empty() {
         push_voxels(&mut quads, &basis, rect, &nrm, &vox);
     }
@@ -752,14 +777,13 @@ pub(crate) fn mesh_from(quads: &mut [Quad], texture_id: egui::TextureId) -> Mesh
     mesh
 }
 
-/// Draw the 3D preview into the whole available viewport area.
-pub fn ui_viewport(ui: &mut egui::Ui, ctx: &egui::Context, ed: &mut Editor) {
-    let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
-    if !rect.is_positive() {
-        return;
-    }
-
-    // -- camera input -------------------------------------------------------
+/// Handle orbit / pan / zoom input for an allocated 3D viewport rectangle.
+pub(crate) fn camera_input(
+    ctx: &egui::Context,
+    rect: Rect,
+    resp: &egui::Response,
+    cam: &mut Camera3d,
+) {
     // Left-drag orbits; right-drag (or middle-drag) slides the target to pan.
     let (primary, pan_btn, pointer_delta, pointer_pos) = ctx.input(|i| {
         (
@@ -772,23 +796,41 @@ pub fn ui_viewport(ui: &mut egui::Ui, ctx: &egui::Context, ed: &mut Editor) {
     let over = pointer_pos.map(|p| rect.contains(p)).unwrap_or(false) || resp.dragged();
     if over {
         if pan_btn {
-            ed.cam3d
-                .pan(pointer_delta.x, pointer_delta.y, rect.height());
+            cam.pan(pointer_delta.x, pointer_delta.y, rect.height());
         } else if primary {
-            ed.cam3d.yaw -= pointer_delta.x * 0.008;
-            ed.cam3d.pitch = (ed.cam3d.pitch + pointer_delta.y * 0.008).clamp(0.06, 1.52);
+            cam.yaw -= pointer_delta.x * 0.008;
+            cam.pitch = (cam.pitch + pointer_delta.y * 0.008).clamp(0.06, 1.52);
         }
     }
     if resp.hovered() {
         let (scroll, zoom) = ctx.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
         if scroll.abs() > 0.01 || (zoom - 1.0).abs() > 0.001 {
             let factor = (-scroll * 0.0018).exp() / zoom.max(0.01);
-            ed.cam3d.dist = (ed.cam3d.dist * factor).clamp(0.15, 6.0);
+            cam.dist = (cam.dist * factor).clamp(0.15, 6.0);
         }
     }
     if resp.double_clicked() || (resp.hovered() && ctx.input(|i| i.key_pressed(egui::Key::R))) {
-        ed.cam3d.reset();
+        cam.reset();
     }
+}
+
+/// Extra decorations for [`build_quads_pack`]: feature voxels and per-column ground colours.
+pub(crate) struct QuadExtras<'a> {
+    pub vox: &'a HashMap<(i32, i32, i32), [f32; 3]>,
+    /// Per world column (`z * width + x`) override for the ground colour.
+    pub tint: Option<&'a [Option<[f32; 3]>]>,
+    /// Vertical centre of the model in world Y (defaults to the raster's nominal mid-height).
+    pub center_y: Option<f32>,
+}
+
+/// Draw the 3D preview into the whole available viewport area.
+pub fn ui_viewport(ui: &mut egui::Ui, ctx: &egui::Context, ed: &mut Editor) {
+    let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+    if !rect.is_positive() {
+        return;
+    }
+
+    camera_input(ctx, rect, &resp, &mut ed.cam3d);
 
     let painter = ui.painter_at(rect);
     painter.rect_filled(
@@ -820,6 +862,56 @@ pub fn ui_viewport(ui: &mut egui::Ui, ctx: &egui::Context, ed: &mut Editor) {
         FontId::proportional(11.0),
         Color32::from_rgb(150, 158, 172),
     );
+}
+
+/// Draw a biome generation plot at a fixed height. Returns the viewport response (so callers can
+/// tell whether the pointer interacted with it).
+pub(crate) fn ui_plot(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    plot: &crate::biomepreview::Plot,
+    cam: &mut Camera3d,
+    pack: Option<&crate::textures::TexturePack>,
+    title: &str,
+    hint: &str,
+    height: f32,
+) -> egui::Response {
+    let width = ui.available_width().max(120.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click_and_drag());
+    if !rect.is_positive() {
+        return resp;
+    }
+    camera_input(ctx, rect, &resp, cam);
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(
+        rect,
+        egui::CornerRadius::ZERO,
+        Color32::from_rgb(18, 22, 30),
+    );
+    let extras = QuadExtras {
+        vox: &plot.vox,
+        tint: Some(&plot.top_tint),
+        center_y: Some(plot.center_y),
+    };
+    let mut quads = build_quads_pack_ext(&plot.world, cam, rect, pack, Some(&extras));
+    if !quads.is_empty() {
+        painter.add(Shape::mesh(quads_to_mesh(&mut quads)));
+    }
+    painter.text(
+        rect.left_top() + Vec2::new(8.0, 6.0),
+        Align2::LEFT_TOP,
+        title,
+        FontId::proportional(12.0),
+        Color32::from_rgb(212, 218, 230),
+    );
+    painter.text(
+        rect.left_top() + Vec2::new(8.0, 22.0),
+        Align2::LEFT_TOP,
+        hint,
+        FontId::proportional(10.0),
+        Color32::from_rgb(150, 158, 172),
+    );
+    resp
 }
 
 #[cfg(test)]

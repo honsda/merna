@@ -339,6 +339,21 @@ impl SchematicDef {
     }
 }
 
+/// One custom block texture painted in the editor's pixel editor.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct TextureDef {
+    /// Logical block name, referenced from feature patches as `custom:<name>`.
+    pub name: String,
+    /// File relative to the scene directory, e.g. `textures/mossy_rock.png`.
+    pub file: String,
+    /// Average RGB colour, used to tint the block in editor previews.
+    pub color: [u8; 3],
+    /// Vanilla block state used when the scene is exported (custom blocks only show their
+    /// painted texture in game with a resource pack). Empty means `minecraft:stone`.
+    pub base: String,
+}
+
 /// One stamped structure placement (bottom-centre at `x, z` on the surface).
 #[derive(Debug, Clone, Serialize, serde::Deserialize, Default)]
 pub struct StructureDef {
@@ -386,6 +401,9 @@ pub struct SceneMeta {
     /// `BiomeStyle::features`.
     #[serde(default)]
     pub features: Vec<FeatureDef>,
+    /// Custom block textures painted in the editor (`textures/<name>.png`).
+    #[serde(default)]
+    pub textures: Vec<TextureDef>,
     /// `waterCells` etc. are kept out of the struct on purpose.
     #[serde(skip)]
     pub extra: serde_json::Value,
@@ -464,6 +482,10 @@ impl SceneMeta {
             .get("features")
             .and_then(|v| serde_json::from_value::<Vec<FeatureDef>>(v.clone()).ok())
             .unwrap_or_default();
+        let textures = value
+            .get("textures")
+            .and_then(|v| serde_json::from_value::<Vec<TextureDef>>(v.clone()).ok())
+            .unwrap_or_default();
         Ok(SceneMeta {
             id,
             title,
@@ -479,6 +501,7 @@ impl SceneMeta {
             schematics,
             structures,
             features,
+            textures,
             extra: value,
         })
     }
