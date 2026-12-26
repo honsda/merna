@@ -128,6 +128,8 @@ pub struct Editor {
     /// Show the read-only 3D preview instead of the painting viewport.
     pub show_3d: bool,
     pub cam3d: Camera3d,
+    /// The biome editor is shown in its own floating window (opened from the Biome tool).
+    pub biome_window_open: bool,
     /// Optional resource pack; imported structure/tree blocks are tinted from its average texture
     /// colours in the 3D preview.
     pub pack: Option<crate::textures::TexturePack>,
@@ -201,6 +203,7 @@ impl Editor {
             status: None,
             show_3d: false,
             cam3d: Camera3d::default(),
+            biome_window_open: false,
             pack: None,
             pack_rx: None,
             pack_source: None,
@@ -1107,6 +1110,11 @@ impl MernaApp {
                         ui.add_space(10.0);
                     });
             });
+        if let Some(ed) = self.editor.as_mut() {
+            if ed.biome_window_open {
+                biome_window(ctx, ed);
+            }
+        }
         for a in actions {
             match a {
                 Act::NewWorld => self.new_dialog = Some(NewWorldForm::default()),
@@ -2086,7 +2094,18 @@ fn editor_tools_ui(ui: &mut egui::Ui, ed: &mut Editor, _actions: &mut Vec<Act>) 
                 .map(|(i, b)| (i, format!("{} ({})", b.name, b.id), b.style.grass_rgb()))
                 .collect();
             swatch_grid(ui, &items, &mut ed.biome, 10);
-            biome_editor(ui, ed);
+            ui.horizontal(|ui| {
+                if ui
+                    .button("Edit biome...")
+                    .on_hover_text("Open this biome's editor in its own window")
+                    .clicked()
+                {
+                    ed.biome_window_open = true;
+                }
+                if ed.biome_window_open {
+                    ui.label(RichText::new("window open").small().color(MUTED));
+                }
+            });
         }
         Tool::Tree => {
             ui.label(RichText::new("Painted tree").small().color(MUTED));
@@ -2349,6 +2368,33 @@ fn draw_tool_glyph(p: &egui::Painter, r: egui::Rect, tool: Tool) {
         Tool::Structure => &icons::STRUCTURE,
     };
     icons::draw(p, r, bmp);
+}
+
+/// The biome editor as its own floating window. It edits whichever biome is selected in the Biome
+/// tool's swatch grid, so picking another swatch retargets the open window.
+fn biome_window(ctx: &egui::Context, ed: &mut Editor) {
+    if ed.world.biomes.is_empty() {
+        ed.biome_window_open = false;
+        return;
+    }
+    let mut open = true;
+    egui::Window::new("Biome editor")
+        .id(egui::Id::new("merna_biome_editor"))
+        .open(&mut open)
+        .default_size([380.0, 560.0])
+        .min_width(320.0)
+        .resizable(true)
+        .collapsible(false)
+        .show(ctx, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    biome_editor(ui, ed);
+                });
+        });
+    if !open {
+        ed.biome_window_open = false;
+    }
 }
 
 /// Biome editor: colours, environmental colours, feature densities and ground composition for the

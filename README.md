@@ -68,8 +68,8 @@ A WorldPainter-style editor over the same engine. The side menu has three sectio
 * **World editor** — create a flat world or load a scene folder, then paint with brushes on a
   zoomable, pannable 2D viewport with undo/redo and a live shaded preview. Tools: **Height**
   (raise/lower/flatten/smooth), **Water** (fill/dry), **Material** and **Biome** (paint any of the
-  ten surface materials or any biome in the scene, plus a full biome editor for colours, plant
-  densities and a weighted ground mix), **Trees** (paint oak/birch/spruce/mixed, or imported models),
+  ten surface materials or any biome in the scene, plus a biome editor that opens in its own window
+  for colours, plant densities and a weighted ground mix), **Trees** (paint oak/birch/spruce/mixed, or imported models),
   **Structures** (stamp an imported `.schem`/`.litematic`), and an eraser. The 2D view is pixel-aligned
   so zoomed-in blocks stay crisp. A read-only **3D view** shows the painted terrain and water as
   flat-shaded blocks; drag to orbit, right-drag to pan, wheel to zoom.
