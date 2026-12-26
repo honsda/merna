@@ -1046,6 +1046,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A biome added in the editor keeps its key, numeric id, name and style across save/load, and
+    /// columns painted with it still point at it after reopening.
+    #[test]
+    fn new_biome_roundtrips_through_meta() {
+        let dir = std::env::temp_dir().join(format!("merna_world_newbiome_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut w = WorldMap::new_flat("t", "Test", 8, 8, 64, 0, 0);
+        let idx = w.biomes.len();
+        let mut style = BiomeStyle::for_key("cherry_grove");
+        style.grass = [200, 120, 170];
+        style.water = [20, 40, 160];
+        style.trees = 17;
+        w.biomes.push(BiomeRow {
+            key: "cherry_grove".into(),
+            id: 500,
+            name: "Cherry grove".into(),
+            style,
+        });
+        for z in 0..4 {
+            for x in 0..8 {
+                w.biome[z * 8 + x] = idx as u8;
+            }
+        }
+        w.save(&dir).unwrap();
+
+        let back = WorldMap::load(&dir).unwrap();
+        assert_eq!(back.biomes.len(), idx + 1);
+        let b = &back.biomes[idx];
+        assert_eq!(b.key, "cherry_grove");
+        assert_eq!(b.id, 500);
+        assert_eq!(b.name, "Cherry grove");
+        assert_eq!(b.style.grass, [200, 120, 170]);
+        assert_eq!(b.style.water, [20, 40, 160]);
+        assert_eq!(b.style.trees, 17);
+        for z in 0..4 {
+            for x in 0..8 {
+                assert_eq!(back.biome[z * 8 + x] as usize, idx, "({x}, {z})");
+            }
+        }
+        assert!(back.biome[4 * 8..].iter().all(|&b| b == 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn baked_features_roundtrip_through_meta() {
         use merna_core::feature::{FeatureBlock, FeatureKind, FeatureUse};

@@ -2614,6 +2614,14 @@ fn biome_window(ctx: &egui::Context, ed: &mut Editor) {
                 .show(ui, |ui| {
                     biome_editor(ui, ed);
                 });
+            ui.separator();
+            if ui
+                .button("New biome...")
+                .on_hover_text("Create another biome for this scene")
+                .clicked()
+            {
+                open_new_biome(ed);
+            }
         });
     if !open {
         ed.biome_window_open = false;
