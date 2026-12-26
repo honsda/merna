@@ -13,6 +13,11 @@ Path prefix used below: `WPCore/` = `WorldPainter/WPCore/src/main/java/org/pepso
 
 > This document is about WorldPainter and the architecture comparison. Building merna's own input
 > maps from raster/vector data is covered in [`scene-building.md`](scene-building.md).
+>
+> **Snapshot note:** the analysis and its "not implemented" lists (sections 8 and 9) date from the
+> first exporter milestone. The GUI editor, scripting, schematic models, caves and underground
+> biomes have since shipped; the current feature list and limitations are in the
+> [README](../README.md#what-it-can-do).
 
 ---
 

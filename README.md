@@ -4,73 +4,184 @@
 
 # merna
 
-A from-scratch, streaming **Minecraft Java world builder** written in Rust: paint, script or derive
-terrain from data, then export it as a playable Anvil world or as a generating 1.18.2 datapack.
+**A fast, low-memory, WorldPainter-style Minecraft world generator and editor, written in Rust.**
+
+Paint or script terrain, biomes, rivers, caves and structures, then stream-export massive maps
+directly to Minecraft Java (Anvil) worlds without the JVM heap blowup.
+
+[![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-blue.svg)](LICENSE)
+[![Rust 2021](https://img.shields.io/badge/rust-2021%20edition-orange.svg)](#install-and-build-from-source)
+[![CI](https://github.com/honsda/merna/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/honsda/merna/actions/workflows/ci.yml)
+
+![the merna world editor](docs/gui-editor.png)
+
+> **Status:** early-stage, actively developed. Core paths work and are verified; external adoption is
+> still low. See [Status & scope](#status--scope).
+
+## Contents
+
+- [Why merna?](#why-merna)
+- [Quick start](#quick-start)
+- [What it can do](#what-it-can-do)
+- [Feature previews](#feature-previews)
+- [How to use it](#how-to-use-it)
+- [Benchmarks](#benchmarks)
+- [Verification](#verification)
+- [Status & scope](#status--scope)
+- [Limitations & differences from WorldPainter](#limitations--differences-from-worldpainter)
+- [Install and build from source](#install-and-build-from-source)
+- [Documentation](#documentation)
+- [Contributing](#contributing)
+- [License](#license)
 
 ---
 
-## Overview
+## Why merna?
 
-merna turns four equal-sized 8-bit PNG maps (height, water, materials, biomes) plus a small scene
-descriptor into a playable Minecraft Java Edition world (`level.dat` + `region/r.x.z.mca`) directly —
-no JVM, no external editor, no launcher. The same definitions also drive a Minecraft Java **1.18.2**
-worldgen datapack, so a world can be played now and regenerated in game.
+merna is a WorldPainter-style workflow for large or scripted maps: paint in the editor, describe
+terrain in a Rhai script or a `scene.toml`, then export an Anvil world or a generating 1.18.2
+datapack. It is a low-memory Minecraft world generator: the exporter streams one 512-row band of
+the maps at a time, so memory is set by map width rather than area, and a huge map is a batch job
+instead of a load. It does not cover everything WorldPainter does; see
+[Limitations & differences from WorldPainter](#limitations--differences-from-worldpainter).
 
-There are three ways to build the maps, all on the same engine:
+| | WorldPainter | merna |
+|---|---|---|
+| Runtime | JVM | Native Rust |
+| Memory on large maps | Scales with project size and JVM heap; documented at ~250 MB per export thread plus world and tile objects | Bounded by map width (streaming bands). Measured peak RSS: 29 MB at 4,096 x 4,096; 47 MB at 11,596 x 3,420 (155,150 chunks) |
+| Small-scene export (256 x 256) | 6.36-7.70 s wall including ~2.5 s JVM startup (measured) | 17-18 ms wall including process start (measured) |
+| 4,096 x 4,096 export (65,536 chunks) | ~70 s on 16 cores (extrapolated) | 1.40 s wall on 16 threads (measured) |
+| 38,000 x 56,000 map (8.31 M chunks) | ~2.5 h on 16 cores and cannot load in practice (extrapolated) | ~3.0 min on 16 threads, ~150 MB peak RSS (extrapolated) |
+| Export and verification | GUI-centric | CLI, library, GUI and HTTP API, plus a `merna verify` block-for-block check against the input maps |
+| Scripting | WorldPainter's own scripting | Rhai script pipelines; also emits WorldPainter (`wpscript`) scripts |
+| Ecosystem maturity | Years of community, plugins and tutorials | New and early-stage; few external users, no plugin ecosystem |
 
-* **From data** — `merna build` turns a `scene.toml` (GeoTIFF rasters, GeoPackage/GeoJSON/Shapefile
-  vectors, material and biome rules) into the four maps, so a new dataset is a configuration file
-  instead of a one-off script.
-* **From a script** — a `.rhai` pipeline (`merna script run`) paints heights, noise, filters,
-  materials, biomes, trees and structures from nothing, declares the feature catalog, per-biome
-  feature uses and custom block textures, and can save, write a generating datapack and export,
-  deterministically.
-* **From the editor** — `merna-gui` is the full world workshop over the same engine: a split
-  2D + 3D viewport (paint on the left, orbit the textured terrain, painted trees, stamped
-  structures and baked biome features on the right), brush tools for height, water, material,
-  biome, trees, structures and caves, a standalone **Biome editor** whose vanilla 1.18.2 biomes are
-  reproduced 1:1 with a live seeded 3D generation preview, an **Underground** tab with cave biome
-  presets, a textured 3D model reviewer and a 16 x 16 pixel editor for custom blocks.
+WorldPainter figures are documented or extrapolated, not re-measured for this table; merna's are
+measured on one 8-core / 16-thread Windows machine with a release build (December 2026). See
+[Benchmarks](#benchmarks) for the full tables and caveats.
 
-What makes it different:
+---
 
-* **Any map shape.** Square or rectangular, aligned or unaligned to chunks and regions, a single
-  region or hundreds.
-* **Bounded memory.** The exporter streams one 512-row band of the four rasters at a time, so RSS is
-  set by the map *width*, never by its area or height. A 38,000 × 56,000 map (8.31 M chunks, ~32 GB
-  of world) is a batch job, not a load.
-* **Verified output.** `merna verify` reads the world back and checks every block, every heightmap
-  and every biome cell against the input maps, and optionally against a reference world.
-* **No lighting pass.** Chunks are written in the 1.18 layout (`DataVersion` 2860) with proper
-  paletted sections and heightmaps; singleplayer relights on load, so there is no lighting step to
-  wait for.
-* **Imported models.** `.schem`, `.nbt`, `.schematic` and `.litematic` files can be painted as trees
-  or stamped as structures, and reviewed in a rotatable, textured 3D tab.
-* **Caves and underground biomes.** Deterministic 3D carving (cheese chambers, spaghetti tunnels,
-  noodles or a mix) with a density, Y range and optional lava level, plus cave biomes written only
-  into the chunk sections between two Y levels with a cave floor block (moss, dripstone, sculk,
-  deepslate, ...). Both are off by default, so an untouched scene still exports the same bytes.
-* **Datapacks and resource packs.** `merna datapack` (and the biome editor's **Save datapack**)
-  writes a Minecraft Java **1.18.2** worldgen datapack from a scene: per-biome JSON,
-  configured/placed features for patches and trees, one dimension per biome with the painted sea
-  level and sampled surface materials, plus a `resourcepack/` that retextures the base blocks of
-  custom 16 x 16 blocks.
-* **Version targets.** Minecraft Java **1.18.2 … 1.21.8** (`latest`); the `level.dat` is tagged for
-  the chosen release while chunks stay in the one 1.18 format.
+## Quick start
 
-> **Status.** `merna-core` (library), `merna-build` (data → maps), `merna-script` (pipelines and an
-> optional WorldPainter `wpscript` emitter), `merna-cli` (command line + HTTP API) and `merna-gui`
-> (desktop world and biome editor) all work and are tested. Exports are verified block-for-block on
-> synthetic arbitrary-size scenes and against reference worlds.
+Build once from the repository root (Rust 2021 edition; developed with rustc 1.101.0; see
+[Install and build from source](#install-and-build-from-source) for requirements and platform
+notes):
 
-Docs:
+```powershell
+cargo build --release
+```
 
-- [`docs/scripting.md`](docs/scripting.md) — the scripting pipeline: Rhai API, canonical TOML, the
-  WorldPainter (`wpscript`) mapping and what does not translate.
-- [`docs/scene-building.md`](docs/scene-building.md) — building a scene from data: descriptor
-  reference for rasters, vectors, hydrology, rules, palette and biomes.
-- [`docs/worldpainter-analysis.md`](docs/worldpainter-analysis.md) — what WorldPainter does, why it is
-  slow, what merna does instead, and the mesa/noise port notes.
+That writes `target\release\merna.exe` (CLI and HTTP API) and `target\release\merna-gui.exe`
+(desktop editor). The examples below use PowerShell on Windows; on Linux and macOS drop `.exe` and
+use forward slashes.
+
+**Open the editor**
+
+```powershell
+.\target\release\merna-gui.exe
+```
+
+`merna` with no arguments (or `merna gui`) opens the same window. Pass `--maps DIR --out DIR` to
+open a scene with the output prefilled.
+
+**From data (GeoTIFF, GeoJSON, Shapefile to world)**
+
+```powershell
+.\target\release\merna.exe build examples\synthetic\scene.toml --out out\synthetic
+.\target\release\merna.exe export --maps out\synthetic --out saves\synthetic --verify
+```
+
+Copy `saves\synthetic` into your Minecraft saves folder (`%APPDATA%\.minecraft\saves\`) and open
+it in Minecraft Java Edition 1.18.2 or newer.
+
+**From a script**
+
+```powershell
+.\target\release\merna.exe script run examples\coast.rhai
+```
+
+Builds a 512 x 512 coastline from nothing, saves the maps, exports and verifies the world. Relative
+paths in a script resolve against the script's folder, so the example writes `examples\out\coast`
+and `examples\out\coast-world`. `merna script check examples\coast.rhai` lists the steps without
+writing anything.
+
+**Verify or write a datapack**
+
+```powershell
+.\target\release\merna.exe verify --maps out\synthetic --world saves\synthetic
+.\target\release\merna.exe datapack --maps out\synthetic --out out\synthetic-pack
+```
+
+These commands were checked against the current tree. `merna --help` lists every subcommand, and
+each one has `--help`.
+
+---
+
+## What it can do
+
+**Surface**
+
+- Height (raise, lower, flatten, smooth), water (fill, dry), ten surface materials, biomes, trees
+  (oak, birch, spruce, mixed or imported models) and stamped structures on a zoomable 2D map with a
+  live 3D orbit view.
+- Brushes, an eraser, undo/redo, and a pixel-aligned 2D viewport that stays crisp when zoomed in.
+- Imported models: `.schem`, `.nbt`, `.schematic` and `.litematic` files painted as trees, stamped
+  as structures, or wired into biomes as baked features (patches, models, trees).
+
+**Underground**
+
+- Deterministic 3D cave carving: cheese chambers, spaghetti tunnels, thin noodles or a mix, with a
+  density, a bottom/top Y range and an optional lava level. Carving never removes the top two
+  blocks of a column, so heightmaps, trees and structures stay valid.
+- Cave biomes written only into the chunk sections between two Y levels, with the surface biome
+  above them and a cave floor block (moss, dripstone, sculk, deepslate, stone, gravel, sand or
+  nothing) at a chosen coverage.
+- Presets in the biome editor: Lush caves (id 50), Dripstone caves (id 49), Deep dark (deepslate
+  range, 1.18.2-safe floor) and Blank.
+- Caves and underground biomes are off by default, so an untouched scene exports exactly the same
+  bytes as before.
+
+**Biome editor**
+
+- Standalone view in the main window (no world needed): all 61 vanilla 1.18.2 biomes reproduced
+  1:1, with colours, plant densities, a weighted ground mix, baked features, structures, the
+  Underground tab and custom 16 x 16 blocks.
+- Live seeded 3D generation preview of the biome's ground mix, features and models, with a seed
+  loop.
+- Save the result as a paintable map scene or as a generating Minecraft Java 1.18.2 datapack with
+  an optional resource pack.
+
+**Data input**
+
+- `merna build` reads a `scene.toml`: GeoTIFF rasters, GeoPackage/GeoJSON/Shapefile vectors, CRS
+  handling (WGS84, Web Mercator, UTM), hydrology, two-pass material and biome rules, and custom
+  palettes. GeoTIFF to Minecraft terrain from a heightmap, driven by a descriptor instead of a
+  one-off script.
+- `examples/synthetic` is a complete self-contained example (generated DEM, three river reaches and
+  a lake).
+
+**Scripting**
+
+- Deterministic, sandboxed Rhai pipelines (`merna script run`): heights, noise, filters, materials,
+  biomes, trees, structures, features, custom block textures, saves, datapacks and exports.
+- `merna script show` prints the canonical TOML; `merna script emit` writes a WorldPainter
+  (`wpscript`) script and a heightmap PNG.
+
+**Output**
+
+- Playable Minecraft Java worlds (`level.dat` + `region/r.x.z.mca`) in the 1.18 Anvil chunk format
+  (`DataVersion` 2860), tagged for any target from 1.18.2 to 1.21.8.
+- A Minecraft world generation datapack 1.18.2 (`pack_format` 9) from the same scene: per-biome
+  JSON, configured/placed features, one custom dimension per biome with painted sea level and
+  surface rules, plus `resourcepack/` for custom block textures.
+- Block-for-block verification with `merna verify` (blocks, heightmaps, biome cells) and optional
+  comparison against a reference world.
+
+**Interfaces**
+
+- CLI (`merna`), desktop editor (`merna-gui`), HTTP API (`merna serve`), Rust library
+  (`merna-core`, `merna-build`, `merna-script`), and the same engine behind all of them.
 
 ---
 
@@ -88,26 +199,19 @@ World or Biome editor) and the logo or **>>** brings it back:
 * **World editor** — create a flat world or load a scene folder, then paint with brushes on a
   zoomable, pannable 2D viewport with undo/redo and a live shaded preview. Tools: **Height**
   (raise/lower/flatten/smooth), **Water** (fill/dry), **Material** and **Biome** (paint any of the
-  ten surface materials or any biome in the scene, plus the **Biome editor** view (listed in
-  the side menu and usable without loading a world) that fills the main window and creates, duplicates and deletes biomes and edits the name, namespace and key,
-  numeric id, colours, plant densities, a weighted ground mix and baked features — vanilla biomes
-  keep their fixed namespace and key while custom biomes can use `minecraft:` or their own
-  namespace; surface patches (grass,
-  flowers), schematic models (boulders, ruins) and built-in trees, each with per-biome overrides and
-  a scene-wide feature catalog; a negative offset sinks models into the ground), **Trees** (paint
-  oak/birch/spruce/mixed, or imported models), **Structures** (stamp an imported
-  `.schem`/`.litematic`), and an eraser. The 2D view is pixel-aligned so zoomed-in blocks stay
-  crisp. **Split view (2D + 3D)** puts the painting map on the left and a read-only 3D orbit view
-  on the right (drag the divider; half the width by default). The 3D side draws the painted
-  terrain and water with your installed Minecraft textures if available (or a loaded resource
-  pack), tinted per biome, plus the biome's baked features (surface patches, trees and schematic
-  models) placed by the same scatter rules the exporter uses; drag to orbit, right-drag to pan,
-  wheel to zoom. **View settings** toggles **Minecraft textures** and **Lighting** in both editors.
-  The **Caves** collapsible in the side panel carves deterministic 3D caves into the exported world:
-  cheese chambers, spaghetti tunnels, thin noodles or a mix, with a density slider, a bottom/top Y
-  range and an optional lava level. Carving keeps the top two blocks of every column solid, so
-  heightmaps, trees and structures stay valid, and it is off by default, so an untouched scene still
-  exports exactly the same bytes as before.
+  ten surface materials or any biome in the scene), **Trees** (paint oak/birch/spruce/mixed, or
+  imported models), **Structures** (stamp an imported `.schem`/`.litematic`) and an eraser. The 2D
+  view is pixel-aligned so zoomed-in blocks stay crisp. **Split view (2D + 3D)** puts the painting
+  map on the left and a read-only 3D orbit view on the right (drag the divider; half the width by
+  default). The 3D side draws the painted terrain and water with your installed Minecraft textures
+  if available (or a loaded resource pack), tinted per biome, plus the biome's baked features
+  (surface patches, trees and schematic models) placed by the same scatter rules the exporter
+  uses; drag to orbit, right-drag to pan, wheel to zoom. **View settings** toggles **Minecraft
+  textures** and **Lighting** in both editors. The **Caves** collapsible in the side panel carves
+  deterministic 3D caves into the exported world: cheese chambers, spaghetti tunnels, thin noodles
+  or a mix, with a density slider, a bottom/top Y range and an optional lava level. Carving keeps
+  the top two blocks of every column solid, so heightmaps, trees and structures stay valid, and it
+  is off by default, so an untouched scene still exports exactly the same bytes as before.
 * **Model review** — a rotatable, textured 3D view of an imported structure or tree, using your
   installed vanilla Minecraft textures automatically or a resource pack you load. Non-cube blocks
   (lanterns, chains, plants, carpets, slabs, stairs, walls, trapdoors, azalea, leaves) render as
@@ -206,45 +310,9 @@ verification result when **Verify after export** is ticked or a reference world 
 
 Live progress during a 4096 × 4096 export, with **Cancel** (stops after the current region).
 
-### Feature summary
-
-| area | what you get |
-|---|---|
-| **CLI** | `build`, `export`, `verify`, `datapack`, `script`, `bench`, `info`, `schem`, `serve`, `gui`, `completions` |
-| **Scripting** | deterministic, sandboxed `.rhai` pipelines (heights, noise, filters, materials, biomes, trees, structures, features, custom textures, datapacks); inspect, show as TOML or emit as a WorldPainter `wpscript` |
-| **Data → maps** | GeoTIFF rasters + GeoPackage/GeoJSON/Shapefile vectors, CRS reprojection, hydrology, two-pass material/biome rules, custom palettes |
-| **HTTP API** | `merna serve` exposes export/verify/status as JSON endpoints |
-| **Editor** | brushes, biome editor with baked features (patches, models, trees), cave settings (cheese/spaghetti/noodle/mix, density, Y range, lava) and underground biomes, undo/redo, live 2D preview, 3D orbit view with baked features, model review with textures |
-| **Biome workshop** | standalone biome editor (no world needed): live 3D generation preview on the top half with seed loop, Blender-style tabs below (Identity, Colours, Features, Structures, Ground, Underground, Blocks, Catalog), 16 x 16 custom block pixel editor, save as a paintable map scene or a generating 1.18.2 datapack with painted surface/water fidelity and a resource pack |
-| **Verification** | world-vs-maps (blocks, heightmaps, biomes) and world-vs-reference-world |
-
 ---
 
 ## How to use it
-
-### Build and install
-
-Requirements: a stable Rust toolchain (edition 2021; developed with rustc 1.101.0). From the
-repository root:
-
-```powershell
-cargo build --release
-```
-
-That produces `target\release\merna.exe` (CLI + HTTP API) and `target\release\merna-gui.exe` (GUI)
-— without `.exe` on Linux/macOS. Install both onto your `PATH`:
-
-```powershell
-cargo install --path crates\merna-cli --force
-cargo install --path crates\merna-gui --force
-```
-
-Prebuilt Windows x64 binaries are also shipped as `merna-v0.1.0-windows-x64.zip` on the releases
-page (unzip and run; keep `brushes\` next to the executables).
-
-The examples use Windows/PowerShell. On Linux and macOS the binaries are `target/release/merna`
-(no `.exe`), paths use forward slashes, and the saves folder is `~/.minecraft/saves` instead of
-`%APPDATA%\.minecraft\saves`. Shell completions exist per shell: `merna completions bash|zsh|fish|powershell|elvish`.
 
 ### 1. The command line, end to end
 
@@ -298,6 +366,9 @@ merna script show  examples\coast.rhai   # the same pipeline as canonical TOML
 merna script emit  examples\coast.rhai   # emit it as a WorldPainter (wpscript) script
 ```
 
+`script run` resolves relative paths against the script's folder, so the example writes
+`examples\out\coast` (maps) and `examples\out\coast-world` (world).
+
 Scripts are deterministic and sandboxed; see [`docs/scripting.md`](docs/scripting.md). The same
 pipeline can declare the feature catalog, biome feature uses, custom block textures and a generating
 datapack:
@@ -332,18 +403,23 @@ and a lake). The full descriptor reference is in [`docs/scene-building.md`](docs
 ```rust
 use merna_core::{export, verify, ExportOptions, VerifyOptions};
 
-let report = export(&ExportOptions::new("maps/synthetic", "worlds/synthetic"), None, None)?;
-let check = verify(&VerifyOptions {
-    maps: "maps/synthetic".into(),
-    world: "worlds/synthetic".into(),
-    reference: None, // or Some("reference/world".into())
-})?;
-assert!(check.ok);
-# Ok::<(), merna_core::MernaError>(())
+fn main() -> Result<(), merna_core::MernaError> {
+    let _report = export(&ExportOptions::new("maps/synthetic", "worlds/synthetic"), None, None)?;
+    let check = verify(&VerifyOptions {
+        maps: "maps/synthetic".into(),
+        world: "worlds/synthetic".into(),
+        reference: None, // or Some("reference/world".into())
+        seed: None,      // the exporter's default seed
+    })?;
+    assert!(check.ok);
+    Ok(())
+}
 ```
 
-Three crates do the work: `merna-core` (streaming exporter and verifier), `merna-build` (data to
-maps) and `merna-script` (pipelines and an optional WorldPainter `wpscript` emitter).
+The workspace has five crates: `merna-core` (streaming exporter, verifier, datapack writer and
+model readers), `merna-build` (data to maps), `merna-script` (pipelines and an optional
+WorldPainter `wpscript` emitter), `merna-cli` (command line + HTTP API) and `merna-gui` (desktop
+editor).
 
 The datapack writer is a library call too:
 
@@ -360,7 +436,7 @@ fn write_pack() -> Result<(), String> {
             ..Default::default()
         },
     )?;
-    assert!(report.biomes > 0 && report.features > 0);
+    assert!(report.biomes > 0);
     Ok(())
 }
 ```
@@ -410,7 +486,7 @@ opening each export in the matching Minecraft release is not exercised automatic
 
 ---
 
-## Performance benchmarks
+## Benchmarks
 
 The numbers below are one reference machine's measurements for representative workload shapes, not a
 hardware guarantee. The **memory bound is the design**; the speed numbers scale with the machine.
@@ -425,7 +501,7 @@ hardware guarantee. The **memory bound is the design**; the speed numbers scale 
 | **Disk** | any; ~4 KB per chunk on disk (≈0.9 KB payload) | SSD/NVMe (region files are written sequentially) |
 
 **Reference machine:** 8-core / 16-thread x86-64 desktop (16 logical CPUs), 16+ GB RAM, Windows,
-SSD, release build.
+SSD, release build; measured December 2026. All numbers are self-reported by the maintainer.
 
 ### Scenarios — what kind of world, and what it costs
 
@@ -520,12 +596,167 @@ extrapolations. What needs no extrapolation is memory: tens of megabytes against
 
 ---
 
-## Licensing
+## Verification
+
+`merna verify` reads an exported world back and checks it against the input maps:
+
+- every block in every chunk column (against the maps, the palette and the scene metadata);
+- every heightmap stored in the chunk;
+- every biome cell;
+- optionally a reference world (`--reference DIR`) on top height, top block, water and biomes, with
+  mesa strata skipped where WorldPainter's per-import random seed cannot be reproduced.
+
+`merna export --verify` runs the same check right after exporting, and `merna verify --json`
+prints the report as JSON. A run on the synthetic example prints:
+
+```text
+verify: OK  (180 world chunks / 180 map chunks, 0 missing, 0 extra)
+  blocks checked: 17694720  mismatches: 0
+  heightmap mismatches: 0   biome cells checked: 69120  mismatches: 0
+  elapsed: 170 ms
+```
+
+The test suite exports and verifies synthetic arbitrary-size scenes (unaligned, non-square,
+multi-region, partial bands) and checks the target tag of every listed release from 1.18.2 to
+1.21.8. Cave carving and underground biomes are verified too: the verifier re-carves with the world
+seed and accepts any cave or floor block inside the carved band.
+
+---
+
+## Status & scope
+
+**Working and tested**
+
+- Streaming exporter: 1.18 Anvil chunks (`DataVersion` 2860) for every target tag from 1.18.2 to
+  1.21.8, arbitrary map sizes, resume/skip of existing regions, region and range filters, cancel,
+  progress and JSON reports.
+- Verifier: world-vs-maps and world-vs-reference-world.
+- Data builder (`merna build`): GeoTIFF rasters, GeoPackage/GeoJSON/Shapefile vectors, hydrology,
+  material and biome rules, palettes.
+- Rhai scripting (`merna script run|check|show|emit`), including datapack and export steps.
+- Datapack writer (`merna datapack`, the editor's **Save datapack**): biome JSON, features,
+  dimensions with painted fidelity, and a resource pack for custom block textures.
+- World editor, biome editor, cave carving and underground biomes, model review, the 16 x 16 pixel
+  editor and the HTTP API (`merna serve`).
+- `cargo test --workspace` covers the core, builder, script, CLI and editor paths.
+
+**In development / known gaps**
+
+- The GUI cannot yet import a raster/vector pair or edit a rule stack; `scene.toml` is the data
+  model for that.
+- Hydrology is approximate at very coarse blocks; see
+  [`docs/scene-building.md`](docs/scene-building.md#7-what-is-still-missing).
+- Datapacks approximate painted trees with placed features and skip schematic model features (both
+  are listed in the pack's `README.txt` and in the export report).
+- No prebuilt binaries are published yet; build from source.
+
+**Not supported**
+
+- WorldPainter `.world` project files, layers, annotations, custom-object sets, brush history and
+  plugins.
+- A lighting pass (chunks are written with `isLightOn = 0`; singleplayer relights on load).
+- Ores and resource generation, and pre-1.18 world formats.
+- GeoParquet input (refused with an `ogr2ogr` hint; convert to GeoPackage, GeoJSON or Shapefile).
+
+**Adoption:** early-stage. External adoption is low and there are no third-party benchmarks yet.
+Bug reports and benchmark reproductions are welcome (see [Contributing](#contributing)).
+
+---
+
+## Limitations & differences from WorldPainter
+
+merna covers the "map data to playable world" core of a WorldPainter-style workflow and grows from
+there. It does not cover everything WorldPainter does; the gaps that matter most:
+
+| area | WorldPainter | merna |
+|---|---|---|
+| Layers and objects | stacked terrain layers, annotations, custom-object sets, persistent brush history | one surface layer plus generated sub-layers; no layers, annotations or object sets; in-memory undo/redo only |
+| World import | opens and edits existing worlds, merges exports | write-only: exports a new world; reruns skip existing regions unless `--force` |
+| Lighting | lighting pass | no lighting pass (`isLightOn = 0`); singleplayer relights on load |
+| Caves and underground | cave/tunnel layers, caverns, ores, resources | deterministic cave carving (cheese, spaghetti, noodle, mix) and cave biomes by Y range; no ores or resource veins |
+| Biome placement | biome schemes and plugins | painted per column from any biome in the scene, plus cave biomes by Y range; no placement schemes |
+| Surface materials | about 50 terrain types, custom block mixes, per-layer blocks | ten fixed materials plus a weighted ground mix and deterministic sub-layers; custom blocks are 16 x 16 retextures of a vanilla base block |
+| Plugins and ecosystem | years of community plugins, tutorials and custom objects | no plugin system; early-stage, few external users |
+| Scripting | WorldPainter's own scripting | Rhai pipelines; can emit `wpscript`, but does not run WorldPainter scripts |
+| Project files | `.world` projects | merna scene folders (`height.png`, `water.png`, `materials.png`, `biomes.png`, `meta.json`); no `.world` import |
+| Datapacks | not applicable | 1.18.2 datapacks approximate tree coverage with placed features and skip schematic models; deep dark and sculk are 1.19+, so the 1.18.2 presets stay 1.18.2-safe |
+| Output equivalence | includes lighting and decorations | equivalent terrain, water, biomes and trees only; reference comparisons match on top height, top block, water and biome, with mesa strata and occasional decorations excluded |
+
+Benchmarks compare terrain, water, biome and tree output without lighting, not byte-identical
+worlds. For the full gap analysis see
+[`docs/worldpainter-analysis.md`](docs/worldpainter-analysis.md) (an early snapshot; the lists
+above are current).
+
+---
+
+## Install and build from source
+
+Requirements: a stable Rust toolchain (edition 2021; developed with rustc 1.101.0). From the
+repository root:
+
+```powershell
+cargo build --release
+```
+
+That produces `target\release\merna.exe` (CLI + HTTP API) and `target\release\merna-gui.exe`
+(GUI), without `.exe` on Linux/macOS. Install both onto your `PATH`:
+
+```powershell
+cargo install --path crates\merna-cli --force
+cargo install --path crates\merna-gui --force
+```
+
+No prebuilt binaries are published yet; build from source with the commands above. Keep the
+repository's `brushes\` folder next to `merna-gui.exe` when packaging the editor so the example
+brushes are found (the editor also loads `brushes\` from the working directory and the scene
+folder).
+
+The examples use Windows/PowerShell. On Linux and macOS the binaries are `target/release/merna`
+(no `.exe`), paths use forward slashes, and the saves folder is `~/.minecraft/saves` instead of
+`%APPDATA%\.minecraft\saves`. Shell completions exist per shell:
+`merna completions bash|zsh|fish|powershell|elvish`.
+
+Windows builds and tests run in CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)). Linux
+and macOS are supported by the code but are not exercised automatically.
+
+---
+
+## Documentation
+
+- [`docs/scripting.md`](docs/scripting.md) — the Rhai pipeline API, canonical TOML and the
+  WorldPainter (`wpscript`) mapping.
+- [`docs/scene-building.md`](docs/scene-building.md) — `scene.toml` reference: rasters, vectors,
+  hydrology, rules, palette and biomes, plus what is still missing.
+- [`docs/worldpainter-analysis.md`](docs/worldpainter-analysis.md) — what WorldPainter does, why it
+  is slow, what merna does instead, and the mesa/noise port notes.
+- CLI reference: `merna <command> --help` for every subcommand (`export`, `build`, `verify`,
+  `datapack`, `script`, `bench`, `info`, `schem`, `serve`, `gui`, `completions`).
+- Library reference: `cargo doc --workspace --no-deps --open`, plus the library examples in
+  [How to use it](#how-to-use-it).
+
+---
+
+## Contributing
+
+- **Bug reports:** open an issue with the command you ran, the `--json` report (or the verify
+  output), and what you expected. Scene sizes and the Minecraft target version help.
+- **Benchmark reproductions:** run `merna bench --maps DIR --json` or the scenarios in
+  [Benchmarks](#benchmarks), and share the machine, map size, wall time, peak RSS and date.
+- **Pull requests:** keep `cargo test --workspace` green and add a test for behaviour changes.
+  Small, focused changes are easiest to review.
+- **License of contributions:** by contributing you agree your changes are released under
+  AGPL-3.0-only (see [License](#license)).
+
+GitHub issues are the place to ask questions and share results.
+
+---
+
+## License
 
 merna is free software under the **GNU Affero General Public License, version 3 only**
-(`AGPL-3.0-only`). See [`LICENSE`](LICENSE) for the full text; every crate in the workspace
-(`merna-core`, `merna-build`, `merna-script`, `merna-cli`, `merna-gui`) declares
-`license = "AGPL-3.0-only"`.
+(`AGPL-3.0-only`). [`LICENSE`](LICENSE) holds the verbatim AGPL v3 text and [`NOTICE`](NOTICE) holds
+the copyright and notice lines. Every crate in the workspace (`merna-core`, `merna-build`,
+`merna-script`, `merna-cli`, `merna-gui`) declares `license = "AGPL-3.0-only"`.
 
 What that means in practice:
 
@@ -533,8 +764,8 @@ What that means in practice:
   copies. The software is provided "as is", without warranty of any kind.
 * **Forks stay open.** If you distribute a modified version, you must publish its source under the
   same license.
-* **Network services too.** If you let other people use a modified version over a network — for
-  example a hosted `merna serve` — they must be able to get its source under the same license.
+* **Network services too.** If you let other people use a modified version over a network, for
+  example a hosted `merna serve`, they must be able to get its source under the same license.
 * **Keep the notices.** Distributed copies and forks keep the copyright and license notices.
 * **Forks should rebrand.** The merna name and logo identify the original project; modified
   versions should use their own name.
