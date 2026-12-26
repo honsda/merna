@@ -31,10 +31,12 @@ pub type WorldLoad = Result<(WorldMap, PathBuf), String>;
 // State
 // ---------------------------------------------------------------------------
 
-/// Top-level view: the world editor, or the classic export-from-folder form.
+/// Top-level view: the world editor, the biome editor, the model viewer or the classic
+/// export-from-folder form.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     Editor,
+    Biome,
     Models,
     Export,
 }
@@ -134,10 +136,7 @@ pub struct Editor {
     /// Show the read-only 3D preview instead of the painting viewport.
     pub show_3d: bool,
     pub cam3d: Camera3d,
-    /// The biome editor is shown in its own floating window (opened from the Biome tool or the
-    /// side menu). The same window creates, duplicates, deletes and edits biomes.
-    pub biome_window_open: bool,
-    /// Seeded 3D generation preview shown in the biome editor window.
+    /// Seeded 3D generation preview shown in the biome editor view.
     pub biome_preview: BiomePreview,
     /// 16 x 16 custom block texture editor.
     pub pixel: PixelEditor,
@@ -220,7 +219,6 @@ impl Editor {
             status: None,
             show_3d: false,
             cam3d: Camera3d::default(),
-            biome_window_open: false,
             biome_preview: BiomePreview::default(),
             pixel: PixelEditor::default(),
             pack: None,
@@ -895,6 +893,7 @@ impl Default for NewWorldForm {
 enum Act {
     NewWorld,
     Open,
+    OpenBiomeEditor,
     Save,
     SaveAs,
     Undo,
@@ -988,17 +987,41 @@ impl MernaApp {
     }
 
     /// Open the biome editor without loading a world: a scratch "Biome workshop" scene is
-    /// created on demand, and the biome window is shown over it.
+    /// created on demand, and the biome editor becomes the main-window view.
     pub fn open_biome_workshop(&mut self, ctx: &egui::Context) {
         if self.editor.is_none() {
             let w = WorldMap::new_flat("biome_workshop", "Biome workshop", 128, 128, 64, 0, 0);
             self.editor = Some(Editor::from_world(w, None));
         }
-        self.mode = Mode::Editor;
-        if let Some(ed) = self.editor.as_mut() {
-            ed.biome_window_open = true;
-        }
+        self.mode = Mode::Biome;
         ctx.request_repaint();
+    }
+
+    /// The Biome editor as the main-window view: pick, create, duplicate and delete biomes, then
+    /// edit the selected biome's identity, colours, features and ground mix. Selecting "World
+    /// editor" in the side menu returns to the viewport on the same scene.
+    pub fn ui_biome_editor(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let Some(ed) = self.editor.as_mut() else {
+            ui.label("Open the Biome editor from the side menu to create and edit biomes.");
+            return;
+        };
+        ed.poll_pack();
+        if ed.world.biomes.is_empty() {
+            ui.label("This scene has no biomes to edit.");
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.heading("Biome editor");
+            ui.label(
+                RichText::new(
+                    "Changes apply to the current scene; choose World editor in the side menu to paint with them.",
+                )
+                .small()
+                .color(MUTED),
+            );
+        });
+        ui.separator();
+        biome_editor_panel(ui, ctx, ed);
     }
 
     /// Poll the background scene loader and refresh the editor preview texture when needed.
@@ -1195,9 +1218,6 @@ impl MernaApp {
                     });
             });
         if let Some(ed) = self.editor.as_mut() {
-            if ed.biome_window_open {
-                biome_window(ctx, ed);
-            }
             if ed.pixel.open {
                 crate::pixel::window(ctx, ed);
             }
@@ -1206,6 +1226,7 @@ impl MernaApp {
             match a {
                 Act::NewWorld => self.new_dialog = Some(NewWorldForm::default()),
                 Act::Open => self.editor_open_picker(ctx),
+                Act::OpenBiomeEditor => self.open_biome_workshop(ctx),
                 Act::Save => self.editor_save(false),
                 Act::SaveAs => self.editor_save(true),
                 Act::Undo => {
@@ -1984,7 +2005,7 @@ fn editor_export_ui(
     }
 }
 
-fn editor_tools_ui(ui: &mut egui::Ui, ed: &mut Editor, _actions: &mut Vec<Act>) {
+fn editor_tools_ui(ui: &mut egui::Ui, ed: &mut Editor, actions: &mut Vec<Act>) {
     side_title(ui, "TOOLS");
     ui.spacing_mut().item_spacing = egui::vec2(3.0, 3.0);
     egui::Grid::new("tool_grid")
@@ -2198,14 +2219,11 @@ fn editor_tools_ui(ui: &mut egui::Ui, ed: &mut Editor, _actions: &mut Vec<Act>) 
                 if ui
                     .button("Biome editor...")
                     .on_hover_text(
-                        "Open the biome editor window to create, copy, delete or edit biomes",
+                        "Show the biome editor in the main window to create, copy, delete or edit biomes",
                     )
                     .clicked()
                 {
-                    ed.biome_window_open = true;
-                }
-                if ed.biome_window_open {
-                    ui.label(RichText::new("window open").small().color(MUTED));
+                    actions.push(Act::OpenBiomeEditor);
                 }
             });
         }
@@ -2634,123 +2652,110 @@ fn remove_biome(ed: &mut Editor, sel: usize) -> bool {
     true
 }
 
-/// The biome editor window: pick, create, duplicate and delete biomes, then edit the selected
-/// biome's identity (name, namespace/key, numeric id), colours, features and ground mix. It is the
-/// single window for both new and existing biomes, opened from the Biome tool or the side menu.
-fn biome_window(ctx: &egui::Context, ed: &mut Editor) {
+/// The biome editor body: pick, create, duplicate and delete biomes, then edit the selected
+/// biome's identity (name, namespace/key, numeric id), colours, features and ground mix. It is
+/// shared by the Biome editor view in the main window (side menu, welcome screen and Biome tool).
+fn biome_editor_panel(ui: &mut egui::Ui, ctx: &egui::Context, ed: &mut Editor) {
     if ed.world.biomes.is_empty() {
-        ed.biome_window_open = false;
+        ui.label("This scene has no biomes to edit.");
         return;
     }
-    let mut open = true;
-    egui::Window::new("Biome editor")
-        .id(egui::Id::new("merna_biome_editor"))
-        .open(&mut open)
-        .default_size([400.0, 600.0])
-        .min_width(340.0)
-        .resizable(true)
-        .collapsible(false)
-        .show(ctx, |ui| {
-            let sel = ed.biome.min(ed.world.biomes.len() - 1);
-            ui.horizontal_wrapped(|ui| {
-                let mut pick = sel;
-                egui::ComboBox::from_id_salt("biome_pick")
-                    .width(170.0)
-                    .selected_text(format!(
-                        "{} ({})",
-                        ed.world.biomes[sel].name, ed.world.biomes[sel].id
-                    ))
-                    .show_ui(ui, |ui| {
-                        for (i, b) in ed.world.biomes.iter().enumerate() {
-                            ui.selectable_value(&mut pick, i, format!("{} ({})", b.name, b.id));
-                        }
-                    });
-                if pick != sel {
-                    ed.biome = pick;
-                }
-                if ui
-                    .button("New biome")
-                    .on_hover_text("Add a custom biome and edit it here")
-                    .clicked()
-                {
-                    match add_biome(ed) {
-                        Ok(idx) => {
-                            let name = ed.world.biomes[idx].name.clone();
-                            ed.status = Some((format!("Created biome {name}."), false));
-                        }
-                        Err(e) => ed.status = Some((e, true)),
-                    }
-                }
-                if ui
-                    .button("Duplicate")
-                    .on_hover_text("Copy the selected biome's colours, features and ground mix")
-                    .clicked()
-                {
-                    let sel = ed.biome.min(ed.world.biomes.len() - 1);
-                    match duplicate_biome(ed, sel) {
-                        Ok(idx) => {
-                            let name = ed.world.biomes[idx].name.clone();
-                            ed.status = Some((format!("Duplicated biome as {name}."), false));
-                        }
-                        Err(e) => ed.status = Some((e, true)),
-                    }
-                }
-                if ed.world.biomes.len() > 1
-                    && ui
-                        .button("Delete biome")
-                        .on_hover_text(
-                            "Remove the selected biome; columns painted with it fall back to the first biome.",
-                        )
-                        .clicked()
-                {
-                    let sel = ed.biome.min(ed.world.biomes.len() - 1);
-                    let name = ed.world.biomes[sel].name.clone();
-                    if remove_biome(ed, sel) {
-                        ed.status = Some((format!("Deleted biome {name}."), false));
-                    }
+    let sel = ed.biome.min(ed.world.biomes.len() - 1);
+    ui.horizontal_wrapped(|ui| {
+        let mut pick = sel;
+        egui::ComboBox::from_id_salt("biome_pick")
+            .width(170.0)
+            .selected_text(format!(
+                "{} ({})",
+                ed.world.biomes[sel].name, ed.world.biomes[sel].id
+            ))
+            .show_ui(ui, |ui| {
+                for (i, b) in ed.world.biomes.iter().enumerate() {
+                    ui.selectable_value(&mut pick, i, format!("{} ({})", b.name, b.id));
                 }
             });
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .button("Save map scene")
-                    .on_hover_text(
-                        "Save a paintable map scene (height, water, materials, biomes, meta.json, custom textures and schematics) that exports to Minecraft like any other merna scene",
-                    )
-                    .clicked()
-                {
-                    save_map_scene_from_biome(ed);
+        if pick != sel {
+            ed.biome = pick;
+        }
+        if ui
+            .button("New biome")
+            .on_hover_text("Add a custom biome and edit it here")
+            .clicked()
+        {
+            match add_biome(ed) {
+                Ok(idx) => {
+                    let name = ed.world.biomes[idx].name.clone();
+                    ed.status = Some((format!("Created biome {name}."), false));
                 }
-                if ui
-                    .button("Save datapack")
-                    .on_hover_text(
-                        "Write a Minecraft Java 1.18.2 datapack (pack.mcmeta, data/, README.txt) that generates with these biomes, colours and patch/tree features; custom block textures go into resourcepack/ and the painted water level and surface materials shape each dimension's noise settings",
-                    )
-                    .clicked()
-                {
-                    save_datapack_from_biome(ed);
-                }
-            });
-            ui.separator();
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    biome_editor(ui, ctx, ed);
-                });
-            if let Some((msg, is_err)) = &ed.status {
-                ui.separator();
-                ui.label(
-                    RichText::new(msg)
-                        .small()
-                        .color(if *is_err { RED } else { GREEN }),
-                );
+                Err(e) => ed.status = Some((e, true)),
             }
+        }
+        if ui
+            .button("Duplicate")
+            .on_hover_text("Copy the selected biome's colours, features and ground mix")
+            .clicked()
+        {
+            let sel = ed.biome.min(ed.world.biomes.len() - 1);
+            match duplicate_biome(ed, sel) {
+                Ok(idx) => {
+                    let name = ed.world.biomes[idx].name.clone();
+                    ed.status = Some((format!("Duplicated biome as {name}."), false));
+                }
+                Err(e) => ed.status = Some((e, true)),
+            }
+        }
+        if ed.world.biomes.len() > 1
+            && ui
+                .button("Delete biome")
+                .on_hover_text(
+                    "Remove the selected biome; columns painted with it fall back to the first biome.",
+                )
+                .clicked()
+        {
+            let sel = ed.biome.min(ed.world.biomes.len() - 1);
+            let name = ed.world.biomes[sel].name.clone();
+            if remove_biome(ed, sel) {
+                ed.status = Some((format!("Deleted biome {name}."), false));
+            }
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .button("Save map scene")
+            .on_hover_text(
+                "Save a paintable map scene (height, water, materials, biomes, meta.json, custom textures and schematics) that exports to Minecraft like any other merna scene",
+            )
+            .clicked()
+        {
+            save_map_scene_from_biome(ed);
+        }
+        if ui
+            .button("Save datapack")
+            .on_hover_text(
+                "Write a Minecraft Java 1.18.2 datapack (pack.mcmeta, data/, README.txt) that generates with these biomes, colours and patch/tree features; custom block textures go into resourcepack/ and the painted water level and surface materials shape each dimension's noise settings",
+            )
+            .clicked()
+        {
+            save_datapack_from_biome(ed);
+        }
+    });
+    ui.separator();
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            biome_editor(ui, ctx, ed);
         });
-    if !open {
-        ed.biome_window_open = false;
+    if let Some((msg, is_err)) = &ed.status {
+        ui.separator();
+        ui.label(
+            RichText::new(msg)
+                .small()
+                .color(if *is_err { RED } else { GREEN }),
+        );
     }
 }
 
-/// Native folder picker used by the biome window's save buttons.
+/// Native folder picker used by the biome editor's save buttons.
 fn pick_folder(title: &str, start: Option<PathBuf>) -> Option<PathBuf> {
     let mut dlg = rfd::FileDialog::new().set_title(title);
     if let Some(d) = start {
@@ -2761,7 +2766,7 @@ fn pick_folder(title: &str, start: Option<PathBuf>) -> Option<PathBuf> {
     dlg.pick_folder()
 }
 
-/// Save the world edited in the biome window as a paintable map scene folder. Reuses the known
+/// Save the world edited in the biome editor view as a paintable map scene folder. Reuses the known
 /// scene folder when there is one; otherwise asks for a folder.
 fn save_map_scene_from_biome(ed: &mut Editor) {
     let dir = match ed.saved_dir.clone() {

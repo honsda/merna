@@ -77,8 +77,8 @@ A WorldPainter-style editor over the same engine. The side menu has three sectio
 * **World editor** — create a flat world or load a scene folder, then paint with brushes on a
   zoomable, pannable 2D viewport with undo/redo and a live shaded preview. Tools: **Height**
   (raise/lower/flatten/smooth), **Water** (fill/dry), **Material** and **Biome** (paint any of the
-  ten surface materials or any biome in the scene, plus a **Biome editor** window (also listed in
-  the side menu and usable without loading a world) that creates, duplicates and deletes biomes and edits the name, namespace and key,
+  ten surface materials or any biome in the scene, plus the **Biome editor** view (listed in
+  the side menu and usable without loading a world) that fills the main window and creates, duplicates and deletes biomes and edits the name, namespace and key,
   numeric id, colours, plant densities, a weighted ground mix and baked features — vanilla biomes
   keep their fixed namespace and key while custom biomes can use `minecraft:` or their own
   namespace; surface patches (grass,
@@ -98,15 +98,18 @@ A WorldPainter-style editor over the same engine. The side menu has three sectio
 
 ### The biome editor
 
-The **Biome editor** is its own window and works without loading a world: pick it in the side menu
-(or **Open biome editor** on the welcome screen) and merna creates a scratch 128 × 128 *Biome
-workshop* map behind it, so the full editor and 3D view stay usable while you design.
+The **Biome editor** opens as a view in the main window (not a separate window) and works without
+loading a world: pick it in the side menu (or **Open biome editor** on the welcome screen) and merna
+creates a scratch 128 × 128 *Biome workshop* map. The biome editor fills the main area; choosing
+**World editor** in the side menu returns to the viewport on that same scene, so you can paint with
+the biomes you just designed. The pixel editor for custom blocks still opens as its own small
+floating window on top.
 
 * **Biomes** — create, duplicate and delete biomes, edit name, namespace/key and numeric id, colours
   (grass, foliage, water, water fog, fog, sky), the weighted ground mix (smooth clumps or rough
   speckle) and baked features. Vanilla biomes lock their namespace and key; custom biomes are free
   to use `minecraft:` or their own namespace. The shared feature catalog is editable from the same
-  window (patches of weighted block states, schematic models, built-in trees) and lists your custom
+  view (patches of weighted block states, schematic models, built-in trees) and lists your custom
   blocks as `custom:<name>`.
 * **Seeded 3D generation preview** — a 64 × 64 plot generated from the biome's ground mix, terrain
   noise, patches, trees and schematic models with the same deterministic scatter helpers the

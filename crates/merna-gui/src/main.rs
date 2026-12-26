@@ -546,7 +546,7 @@ impl MernaApp {
     }
 
     fn start_verify(&mut self, ctx: &egui::Context) {
-        let built = if self.mode == Mode::Editor {
+        let built = if matches!(self.mode, Mode::Editor | Mode::Biome) {
             match self.last_export_maps.clone() {
                 Some(m) => self.build_options_for(&m),
                 None => Err("Nothing has been exported from the editor yet - use “Export world” first, or verify from the “Export a maps folder” tab.".to_string()),
@@ -655,6 +655,13 @@ impl MernaApp {
             Mode::Editor => {
                 self.preview_tex = None;
                 self.preview_dims = (0, 0);
+            }
+            Mode::Biome => {
+                self.preview_tex = None;
+                self.preview_dims = (0, 0);
+                if let Some(ed) = self.editor.as_mut() {
+                    ed.release_preview();
+                }
             }
             Mode::Export => {
                 if let Some(ed) = self.editor.as_mut() {
@@ -1145,7 +1152,7 @@ impl MernaApp {
 
     fn world_folder_name(&self) -> String {
         let raw = match (&self.mode, &self.editor) {
-            (Mode::Editor, Some(ed)) => ed.world.id.clone(),
+            (Mode::Editor | Mode::Biome, Some(ed)) => ed.world.id.clone(),
             _ => match &self.scene {
                 SceneState::Loaded(info) => info.id.clone(),
                 _ => Path::new(self.maps.trim())
@@ -1265,15 +1272,14 @@ impl eframe::App for MernaApp {
                 ui.add_space(8.0);
                 ui.separator();
                 ui.add_space(6.0);
-                let biome_open = self.mode == Mode::Editor
-                    && self.editor.as_ref().is_some_and(|ed| ed.biome_window_open);
+                let biome_open = self.mode == Mode::Biome;
                 let resp = ui
                     .add_sized(
                         [ui.available_width(), 28.0],
                         egui::SelectableLabel::new(biome_open, RichText::new("Biome editor")),
                     )
                     .on_hover_text(
-                        "Open the biome editor window to create, copy, delete and edit biomes - works without loading a world",
+                        "Show the biome editor in the main window to create, copy, delete and edit biomes - works without loading a world",
                     );
                 if resp.clicked() {
                     self.open_biome_workshop(ctx);
@@ -1312,6 +1318,18 @@ impl eframe::App for MernaApp {
                         }
                     });
                 self.ui_new_dialog(ctx);
+            }
+            Mode::Biome => {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::default().inner_margin(egui::Margin::same(8)))
+                    .show(ctx, |ui| {
+                        self.ui_biome_editor(ui, ctx);
+                    });
+                if let Some(ed) = self.editor.as_mut() {
+                    if ed.pixel.open {
+                        crate::pixel::window(ctx, ed);
+                    }
+                }
             }
             Mode::Models => {
                 egui::CentralPanel::default()
