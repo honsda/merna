@@ -66,6 +66,10 @@ pub enum BlockShape {
 pub struct Geom {
     pub shape: BlockShape,
     pub boxes: Vec<Box3>,
+    /// Optional per-box face UV rectangles (`[u0, v0, u1, v1]` in `0..1` texture space), indexed by
+    /// box then by direction (0 = up, 1 = down, 2 = +x, 3 = -x, 4 = +z, 5 = -z). Used by blocks
+    /// whose texture packs several parts into one image (the lantern). `None` = the whole tile.
+    pub uvs: Option<Vec<[[f32; 4]; 6]>>,
 }
 
 impl Geom {
@@ -73,16 +77,33 @@ impl Geom {
     fn for_block(name: &str, props: &[(String, String)]) -> Geom {
         let n = strip_ns(name);
         let shape = shape_of(&n, props);
+        let mut uvs = None;
         let boxes = match shape {
             // The azalea bushes are shorter than a full block: their leaves start above the roots.
             BlockShape::Cutout if n == "azalea" || n == "flowering_azalea" => {
                 vec![([0.0, 5.0 / 16.0, 0.0], [1.0, 1.0, 1.0])]
             }
             BlockShape::Cube | BlockShape::Cutout => vec![([0.0, 0.0, 0.0], [1.0, 1.0, 1.0])],
-            BlockShape::Lantern => vec![(
-                [5.0 / 16.0, 0.0, 5.0 / 16.0],
-                [11.0 / 16.0, 9.0 / 16.0, 11.0 / 16.0],
-            )],
+            BlockShape::Lantern => {
+                // Vanilla `template_lantern`: a 6x7x6 body plus a smaller 4x2 cap, each face
+                // sampling its own region of the lantern texture (the texture packs the body,
+                // the cap and the hanging hook into one 16x16 image).
+                let s = 1.0 / 16.0;
+                let side_body = [0.0, 2.0 * s, 6.0 * s, 9.0 * s];
+                let end_body = [0.0, 9.0 * s, 6.0 * s, 15.0 * s];
+                let side_cap = [1.0 * s, 0.0, 5.0 * s, 2.0 * s];
+                let end_cap = [1.0 * s, 10.0 * s, 5.0 * s, 14.0 * s];
+                uvs = Some(vec![
+                    [
+                        end_body, end_body, side_body, side_body, side_body, side_body,
+                    ],
+                    [end_cap, end_cap, side_cap, side_cap, side_cap, side_cap],
+                ]);
+                vec![
+                    ([5.0 * s, 0.0, 5.0 * s], [11.0 * s, 7.0 * s, 11.0 * s]),
+                    ([6.0 * s, 7.0 * s, 6.0 * s], [10.0 * s, 9.0 * s, 10.0 * s]),
+                ]
+            }
             BlockShape::Carpet => vec![([0.0, 0.0, 0.0], [1.0, 1.0 / 16.0, 1.0])],
             BlockShape::Slab => match prop(props, "type") {
                 "top" => vec![([0.0, 0.5, 0.0], [1.0, 1.0, 1.0])],
@@ -103,12 +124,19 @@ impl Geom {
             }
             BlockShape::Cross => Vec::new(),
         };
-        Geom { shape, boxes }
+        Geom { shape, boxes, uvs }
     }
 
     /// Leaves and crossed quads are drawn from both sides.
     fn double_sided(&self) -> bool {
         matches!(self.shape, BlockShape::Cutout | BlockShape::Cross)
+    }
+
+    /// The atlas sub-rectangle for one box face, when the block's texture packs several parts into
+    /// one image (the lantern). `None` = sample the whole tile.
+    fn face_uv(&self, sub: usize, dir: u8) -> Option<[f32; 4]> {
+        let uvs = self.uvs.as_ref()?;
+        uvs.get(sub).map(|faces| faces[(dir as usize).min(5)])
     }
 
     /// Full cubes are the only blocks that hide their neighbours' faces.
@@ -766,15 +794,12 @@ impl ModelViewer {
             if self.show_textures {
                 if let (Some(slot), Some(_), Some(pack)) = (ft.slot(up), atlas, self.pack.as_ref())
                 {
+                    let tile = match geom.and_then(|g| g.face_uv(f.sub as usize, f.dir)) {
+                        Some(uv) => pack.tile_sub_rect(slot, uv),
+                        None => pack.tile_rect(slot),
+                    };
                     let tint = Color32::from_gray((s.min(1.0) * 255.0) as u8);
-                    view3d::push_quad_uv(
-                        &mut textured,
-                        &basis,
-                        rect,
-                        corners,
-                        tint,
-                        Some(pack.tile_rect(slot)),
-                    );
+                    view3d::push_quad_uv(&mut textured, &basis, rect, corners, tint, Some(tile));
                     continue;
                 }
             }
@@ -1006,14 +1031,19 @@ mod tests {
     }
 
     #[test]
-    fn lantern_is_a_small_box() {
+    fn lantern_is_a_small_box_with_packed_uvs() {
         let m = one("lantern", &[]);
         assert_eq!(m.geom[0].shape, BlockShape::Lantern);
-        // One small central box, all six sides visible.
-        assert_eq!(m.faces.len(), 6);
+        // A 6x7x6 body plus a 4x2 cap, each with six visible faces.
+        assert_eq!(m.geom[0].boxes.len(), 2);
+        assert_eq!(m.faces.len(), 12);
         let (lo, hi) = m.geom[0].boxes[0];
         assert!((lo[0] - 5.0 / 16.0).abs() < 1e-4);
-        assert!((hi[1] - 9.0 / 16.0).abs() < 1e-4);
+        assert!((hi[1] - 7.0 / 16.0).abs() < 1e-4);
+        // Faces sample their own region of the lantern texture (the side body is v 2/16..9/16).
+        let side = m.geom[0].face_uv(0, 4).unwrap();
+        assert!((side[1] - 2.0 / 16.0).abs() < 1e-4);
+        assert!((side[3] - 9.0 / 16.0).abs() < 1e-4);
     }
 
     #[test]

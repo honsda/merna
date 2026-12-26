@@ -95,6 +95,52 @@ fn window_icon() -> Option<egui::IconData> {
     })
 }
 
+/// The shipped mark (`docs/mernaiconnotext.png`), box-filtered to `size` x `size` for the side menu.
+fn logo_image(size: usize) -> Option<egui::ColorImage> {
+    const PNG: &[u8] = include_bytes!("../../../docs/mernaiconnotext.png");
+    let mut dec = png::Decoder::new(std::io::Cursor::new(PNG));
+    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = dec.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+        return None;
+    }
+    let (w, h) = (info.width as usize, info.height as usize);
+    let src = &buf[..info.buffer_size()];
+    let mut rgba = vec![0u8; size * size * 4];
+    for y in 0..size {
+        for x in 0..size {
+            let (x0, x1) = (
+                x * w / size,
+                ((x + 1) * w / size).max(x * w / size + 1).min(w),
+            );
+            let (y0, y1) = (
+                y * h / size,
+                ((y + 1) * h / size).max(y * h / size + 1).min(h),
+            );
+            let mut acc = [0u32; 4];
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let i = (sy * w + sx) * 4;
+                    for k in 0..4 {
+                        acc[k] += src[i + k] as u32;
+                    }
+                }
+            }
+            let n = ((y1 - y0) * (x1 - x0)).max(1) as u32;
+            let o = (y * size + x) * 4;
+            for k in 0..4 {
+                rgba[o + k] = (acc[k] / n) as u8;
+            }
+        }
+    }
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        [size, size],
+        &rgba,
+    ))
+}
+
 fn main() {
     let args = match Args::try_parse() {
         Ok(a) => a,
@@ -225,6 +271,8 @@ struct MernaApp {
     /// The output path we suggested (Minecraft saves), so it can be re-suggested for a new world
     /// without clobbering a folder the user typed.
     out_auto: Option<String>,
+    /// The merna mark shown at the top of the side menu.
+    logo: Option<egui::TextureHandle>,
 }
 
 impl MernaApp {
@@ -285,7 +333,12 @@ impl MernaApp {
             editor_work: None,
             last_export_maps: None,
             out_auto: None,
+            logo: None,
         };
+        app.logo = logo_image(256).map(|img| {
+            cc.egui_ctx
+                .load_texture("merna_logo", img, egui::TextureOptions::LINEAR)
+        });
         // `merna gui --maps DIR` (or `merna` with a maps folder) opens that scene in the editor.
         let start = app.maps.trim().to_string();
         if !start.is_empty() && Path::new(&start).join("height.png").is_file() {
@@ -938,10 +991,14 @@ impl MernaApp {
             let has_ed = self.editor.is_some();
             let ready = has_ed && !self.out.trim().is_empty();
             ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(!busy && ready, egui::Button::new(RichText::new("Export world").strong()))
-                    .on_hover_text("Stage the edited world and write region/*.mca + level.dat")
-                    .clicked()
+                if ready
+                    && ui
+                        .add_enabled(
+                            !busy,
+                            egui::Button::new(RichText::new("Export world").strong()),
+                        )
+                        .on_hover_text("Stage the edited world and write region/*.mca + level.dat")
+                        .clicked()
                 {
                     self.start_export_editor(ctx);
                 }
@@ -985,13 +1042,14 @@ impl MernaApp {
         }
         let ready = !self.maps.trim().is_empty() && !self.out.trim().is_empty();
         ui.horizontal(|ui| {
-            if ui
-                .add_enabled(
-                    !busy && ready,
-                    egui::Button::new(RichText::new("Export world").strong()),
-                )
-                .on_hover_text("Write region/*.mca and level.dat")
-                .clicked()
+            if ready
+                && ui
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new(RichText::new("Export world").strong()),
+                    )
+                    .on_hover_text("Write region/*.mca and level.dat")
+                    .clicked()
             {
                 self.start_export(ctx);
             }
@@ -1169,23 +1227,45 @@ impl eframe::App for MernaApp {
             }
         }
 
-        egui::TopBottomPanel::top("header")
-            .frame(egui::Frame::default().inner_margin(egui::Margin::symmetric(16, 12)))
+        egui::SidePanel::left("nav")
+            .resizable(false)
+            .exact_width(188.0)
+            .frame(egui::Frame::default().inner_margin(egui::Margin::symmetric(12, 12)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("merna").heading().strong());
-                    ui.add_space(6.0);
-                    ui.selectable_value(&mut self.mode, Mode::Editor, "World editor");
-                    ui.selectable_value(&mut self.mode, Mode::Models, "Model review");
-                    ui.selectable_value(&mut self.mode, Mode::Export, "Export a maps folder");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(logo) = &self.logo {
+                        ui.image((logo.id(), egui::Vec2::splat(30.0)));
+                        ui.add_space(6.0);
+                    }
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("merna").heading().strong());
                         ui.label(RichText::new(format!("v{VERSION}")).small().color(MUTED));
-                        if self.mode == Mode::Editor {
-                            ui.label(RichText::new("paint · save · export").small().color(MUTED));
-                        } else {
-                            ui.label(RichText::new("map to Minecraft Java world").color(MUTED));
-                        }
                     });
+                });
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+                for (mode, label) in [
+                    (Mode::Editor, "World editor"),
+                    (Mode::Models, "Model review"),
+                    (Mode::Export, "Export a maps folder"),
+                ] {
+                    let resp = ui.add_sized(
+                        [ui.available_width(), 28.0],
+                        egui::SelectableLabel::new(self.mode == mode, RichText::new(label)),
+                    );
+                    if resp.clicked() {
+                        self.mode = mode;
+                    }
+                    ui.add_space(2.0);
+                }
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("map to Minecraft Java world")
+                            .small()
+                            .color(MUTED),
+                    );
                 });
             });
 

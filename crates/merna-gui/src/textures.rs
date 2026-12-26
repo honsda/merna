@@ -67,6 +67,24 @@ impl TexturePack {
         Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1))
     }
 
+    /// Like [`tile_rect`], but for a sub-rectangle of one tile given in `0..1` tile space. Used by
+    /// blocks whose texture packs several parts into one image (the lantern's body, cap and hook).
+    pub fn tile_sub_rect(&self, slot: u32, uv: [f32; 4]) -> Rect {
+        let per = self.per_row.max(1) as f32;
+        let tile = 1.0 / per;
+        let (cx, cy) = (
+            (slot as usize % self.per_row) as f32,
+            (slot as usize / self.per_row) as f32,
+        );
+        let inset = 0.02 / per;
+        let x0 = cx * tile;
+        let y0 = cy * tile;
+        Rect::from_min_max(
+            Pos2::new(x0 + uv[0] * tile + inset, y0 + uv[1] * tile + inset),
+            Pos2::new(x0 + uv[2] * tile - inset, y0 + uv[3] * tile - inset),
+        )
+    }
+
     /// Resolve a block state name (e.g. `minecraft:oak_stairs[facing=north]`) to its textures.
     pub fn face(&self, name: &str) -> FaceTex {
         if let Some(f) = self.cache.borrow().get(name) {
