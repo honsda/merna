@@ -100,22 +100,37 @@ A WorldPainter-style editor over the same engine. The side menu has three sectio
 
 The **Biome editor** opens as a view in the main window (not a separate window) and works without
 loading a world: pick it in the side menu (or **Open biome editor** on the welcome screen) and merna
-creates a scratch 128 × 128 *Biome workshop* map. The biome editor fills the main area; choosing
-**World editor** in the side menu returns to the viewport on that same scene, so you can paint with
-the biomes you just designed. The pixel editor for custom blocks still opens as its own small
-floating window on top.
+creates a scratch 128 × 128 *Biome workshop* map. Choosing **World editor** in the side menu returns
+to the viewport on that same scene, so you can paint with the biomes you just designed. The pixel
+editor for custom blocks still opens as its own small floating window on top.
 
-* **Biomes** — create, duplicate and delete biomes, edit name, namespace/key and numeric id, colours
-  (grass, foliage, water, water fog, fog, sky), the weighted ground mix (smooth clumps or rough
-  speckle) and baked features. Vanilla biomes lock their namespace and key; custom biomes are free
-  to use `minecraft:` or their own namespace. The shared feature catalog is editable from the same
-  view (patches of weighted block states, schematic models, built-in trees) and lists your custom
-  blocks as `custom:<name>`.
+The view is split into two halves (drag the divider to resize): the **top half** is the live seeded
+3D generation preview, and the **bottom half** holds the tools in Blender-style tabs, with the biome
+picker (new, duplicate, delete) and the save buttons pinned above them:
+
+* **Identity** — name, namespace/key, numeric id and the vanilla biome preset. Vanilla biomes lock
+  their namespace and key; custom biomes are free to use `minecraft:` or their own namespace.
+* **Colours** — grass, foliage and water under **Surface**, water fog, fog and sky under
+  **Ambience**.
+* **Features** — the plant/flower/tree densities, the biome's baked features (with density, spacing,
+  priority and offset overrides) and **Add from densities**.
+* **Structures** — the scene's imported structures, with **Import files...** and **Import folder...**
+  (`.schem`, `.schematic`, `.litematic`, `.nbt`; copied into the scene's `schematics/` folder). The
+  selected structure fills the top viewport, and **Add to this biome** wires it into the current
+  biome as a dedicated Model feature with per-biome density, spacing, priority and offset overrides
+  plus rotation, mirror, surface, slope and water-rule settings.
+* **Ground** — the weighted ground mix (smooth clumps or rough speckle), **Apply ground mix** and
+  **Scatter trees**.
+* **Blocks** — your custom 16 × 16 blocks and the button that opens the pixel editor.
+* **Catalog** — the shared feature catalog (patches of weighted block states, schematic models,
+  built-in trees), which lists your custom blocks as `custom:<name>`.
 * **Seeded 3D generation preview** — a 64 × 64 plot generated from the biome's ground mix, terrain
   noise, patches, trees and schematic models with the same deterministic scatter helpers the
   exporter uses. **New seed** rerolls it, **Loop seeds** cycles a fresh seed every 1.5 seconds;
-  left-drag orbits, right-drag pans and the wheel zooms. The preview is cached and rebuilds only
-  when the style, seed, feature catalog or custom textures change.
+  left-drag orbits, right-drag pans and the wheel zooms. The preview fills the top half, stays
+  visible while you edit any tab, is cached and rebuilds only when the style, seed, feature catalog
+  or custom textures change. On the **Structures** tab it swaps to a preview of the selected
+  structure on a flat pad.
 * **Custom blocks (16 × 16 pixel editor)** — a dedicated window with Pencil, Eraser, Flood fill and
   Picker tools, a 24-colour palette, custom colour picker, hover outline, undo, clear and right-drag
   erase. Saving stores the RGBA PNG as `textures/<name>.png` plus a `meta.textures` entry (name,
@@ -165,7 +180,7 @@ Live progress during a 4096 × 4096 export, with **Cancel** (stops after the cur
 | **Data → maps** | GeoTIFF rasters + GeoPackage/GeoJSON/Shapefile vectors, CRS reprojection, hydrology, two-pass material/biome rules, custom palettes |
 | **HTTP API** | `merna serve` exposes export/verify/status as JSON endpoints |
 | **Editor** | brushes, biome editor with baked features (patches, models, trees), undo/redo, live 2D preview, 3D orbit view with baked features, model review with textures |
-| **Biome workshop** | standalone biome editor (no world needed): seeded 3D generation preview with seed loop, 16 x 16 custom block pixel editor, save as a paintable map scene or a generating 1.18.2 datapack with painted surface/water fidelity and a resource pack |
+| **Biome workshop** | standalone biome editor (no world needed): live 3D generation preview on the top half with seed loop, Blender-style tabs below (Identity, Colours, Features, Structures, Ground, Blocks, Catalog), 16 x 16 custom block pixel editor, save as a paintable map scene or a generating 1.18.2 datapack with painted surface/water fidelity and a resource pack |
 | **Verification** | world-vs-maps (blocks, heightmaps, biomes) and world-vs-WorldPainter-reference |
 
 ---

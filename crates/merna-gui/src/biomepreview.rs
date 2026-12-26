@@ -6,7 +6,7 @@
 //! read-only mesh. Changing the seed regenerates the plot; looping cycles the seed every 1.5 s.
 
 use crate::view3d::Camera3d;
-use crate::world::{self, BiomeRow, WorldMap};
+use crate::world::{self, BiomeRow, SchematicEntry, WorldMap};
 use eframe::egui;
 use merna_core::feature::{self, FeatureDef, FeatureKind};
 use merna_core::meta::{BiomeStyle, GroundMode};
@@ -18,6 +18,11 @@ pub const PLOT_SIZE: u32 = 64;
 const WATER_LEVEL: f32 = 60.0;
 /// Cap on decoration voxels in one plot, so a dense catalog cannot stall the preview.
 const MAX_VOXELS: usize = 40_000;
+/// Cap on structure voxels in the single-structure preview. Structures can be far larger than a
+/// scattered decoration, but the mesh is still rebuilt each frame, so this stays bounded.
+const MAX_STRUCTURE_VOXELS: usize = 150_000;
+/// Largest preview pad built around a structure, in blocks (keeps the preview mesh bounded).
+const MAX_STRUCTURE_PAD: i32 = 512;
 /// Seconds between seed changes while looping.
 const LOOP_SECS: f32 = 1.5;
 
@@ -112,6 +117,14 @@ impl BiomePreview {
             "{} x {} blocks - drag to orbit, right-drag to pan, wheel zooms | seed {:#x}",
             PLOT_SIZE, PLOT_SIZE, self.seed
         );
+        // Fill the viewport pane; fall back to the old fixed height when called from a
+        // scrolling parent with unbounded available height.
+        let plot_h = ui.available_height();
+        let plot_h = if plot_h.is_finite() && plot_h > 0.0 {
+            plot_h.max(120.0)
+        } else {
+            230.0
+        };
         crate::view3d::ui_plot(
             ui,
             ctx,
@@ -120,7 +133,7 @@ impl BiomePreview {
             pack,
             "Generated biome preview",
             &hint,
-            230.0,
+            plot_h,
         );
     }
 
@@ -129,6 +142,101 @@ impl BiomePreview {
         self.seed = feature::mix64(self.seed) | 1;
         self.signature = 0;
     }
+}
+
+/// Single-structure preview state owned by the editor: camera, cache key and the cached plot.
+///
+/// The Structures tab reuses the top biome viewport to show the selected model on a small flat
+/// pad, so it can be inspected before being wired into the biome.
+pub struct StructurePreview {
+    pub cam: Camera3d,
+    signature: u64,
+    plot: Option<Plot>,
+}
+
+impl Default for StructurePreview {
+    fn default() -> Self {
+        StructurePreview {
+            cam: Camera3d {
+                dist: 2.0,
+                ..Camera3d::default()
+            },
+            signature: 0,
+            plot: None,
+        }
+    }
+}
+
+impl StructurePreview {
+    /// Draw the selected structure in the viewport, rebuilding the plot when the selection,
+    /// model or custom texture colours change.
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        source: &WorldMap,
+        entry: &SchematicEntry,
+        pack: Option<&crate::textures::TexturePack>,
+    ) {
+        let signature = structure_signature(source, entry);
+        if self.signature != signature || self.plot.is_none() {
+            self.plot = Some(build_structure_plot(source, entry));
+            self.signature = signature;
+            self.cam.reset();
+            self.cam.dist = 2.0;
+        }
+        let Some(plot) = self.plot.as_ref() else {
+            return;
+        };
+        let label = entry.def.label();
+        let hint = format!(
+            "{} - {} x {} x {} blocks - drag to orbit, right-drag to pan, wheel zooms",
+            label,
+            entry.bp.size[0].max(0),
+            entry.bp.size[1].max(0),
+            entry.bp.size[2].max(0)
+        );
+        let plot_h = ui.available_height();
+        let plot_h = if plot_h.is_finite() && plot_h > 0.0 {
+            plot_h.max(120.0)
+        } else {
+            230.0
+        };
+        crate::view3d::ui_plot(
+            ui,
+            ctx,
+            plot,
+            &mut self.cam,
+            pack,
+            &format!("Structure preview: {label}"),
+            &hint,
+            plot_h,
+        );
+    }
+}
+
+/// FNV-1a hash of the selected structure and the colours that affect its preview.
+fn structure_signature(source: &WorldMap, entry: &SchematicEntry) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut add = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    add(entry.def.key.as_bytes());
+    for v in entry.bp.size {
+        add(&v.to_le_bytes());
+    }
+    add(&(entry.bp.blocks.len() as u64).to_le_bytes());
+    for t in &source.textures {
+        add(t.def.name.as_bytes());
+        add(&t.pixels);
+    }
+    for t in &source.terrain {
+        add(t.as_bytes());
+    }
+    h
 }
 
 /// FNV-1a hash of everything that changes what the plot looks like.
@@ -286,11 +394,7 @@ pub fn build_plot(style: &BiomeStyle, source: &WorldMap, seed: u64) -> Plot {
                                 _ => 4,
                             }
                         };
-                        let radius = if def.canopy > 0 {
-                            def.canopy as i32
-                        } else {
-                            2
-                        };
+                        let radius = if def.canopy > 0 { def.canopy as i32 } else { 2 };
                         let base = heights[i] as i32 + 1;
                         for dy in 0..th {
                             put(&mut vox, x, base + dy, z, trunk, size_i);
@@ -303,14 +407,7 @@ pub fn build_plot(style: &BiomeStyle, source: &WorldMap, seed: u64) -> Plot {
                                     if dx.abs() + dz.abs() > rad + 1 {
                                         continue;
                                     }
-                                    put(
-                                        &mut vox,
-                                        x + dx,
-                                        top + dy - 1,
-                                        z + dz,
-                                        leaf,
-                                        size_i,
-                                    );
+                                    put(&mut vox, x + dx, top + dy - 1, z + dz, leaf, size_i);
                                 }
                             }
                         }
@@ -348,30 +445,24 @@ pub fn build_plot(style: &BiomeStyle, source: &WorldMap, seed: u64) -> Plot {
                             return;
                         };
                         let base = heights[i] as i32 + 1 + offset;
-                        merna_core::schem::place(
-                            &entry.bp,
-                            x,
-                            base,
-                            z,
-                            |bx, by, bz, local| {
-                                if vox.len() >= MAX_VOXELS
-                                    || bx < 0
-                                    || bz < 0
-                                    || bx >= size_i
-                                    || bz >= size_i
-                                {
-                                    return;
-                                }
-                                let name = entry
-                                    .bp
-                                    .palette
-                                    .get(local as usize)
-                                    .map(|d| d.name.as_str())
-                                    .unwrap_or("");
-                                let color = ground_color(source, name, by).0;
-                                vox.entry((bx, by, bz)).or_insert(color);
-                            },
-                        );
+                        merna_core::schem::place(&entry.bp, x, base, z, |bx, by, bz, local| {
+                            if vox.len() >= MAX_VOXELS
+                                || bx < 0
+                                || bz < 0
+                                || bx >= size_i
+                                || bz >= size_i
+                            {
+                                return;
+                            }
+                            let name = entry
+                                .bp
+                                .palette
+                                .get(local as usize)
+                                .map(|d| d.name.as_str())
+                                .unwrap_or("");
+                            let color = ground_color(source, name, by).0;
+                            vox.entry((bx, by, bz)).or_insert(color);
+                        });
                     },
                 );
             }
@@ -390,6 +481,61 @@ pub fn build_plot(style: &BiomeStyle, source: &WorldMap, seed: u64) -> Plot {
         vox,
         top_tint,
         center_y,
+    }
+}
+
+/// Build a flat pad with one structure centred on it, for the Structures tab viewport.
+///
+/// The pad is a neutral ground so the model reads clearly; it is sized to fit the model plus a
+/// margin (up to [`MAX_STRUCTURE_PAD`]) so small models are not lost in a 64 x 64 plot.
+pub fn build_structure_plot(source: &WorldMap, entry: &SchematicEntry) -> Plot {
+    let sx = entry.bp.size[0].max(1);
+    let sy = entry.bp.size[1].max(1);
+    let sz = entry.bp.size[2].max(1);
+    let pad = (sx.max(sz).saturating_add(24)).clamp(48, MAX_STRUCTURE_PAD) as u32;
+    let n = (pad * pad) as usize;
+    let ground_y = 64;
+
+    let mut w = WorldMap::new_flat("structure_preview", "Preview", pad, pad, ground_y, 0, 0);
+    w.biomes = vec![BiomeRow {
+        key: "preview".into(),
+        id: 1,
+        name: "Preview".into(),
+        style: BiomeStyle::for_key("plains"),
+    }];
+    w.features = Vec::new();
+    w.schematics = Vec::new();
+    w.structures = Vec::new();
+    w.textures = source.textures.clone();
+
+    // A neutral grass pad: `new_flat` already set heights = 64 and water = 63 (dry).
+    let pad_color = ground_color(source, "grass_block", ground_y).0;
+    let top_tint = vec![Some(pad_color); n];
+
+    let mut vox: HashMap<(i32, i32, i32), [f32; 3]> = HashMap::new();
+    // `schem::place` takes the bottom-centre, so pass the pad centre directly.
+    let cx = pad as i32 / 2;
+    let cz = pad as i32 / 2;
+    let base = ground_y + 1;
+    merna_core::schem::place(&entry.bp, cx, base, cz, |bx, by, bz, local| {
+        if vox.len() >= MAX_STRUCTURE_VOXELS {
+            return;
+        }
+        let name = entry
+            .bp
+            .palette
+            .get(local as usize)
+            .map(|d| d.name.as_str())
+            .unwrap_or("");
+        let color = ground_color(source, name, by).0;
+        vox.entry((bx, by, bz)).or_insert(color);
+    });
+
+    Plot {
+        world: w,
+        vox,
+        top_tint,
+        center_y: base as f32 + sy as f32 * 0.5,
     }
 }
 
@@ -417,15 +563,13 @@ fn pick_ground(style: &BiomeStyle, x: i32, z: i32, seed: u64) -> Option<usize> {
     }
     let roll = match style.ground.mode {
         GroundMode::Smooth => {
-            let noise = feature::value_noise(
-                x,
-                z,
-                style.ground.scale.max(1) as i32,
-                seed ^ 0x51ED_2701,
-            );
+            let noise =
+                feature::value_noise(x, z, style.ground.scale.max(1) as i32, seed ^ 0x51ED_2701);
             ((noise * total as f32) as u32).min(total - 1)
         }
-        GroundMode::Rough => (feature::cell_hash(seed ^ 0x7F4A_7C15, 3, x, z) % total as u64) as u32,
+        GroundMode::Rough => {
+            (feature::cell_hash(seed ^ 0x7F4A_7C15, 3, x, z) % total as u64) as u32
+        }
     };
     let mut roll = roll;
     for (i, b) in blocks.iter().enumerate() {
@@ -444,7 +588,10 @@ fn ground_color(source: &WorldMap, name: &str, y: i32) -> ([f32; 3], u8) {
     if let Some(c) = source.custom_color(name) {
         return (c, 0);
     }
-    let bare = name.trim().trim_start_matches("minecraft:").to_ascii_uppercase();
+    let bare = name
+        .trim()
+        .trim_start_matches("minecraft:")
+        .to_ascii_uppercase();
     if let Some(i) = source
         .terrain
         .iter()
