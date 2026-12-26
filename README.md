@@ -206,8 +206,10 @@ World or Biome editor) and the logo or **>>** brings it back:
   default). The 3D side draws the painted terrain and water with your installed Minecraft textures
   if available (or a loaded resource pack), tinted per biome, plus the biome's baked features
   (surface patches, trees and schematic models) placed by the same scatter rules the exporter
-  uses; drag to orbit, right-drag to pan, wheel to zoom. **View settings** toggles **Minecraft
-  textures** and **Lighting** in both editors. The **Caves** collapsible in the side panel carves
+  uses; drag to orbit, right-drag to pan, wheel to zoom. By default the height axis is scaled
+  automatically (up to 8×) so wide, low maps read as terrain instead of flat slabs; **View
+  settings** has **Auto height scale**, a manual **Height scale** slider (1.0 is true 1:1:1),
+  **Minecraft textures** and **Lighting**, and the overlay shows the scale in use. The **Caves** collapsible in the side panel carves
   deterministic 3D caves into the exported world: cheese chambers, spaghetti tunnels, thin noodles
   or a mix, with a density slider, a bottom/top Y range and an optional lava level. Carving keeps
   the top two blocks of every column solid, so heightmaps, trees and structures stay valid, and it

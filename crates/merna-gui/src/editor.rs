@@ -205,6 +205,9 @@ pub struct Editor {
     pub view_textures: bool,
     /// Apply directional face shading; off gives flat, evenly lit colours.
     pub view_lighting: bool,
+    /// Vertical exaggeration for the 3D views. [`crate::view3d::HEIGHT_SCALE_AUTO`] picks it from
+    /// the world's relief so wide, low maps read as terrain; `1.0` is true 1:1:1.
+    pub height_scale: f32,
     /// Atlas of raw (untinted) textures uploaded for runtime biome tinting in the viewport.
     atlas: Option<egui::TextureHandle>,
     /// Pack generation the atlas was uploaded from.
@@ -293,6 +296,7 @@ impl Editor {
             last_feature_build: None,
             view_textures: true,
             view_lighting: true,
+            height_scale: crate::view3d::HEIGHT_SCALE_AUTO,
             atlas: None,
             atlas_gen: 0,
             pack_gen: 0,
@@ -453,6 +457,7 @@ impl Editor {
         crate::view3d::RenderOpts {
             textured: self.view_textures && self.pack.is_some(),
             lighting: self.view_lighting,
+            height_scale: self.height_scale,
         }
     }
 
@@ -2982,6 +2987,33 @@ fn view_settings_menu(ui: &mut egui::Ui, ed: &mut Editor) {
             );
         ui.checkbox(&mut ed.view_lighting, "Lighting")
             .on_hover_text("Shade faces by direction; off draws flat, evenly lit colours");
+        ui.separator();
+        // Wide, low maps look like flat slabs at true 1:1:1 scale, so auto picks a vertical
+        // exaggeration from the relief; the slider takes over when auto is off.
+        let auto = ed.height_scale <= 0.0;
+        let auto_value = crate::view3d::auto_height_scale(&ed.world);
+        let mut auto_checked = auto;
+        if ui
+            .checkbox(&mut auto_checked, "Auto height scale")
+            .on_hover_text(
+                "Scale the height axis so the relief reads: about a fifth of the map's longer side, up to 8x",
+            )
+            .changed()
+        {
+            ed.height_scale = if auto_checked { 0.0 } else { auto_value };
+        }
+        let mut shown = if auto { auto_value } else { ed.height_scale };
+        ui.add_enabled(
+            !auto,
+            egui::Slider::new(&mut shown, 1.0..=crate::view3d::MAX_HEIGHT_SCALE)
+                .text("Height scale")
+                .fixed_decimals(1)
+                .suffix("x"),
+        )
+        .on_hover_text("Vertical exaggeration of the 3D views; 1.0 is true 1:1:1 proportions");
+        if !auto {
+            ed.height_scale = shown;
+        }
         ui.separator();
         ui.label(
             RichText::new(if ed.pack.is_some() {

@@ -47,6 +47,9 @@ pub struct TexturePack {
     /// Per-slot runtime tint colour for greyscale-tintable tiles (grass, leaves, water);
     /// `None` for tiles vanilla leaves untinted.
     pub tint_by_slot: Vec<Option<[u8; 3]>>,
+    /// Normalised rectangle of the atlas's reserved pure-white tile. Flat-coloured quads sample
+    /// it so they can share one depth-sorted mesh with the textured terrain.
+    white: Rect,
     /// Texture name (file stem, no `minecraft:`) → atlas slot.
     by_name: HashMap<String, u32>,
     /// Average colour of each slot (flat fallback).
@@ -59,17 +62,12 @@ impl TexturePack {
     /// Normalised atlas rectangle for one slot, inset by a hair so nearest sampling cannot bleed
     /// a neighbouring tile into the edge.
     pub fn tile_rect(&self, slot: u32) -> Rect {
-        let per = self.per_row.max(1) as f32;
-        let (cx, cy) = (
-            (slot as usize % self.per_row),
-            (slot as usize / self.per_row),
-        );
-        let inset = 0.02 / per;
-        let x0 = cx as f32 / per + inset;
-        let x1 = (cx + 1) as f32 / per - inset;
-        let y0 = cy as f32 / per + inset;
-        let y1 = (cy + 1) as f32 / per - inset;
-        Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1))
+        slot_rect(self.per_row, slot)
+    }
+
+    /// The atlas rectangle of the reserved pure-white tile (white, opaque, at every corner).
+    pub fn white_rect(&self) -> Rect {
+        self.white
     }
 
     /// Like [`tile_rect`], but for a sub-rectangle of one tile given in `0..1` tile space. Used by
@@ -417,7 +415,10 @@ pub fn load_pack(path: &Path) -> Result<TexturePack, String> {
         return Err("pack: none of the block textures could be decoded".into());
     }
     let tile = max_dim.clamp(16, 64);
-    let per_row = (decoded.len() as f64).sqrt().ceil() as usize;
+    // One slot is reserved for a pure-white tile (flat-coloured quads sample it), so the atlas
+    // always has a known-white texel whatever the pack contains.
+    let white_slot = decoded.len();
+    let per_row = ((decoded.len() + 1) as f64).sqrt().ceil() as usize;
     let atlas_side = (per_row * tile).max(tile);
     let mut atlas = vec![0u8; atlas_side * atlas_side * 4];
     let mut atlas_raw = vec![0u8; atlas_side * atlas_side * 4];
@@ -474,6 +475,15 @@ pub fn load_pack(path: &Path) -> Result<TexturePack, String> {
         avg_by_slot.push(avg);
         tint_by_slot.push(tint);
     }
+    // Paint the reserved white tile in both atlases.
+    let (wx, wy) = (white_slot % per_row, white_slot / per_row);
+    for ty in 0..tile {
+        for tx in 0..tile {
+            let oi = ((wy * tile + ty) * atlas_side + wx * tile + tx) * 4;
+            atlas[oi..oi + 4].copy_from_slice(&[255, 255, 255, 255]);
+            atlas_raw[oi..oi + 4].copy_from_slice(&[255, 255, 255, 255]);
+        }
+    }
 
     let image = ColorImage::from_rgba_unmultiplied([atlas_side, atlas_side], &atlas);
     let image_raw = ColorImage::from_rgba_unmultiplied([atlas_side, atlas_side], &atlas_raw);
@@ -483,10 +493,27 @@ pub fn load_pack(path: &Path) -> Result<TexturePack, String> {
         atlas: image,
         atlas_raw: image_raw,
         tint_by_slot,
+        white: slot_rect(per_row, white_slot as u32),
         by_name,
         avg_by_slot,
         cache: RefCell::new(HashMap::new()),
     })
+}
+
+/// Normalised atlas rectangle for one slot, inset so nearest sampling cannot bleed a
+/// neighbouring tile into the edge.
+fn slot_rect(per_row: usize, slot: u32) -> Rect {
+    let per = per_row.max(1) as f32;
+    let (cx, cy) = (
+        (slot as usize % per_row.max(1)),
+        (slot as usize / per_row.max(1)),
+    );
+    let inset = 0.02 / per;
+    let x0 = cx as f32 / per + inset;
+    let x1 = (cx + 1) as f32 / per - inset;
+    let y0 = cy as f32 / per + inset;
+    let y1 = (cy + 1) as f32 / per - inset;
+    Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1))
 }
 
 /// Load the user's vanilla Minecraft block textures from the newest installed client jar.
@@ -941,5 +968,33 @@ mod tests {
         assert_eq!(pack.name, "vanilla 1.21.11");
         assert_eq!(pack.face("minecraft:stone").avg, [200, 120, 60]);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn white_tile_is_opaque_white_in_both_atlases() {
+        // Flat-coloured quads sample this tile so they can share the atlas mesh with textured
+        // terrain; it must stay pure white even when the pack has only a few textures.
+        let dir = std::env::temp_dir().join(format!("merna_white_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let block = dir.join("assets/minecraft/textures/block");
+        std::fs::create_dir_all(&block).unwrap();
+        std::fs::write(block.join("stone.png"), png_bytes([120, 90, 60, 255])).unwrap();
+        std::fs::write(block.join("dirt.png"), png_bytes([90, 60, 40, 255])).unwrap();
+
+        let pack = load_pack(&dir).unwrap();
+        let white = pack.white_rect();
+        assert!(white.min.x >= 0.0 && white.max.x <= 1.0 && white.max.x > white.min.x);
+        for img in [&pack.atlas, &pack.atlas_raw] {
+            let w = img.width();
+            let px = img.as_raw();
+            let cx = (white.center().x * w as f32) as usize;
+            let cy = (white.center().y * w as f32) as usize;
+            let i = (cy * w + cx) * 4;
+            assert_eq!(
+                [px[i], px[i + 1], px[i + 2], px[i + 3]],
+                [255, 255, 255, 255]
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,9 +1,11 @@
 //! Read-only 3D preview of the edited world.
 //!
-//! Blocks are drawn at true 1:1:1 proportions: one Minecraft block is one unit on every axis, so a
-//! one-block step is as tall as it is wide and a tree's trunk is one block across. The rasters are
-//! sampled at up to [`MAX_SAMPLES`] cells per side (one cell per block on worlds up to that size);
-//! bigger worlds use wider cells rather than stretching the vertical axis.
+//! Blocks are drawn at 1:1:1 proportions unless a vertical exaggeration is set. Wide, low maps
+//! look like flat slabs at true scale, so by default the height axis is scaled by
+//! [`auto_height_scale`] (relief at about a fifth of the map's longer side, capped at
+//! [`MAX_HEIGHT_SCALE`]); `View settings` has an **Auto height scale** switch and a manual slider,
+//! and the overlay shows the scale in use. The rasters are sampled at up to [`MAX_SAMPLES`] cells
+//! per side (one cell per block on worlds up to that size); bigger worlds use wider cells.
 //!
 //! Each cell emits a top face, the side walls where the neighbour is lower (hidden-face culling)
 //! and only faces whose outward normal points at the camera (backface culling). Painted trees,
@@ -31,6 +33,12 @@ const MAX_QUADS: usize = 400_000;
 const MAX_DECO_BLOCKS: usize = 80_000;
 /// Vertical field of view of the perspective projection.
 const FOV: f32 = 52.0 * std::f32::consts::PI / 180.0;
+/// Height scale value that lets [`auto_height_scale`] pick the vertical exaggeration.
+pub const HEIGHT_SCALE_AUTO: f32 = 0.0;
+/// Largest vertical exaggeration the 3D preview applies.
+pub const MAX_HEIGHT_SCALE: f32 = 8.0;
+/// Relief, as a fraction of the map's longer side, that the automatic height scale aims for.
+const AUTO_RELIEF_FRACTION: f32 = 0.22;
 
 /// Orbit camera for the 3D view (angles in radians).
 #[derive(Clone, Copy)]
@@ -243,6 +251,9 @@ pub struct RenderOpts {
     pub textured: bool,
     /// Apply the directional face shading; off gives flat, evenly lit colours.
     pub lighting: bool,
+    /// Vertical exaggeration for the height axis. [`HEIGHT_SCALE_AUTO`] picks it from the
+    /// world's relief with [`auto_height_scale`]; `1.0` is true 1:1:1 proportions.
+    pub height_scale: f32,
 }
 
 impl Default for RenderOpts {
@@ -250,7 +261,42 @@ impl Default for RenderOpts {
         RenderOpts {
             textured: false,
             lighting: true,
+            height_scale: HEIGHT_SCALE_AUTO,
         }
+    }
+}
+
+/// Vertical exaggeration picked for `w` when the height scale is on auto.
+///
+/// Wide, low maps look like flat slabs at true scale, so the relief is drawn at about
+/// [`AUTO_RELIEF_FRACTION`] of the map's longer side, clamped to `1.0..=MAX_HEIGHT_SCALE`. A flat
+/// map, or one whose relief already fills that budget, stays at true 1:1:1 proportions.
+pub fn auto_height_scale(w: &WorldMap) -> f32 {
+    let extent = w.width.max(w.height) as f32;
+    let n = w.heights.len();
+    if extent <= 0.0 || n == 0 || w.water.len() != n {
+        return 1.0;
+    }
+    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+    for i in 0..n {
+        let h = w.heights[i];
+        lo = lo.min(h);
+        hi = hi.max(h.max(w.water[i]));
+    }
+    let relief = hi - lo;
+    if !relief.is_finite() || relief < 1.0 {
+        return 1.0;
+    }
+    (extent * AUTO_RELIEF_FRACTION / relief).clamp(1.0, MAX_HEIGHT_SCALE)
+}
+
+/// The height scale a viewport actually uses: `requested` when it is a positive scale, else the
+/// automatic one for `w`.
+pub fn resolve_height_scale(w: &WorldMap, requested: f32) -> f32 {
+    if requested > 0.0 && requested.is_finite() {
+        requested.clamp(0.05, MAX_HEIGHT_SCALE)
+    } else {
+        auto_height_scale(w)
     }
 }
 
@@ -558,11 +604,7 @@ fn build_quads_pack_ext(
     let ext = (width.max(height) as f32 * 0.5).max(1.0);
     let inv = 1.0 / ext;
     let (cx, cz) = (width as f32 * 0.5, height as f32 * 0.5);
-    let cy = extras
-        .and_then(|e| e.center_y)
-        .unwrap_or((w.min_y() + w.max_y()) as f32 * 0.5);
-    // True 1:1:1 blocks: the same scale on every axis, so a one-block step is square.
-    let nrm = |x: f32, y: f32, z: f32| V3::new((x - cx) * inv, (y - cy) * inv, (z - cz) * inv);
+    let y_scale = resolve_height_scale(w, opts.height_scale);
 
     // One sample per cell: the top solid block (`h`), water level, material and painted tree.
     let mut top = vec![0f32; n];
@@ -571,6 +613,7 @@ fn build_quads_pack_ext(
     let mut tint: Vec<Option<[f32; 3]>> = vec![None; n];
     let mut tree_code = vec![0u8; n];
     let mut lowest = f32::MAX;
+    let mut highest = f32::MIN;
     for j in 0..rows {
         let z = (j * step + step / 2).min(height - 1);
         for i in 0..cols {
@@ -580,8 +623,10 @@ fn build_quads_pack_ext(
             let h = w.heights[s].round();
             top[k] = h;
             lowest = lowest.min(h);
+            highest = highest.max(h);
             if w.water[s] > w.heights[s] {
                 wet[k] = w.water[s].round().max(h + 1.0);
+                highest = highest.max(wet[k]);
             }
             mat[k] = w.mat[s];
             tint[k] = extras
@@ -593,6 +638,14 @@ fn build_quads_pack_ext(
     if lowest == f32::MAX {
         return Vec::new();
     }
+    // Centre the camera on the painted relief (or the caller's centre, for biome plots). The
+    // vertical axis takes the height scale: 1.0 draws true 1:1:1 blocks, anything else is a
+    // vertical exaggeration so wide, low maps read as terrain instead of flat slabs.
+    let cy = extras
+        .and_then(|e| e.center_y)
+        .unwrap_or((lowest + highest) * 0.5);
+    let nrm =
+        |x: f32, y: f32, z: f32| V3::new((x - cx) * inv, (y - cy) * inv * y_scale, (z - cz) * inv);
 
     let mut quads: Vec<Quad> = Vec::with_capacity(n * 3);
     for j in 0..rows {
@@ -966,28 +1019,45 @@ pub(crate) struct QuadExtras<'a> {
     pub center_y: Option<f32>,
 }
 
-/// Draw built quads: textured faces sample the atlas, flat faces (decorations, fallbacks) use
-/// the default font texture, drawn after the terrain so trees and features stay visible.
+/// Build the single depth-sorted mesh for a viewport. With the atlas available, flat-coloured
+/// quads are given the atlas's reserved white tile so every face (terrain, trees, voxels) shares
+/// one mesh and one sort order; returns `None` when there is nothing textured to sample.
+fn build_draw_mesh(
+    quads: &mut Vec<Quad>,
+    opts: RenderOpts,
+    atlas: Option<egui::TextureId>,
+    pack: Option<&crate::textures::TexturePack>,
+) -> Option<Mesh> {
+    let (id, pack) = atlas.filter(|_| opts.textured).zip(pack)?;
+    let white = pack.white_rect();
+    for q in quads.iter_mut() {
+        if q.uv.is_none() {
+            q.uv = Some(white);
+        }
+    }
+    Some(mesh_from(quads, id))
+}
+
+/// Draw built quads as one depth-sorted mesh. Textured faces sample the atlas; flat-coloured
+/// faces (decorations, fallbacks) sample the atlas's reserved white tile, so trees, voxels and
+/// terrain sort against each other in the same pass and a tree behind a hill stays hidden.
 fn draw_quads(
     painter: &egui::Painter,
     quads: &mut Vec<Quad>,
     opts: RenderOpts,
     atlas: Option<egui::TextureId>,
+    pack: Option<&crate::textures::TexturePack>,
 ) {
     if quads.is_empty() {
         return;
     }
-    let Some(atlas) = atlas.filter(|_| opts.textured) else {
-        painter.add(Shape::mesh(quads_to_mesh(quads)));
-        return;
-    };
-    let (mut textured, mut flat): (Vec<Quad>, Vec<Quad>) =
-        quads.drain(..).partition(|q| q.uv.is_some());
-    if !textured.is_empty() {
-        painter.add(Shape::mesh(mesh_from(&mut textured, atlas)));
-    }
-    if !flat.is_empty() {
-        painter.add(Shape::mesh(quads_to_mesh(&mut flat)));
+    match build_draw_mesh(quads, opts, atlas, pack) {
+        Some(mesh) => {
+            painter.add(Shape::mesh(mesh));
+        }
+        None => {
+            painter.add(Shape::mesh(quads_to_mesh(quads)));
+        }
     }
 }
 
@@ -1047,7 +1117,7 @@ pub fn ui_viewport(ui: &mut egui::Ui, ctx: &egui::Context, ed: &mut Editor) {
         Some(&extras),
         opts,
     );
-    draw_quads(&painter, &mut quads, opts, atlas);
+    draw_quads(&painter, &mut quads, opts, atlas, ed.pack.as_ref());
 
     // -- overlay ------------------------------------------------------------
     painter.text(
@@ -1057,12 +1127,20 @@ pub fn ui_viewport(ui: &mut egui::Ui, ctx: &egui::Context, ed: &mut Editor) {
         FontId::proportional(13.0),
         Color32::from_rgb(212, 218, 230),
     );
+    let scale = resolve_height_scale(&ed.world, ed.height_scale);
+    let scale_label = if (scale - 1.0).abs() < 0.05 {
+        "1:1:1".to_string()
+    } else if ed.height_scale > 0.0 {
+        format!("height x{scale:.1} (manual)")
+    } else {
+        format!("height x{scale:.1} (auto)")
+    };
     painter.text(
         rect.left_top() + Vec2::new(10.0, 26.0),
         Align2::LEFT_TOP,
         format!(
-            "{} x {} blocks - 1:1:1 - drag to orbit - right-drag to pan - wheel zooms - double-click or R resets",
-            ed.world.width, ed.world.height
+            "{} x {} blocks - {} - drag to orbit - right-drag to pan - wheel zooms - double-click or R resets",
+            ed.world.width, ed.world.height, scale_label
         ),
         FontId::proportional(11.0),
         Color32::from_rgb(150, 158, 172),
@@ -1101,7 +1179,7 @@ pub(crate) fn ui_plot(
         center_y: Some(plot.center_y),
     };
     let mut quads = build_quads_pack_ext(&plot.world, cam, rect, pack, Some(&extras), opts);
-    draw_quads(&painter, &mut quads, opts, atlas);
+    draw_quads(&painter, &mut quads, opts, atlas, pack);
     painter.text(
         rect.left_top() + Vec2::new(8.0, 6.0),
         Align2::LEFT_TOP,
@@ -1333,6 +1411,7 @@ mod tests {
         let opts = RenderOpts {
             textured: true,
             lighting: true,
+            height_scale: HEIGHT_SCALE_AUTO,
         };
         let mut quads = build_quads_pack_ext(&w, &test_cam(), view_rect(), Some(&pack), None, opts);
         let mesh = mesh_from(&mut quads, egui::TextureId::default());
@@ -1557,5 +1636,122 @@ mod tests {
         // Panning moves the eye with the target, so the model appears to follow the pointer.
         let eye = Basis::new(&cam).eye;
         assert!((eye.x - cam.target.x).abs() + (eye.z - cam.target.z).abs() > 0.0);
+    }
+
+    #[test]
+    fn auto_height_scale_exaggerates_flat_maps_only() {
+        // A flat 512-block map stays at true 1:1:1 proportions.
+        let mut w = WorldMap::new_flat("t", "Test", 512, 512, 64, 0, 0);
+        assert_eq!(auto_height_scale(&w), 1.0);
+
+        // 44 blocks of relief across 512 blocks looks like a slab at true scale: auto lifts it.
+        for (i, h) in w.heights.iter_mut().enumerate() {
+            *h = 64.0 + (i % 45) as f32;
+        }
+        let auto = auto_height_scale(&w);
+        assert!(auto > 2.0 && auto <= MAX_HEIGHT_SCALE, "{auto}");
+        assert!((auto - 512.0 * AUTO_RELIEF_FRACTION / 44.0).abs() < 0.05);
+
+        // Tall relief on a small map is already readable and stays 1:1:1.
+        let mut tall = WorldMap::new_flat("t", "Test", 128, 128, 64, 0, 0);
+        for (i, h) in tall.heights.iter_mut().enumerate() {
+            *h = if i % 2 == 0 { 56.0 } else { 240.0 };
+        }
+        assert_eq!(auto_height_scale(&tall), 1.0);
+
+        // A manual scale wins; auto is used only for the sentinel or an invalid value.
+        assert_eq!(resolve_height_scale(&w, 1.0), 1.0);
+        assert_eq!(resolve_height_scale(&w, 3.5), 3.5);
+        assert_eq!(resolve_height_scale(&w, HEIGHT_SCALE_AUTO), auto);
+        assert_eq!(resolve_height_scale(&w, f32::NAN), auto);
+        assert_eq!(resolve_height_scale(&w, 99.0), MAX_HEIGHT_SCALE);
+    }
+
+    #[test]
+    fn trees_behind_a_pillar_sort_behind_it_with_textures_on() {
+        // Textured terrain and flat-coloured trees must share one depth-sorted mesh: drawing the
+        // flat quads as a second pass paints every tree on top of the terrain, even behind a
+        // raised chunk. Camera looks along +z so the pillar hides the tree painted behind it.
+        let mut w = WorldMap::new_flat("t", "Test", 64, 64, 64, merna_core::terrain::MAT_GRASS, 0);
+        for z in 24..40 {
+            for x in 24..40 {
+                w.heights[z * 64 + x] = 140.0;
+            }
+        }
+        w.tree[52 * 64 + 32] = 1; // an oak on the ground behind the pillar
+
+        let dir = std::env::temp_dir().join(format!("merna_occl_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let block = dir.join("assets/minecraft/textures/block");
+        std::fs::create_dir_all(&block).unwrap();
+        for name in ["grass_block_side", "grass_block_top", "dirt"] {
+            std::fs::write(
+                block.join(format!("{name}.png")),
+                solid_png([120, 160, 90, 255]),
+            )
+            .unwrap();
+        }
+        let pack = crate::textures::load_pack(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let cam = Camera3d {
+            yaw: -std::f32::consts::FRAC_PI_2,
+            dist: 4.0,
+            ..Camera3d::default()
+        };
+        let opts = RenderOpts {
+            textured: true,
+            lighting: true,
+            height_scale: 1.0,
+        };
+        let mut quads = build_quads_pack_ext(&w, &cam, view_rect(), Some(&pack), None, opts);
+        let mesh = build_draw_mesh(
+            &mut quads,
+            opts,
+            Some(egui::TextureId::User(1)),
+            Some(&pack),
+        )
+        .expect("a textured viewport builds an atlas mesh");
+
+        let white = pack.white_rect();
+        let quads: Vec<&[Vertex]> = mesh.vertices.chunks(4).collect();
+        assert!(quads.iter().all(|q| q.len() == 4));
+        let is_flat = |q: &[Vertex]| {
+            (q[0].uv - white.left_top()).length() < 1e-6
+                && (q[2].uv - white.right_bottom()).length() < 1e-6
+        };
+        let bbox = |q: &[Vertex]| {
+            let (mut lo, mut hi) = (Pos2::new(f32::MAX, f32::MAX), Pos2::new(f32::MIN, f32::MIN));
+            for v in q {
+                lo.x = lo.x.min(v.pos.x);
+                lo.y = lo.y.min(v.pos.y);
+                hi.x = hi.x.max(v.pos.x);
+                hi.y = hi.y.max(v.pos.y);
+            }
+            (lo, hi)
+        };
+        let tree: Vec<usize> = (0..quads.len()).filter(|&i| is_flat(quads[i])).collect();
+        assert!(
+            !tree.is_empty(),
+            "the painted tree emits flat-coloured quads"
+        );
+        // Every tree face samples the reserved white tile instead of a separate texture.
+        assert!(tree.len() >= 6, "trunk and canopy faces: {}", tree.len());
+
+        // The tree's screen centre is covered by the pillar's front wall, which must be drawn
+        // later (closer) so it hides the tree.
+        let t = tree[0];
+        let (lo, hi) = bbox(quads[t]);
+        let centre = Pos2::new((lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5);
+        let covered_later = (t + 1..quads.len()).any(|i| {
+            !is_flat(quads[i]) && {
+                let (l, h) = bbox(quads[i]);
+                centre.x >= l.x && centre.x <= h.x && centre.y >= l.y && centre.y <= h.y
+            }
+        });
+        assert!(
+            covered_later,
+            "a textured wall closer to the camera must be drawn after the tree behind it"
+        );
     }
 }
