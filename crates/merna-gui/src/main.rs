@@ -1,6 +1,6 @@
 //! `merna-gui` — graphical world editor and exporter for merna.
 //!
-//! Two tabs over the same `merna-core` functions the CLI and HTTP API use:
+//! A side menu over the same `merna-core` functions the CLI and HTTP API use:
 //!
 //! * **World editor** — create a flat world or load a scene folder into memory, paint heights,
 //!   water, materials and biomes with brushes on a zoomable viewport (undo/redo, live preview),
