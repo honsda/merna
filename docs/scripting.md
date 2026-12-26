@@ -57,7 +57,11 @@ copied anywhere.
 | `tree` | `rect`, `kind`, `spacing`, `density` | paint the tree layer: 1 oak, 2 birch, 3 spruce, 4 mixed, `5 + i` the `i`-th schematic. `spacing` (default 1 = every column) scatters one tree per `spacing` x `spacing` cell; `density` (default 100) thins the cells |
 | `stamp` | `key`, `x`, `z`, `offset` | place a schematic from `meta.schematics` |
 | `log` | message | a line in the run report |
+| `feature` | `id`, `kind` (`patch`/`tree`/`model`), `blocks`, `models`, `tree`, `density`, `spacing`, `offset`, `weight`, `surfaces`, `max_slope`, `y_min`, `y_max`, `water`, `cluster_scale`, `cluster_threshold`, `salt`, plus `label`, `trunk`, `canopy`, `rotate`, `mirror` | add or replace a reusable catalog feature |
+| `use_feature` | `biome`, `feature`, `density`, `spacing`, `weight`, `offset` | place a catalog feature in one biome, with overrides |
+| `texture` | `name`, `base`, `color`, `file` | declare a custom block texture referenced as `custom:<name>` |
 | `save` | path or `#{ dir: … }` | write the maps and `meta.json` |
+| `datapack` | path or `#{ dir: … }` | write a Minecraft Java 1.18.2 worldgen datapack (needs a save) |
 | `export_world` | `out`, `mc_version`, `seed`, `verify` | export a world (needs a save) |
 
 `rect` is half-open: `[x0, z0, x1, z1]`. `filter` has no rectangle: like a WorldPainter filter it
@@ -72,6 +76,23 @@ for p in huts {
     s.stamp(#{ key: "hut", x: p[0], z: p[1], offset: 0 });
 }
 ```
+
+Custom features, textures and a generating datapack are pipeline steps too. A `texture` without a
+usable `file` becomes a solid 16 x 16 PNG from its `color` inside the saved scene; a patch may then
+use it as `custom:<name>`:
+
+```rhai
+s.texture(#{ name: "mossy_rock", base: "minecraft:stone", color: [90, 140, 70] });
+s.feature(#{ id: "moss", kind: "patch", density: 80, spacing: 1,
+             blocks: [#{ name: "custom:mossy_rock", weight: 1 }], surfaces: ["stone"] });
+s.use_feature(#{ biome: "plains", feature: "moss", density: 50 });
+s.save("out/biome");
+s.datapack("out/biome-pack");   // data/ plus resourcepack/ for the custom block
+```
+
+`use_feature` needs the feature to be in the catalog first (a `feature` step or the scene's
+`meta.features`), and `datapack` needs a prior `save` because it samples the saved maps for the
+painted sea level, surface materials and texture PNGs.
 
 Branches and loops are limited: a script may run 20 million operations and 32 nested calls, so a
 `while true` stops with an error instead of hanging the build.
@@ -134,6 +155,8 @@ mechanically where the semantics match.
 * rectangle terrain fills — WorldPainter filters have no rectangle predicate;
 * biome painting, painted trees — they are layers, not script calls;
 * stamped structures — WorldPainter's Custom Objects layers have no scripted operation;
+* feature catalog and biome feature uses, custom block textures and datapack writing — these are
+  datapack/resource-pack concepts, not world rasters;
 * per-column water levels — wpscript sets one world water level.
 
 Material names are not WorldPainter terrain indices, so the emitted script declares an explicit
