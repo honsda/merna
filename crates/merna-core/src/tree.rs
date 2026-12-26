@@ -15,6 +15,10 @@ pub const TREE_DY: usize = 9;
 /// column's `max(height, water)`. Trees use the first few slots; structures and schematic trees
 /// may use the whole strip.
 pub const DECO_DY: usize = 64;
+/// Sunk decoration capacity per column below the surface (`max(height, water)`): `d = surface - y`
+/// for `d in 0..SUB_DY`. Models with a negative offset (half-buried boulders, ruins) and submerged
+/// patches write here, overriding the terrain/water at and below the surface.
+pub const SUB_DY: usize = 32;
 /// Canopy radius in blocks (chunks look one margin of this size outside their border).
 pub const TREE_RADIUS: i32 = 2;
 

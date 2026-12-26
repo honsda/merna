@@ -77,6 +77,7 @@ impl Scene {
             tree_style: Default::default(),
             schematics: Vec::new(),
             structures: Vec::new(),
+            features: Vec::new(),
             extra: serde_json::Value::Null,
         };
         let palette = Palette::from_meta(&meta)?;

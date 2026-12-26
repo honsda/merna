@@ -4,6 +4,7 @@
 //! memory ([`WorldMap`]), lets the user paint them, and writes them back out as a normal scene
 //! directory (four grayscale PNGs + `meta.json`) that `merna-core` can export or verify.
 
+use merna_core::feature::{builtin_features, FeatureDef};
 use merna_core::meta::{BiomeStyle, GroundMix, SchematicDef, StructureDef};
 use merna_core::png::{write_gray_png, RowReader};
 use merna_core::schem::{self, Blueprint};
@@ -113,6 +114,9 @@ pub struct WorldMap {
     pub schematics: Vec<SchematicEntry>,
     /// Stamped structure placements (bottom-centre on the terrain).
     pub structures: Vec<StructureDef>,
+    /// Reusable baked-feature catalog (patches, schematic models, trees). Biomes reference these
+    /// by id through `BiomeStyle::features`.
+    pub features: Vec<FeatureDef>,
     /// Directory the scene was loaded from (used to keep schematic files in place on save).
     pub source_dir: Option<PathBuf>,
 }
@@ -172,6 +176,7 @@ impl WorldMap {
             tree_style: TreeStyle::default(),
             schematics: Vec::new(),
             structures: Vec::new(),
+            features: builtin_features(),
             source_dir: None,
         }
     }
@@ -228,6 +233,7 @@ impl WorldMap {
                     tree_style: TreeStyle::default(),
                     schematics: Vec::new(),
                     structures: Vec::new(),
+                    features: Vec::new(),
                     extra: serde_json::Value::Null,
                 }
             }
@@ -347,6 +353,11 @@ impl WorldMap {
             tree_style: meta.tree_style,
             schematics,
             structures: meta.structures,
+            features: if meta.features.is_empty() {
+                builtin_features()
+            } else {
+                meta.features
+            },
             source_dir: Some(dir.to_path_buf()),
         })
     }
@@ -436,6 +447,7 @@ impl WorldMap {
             .iter()
             .map(|s| json!({"key": s.key, "x": s.x, "z": s.z, "offset": s.offset}))
             .collect();
+        let features = self.features.clone();
         let meta = json!({
             "id": self.id,
             "title": self.title,
@@ -449,6 +461,7 @@ impl WorldMap {
             "tree_style": {"trunk": self.tree_style.trunk, "canopy": self.tree_style.canopy},
             "schematics": schematics,
             "structures": structures,
+            "features": features,
         });
         let text = serde_json::to_string_pretty(&meta).map_err(|e| e.to_string())?;
         std::fs::write(dir.join("meta.json"), text)
@@ -1030,6 +1043,78 @@ mod tests {
             back.biomes[0].grass_rgb(),
             [10.0 / 255.0, 200.0 / 255.0, 30.0 / 255.0]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn baked_features_roundtrip_through_meta() {
+        use merna_core::feature::{FeatureBlock, FeatureKind, FeatureUse};
+        let dir = std::env::temp_dir().join(format!("merna_world_feat_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut w = WorldMap::new_flat("t", "Test", 8, 8, 64, 0, 0);
+        // New worlds start with the built-in catalog; biome 0 gets two uses with overrides.
+        assert!(w.features.iter().any(|f| f.id == "grass"));
+        for f in w.features.iter_mut() {
+            if f.id == "grass" {
+                f.density = 30;
+            }
+        }
+        w.features.push(FeatureDef {
+            id: "boulder".into(),
+            label: "Boulders".into(),
+            kind: FeatureKind::Model,
+            models: vec![FeatureBlock {
+                name: "rock".into(),
+                weight: 100,
+            }],
+            spacing: 8,
+            offset: -2,
+            rotate: true,
+            surfaces: vec!["grass".into()],
+            ..Default::default()
+        });
+        w.biomes[0].style.features = vec![
+            FeatureUse {
+                feature: "grass".into(),
+                density: Some(12),
+                ..Default::default()
+            },
+            FeatureUse {
+                feature: "boulder".into(),
+                offset: Some(-1),
+                weight: Some(250),
+                ..Default::default()
+            },
+        ];
+        w.save(&dir).unwrap();
+        let back = WorldMap::load(&dir).unwrap();
+        assert_eq!(back.features.len(), w.features.len());
+        let grass = back.features.iter().find(|f| f.id == "grass").unwrap();
+        assert_eq!(grass.density, 30);
+        let boulder = back.features.iter().find(|f| f.id == "boulder").unwrap();
+        assert_eq!(boulder.kind, FeatureKind::Model);
+        assert_eq!(boulder.offset, -2);
+        assert_eq!(boulder.spacing, 8);
+        assert!(boulder.rotate);
+        assert_eq!(boulder.models.len(), 1);
+        assert_eq!(boulder.models[0].name, "rock");
+        let uses = &back.biomes[0].style.features;
+        assert_eq!(uses.len(), 2);
+        assert_eq!(uses[0].feature, "grass");
+        assert_eq!(uses[0].density, Some(12));
+        assert_eq!(uses[1].feature, "boulder");
+        assert_eq!(uses[1].offset, Some(-1));
+        assert_eq!(uses[1].weight, Some(250));
+
+        // A scene whose meta has no `features` key still loads with the built-in catalog.
+        let meta_path = dir.join("meta.json");
+        let mut meta: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&meta_path).unwrap()).unwrap();
+        meta.as_object_mut().unwrap().remove("features");
+        std::fs::write(&meta_path, serde_json::to_string_pretty(&meta).unwrap()).unwrap();
+        let old = WorldMap::load(&dir).unwrap();
+        assert!(old.features.iter().any(|f| f.id == "grass"));
+        assert!(old.features.iter().any(|f| f.id == "trees"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

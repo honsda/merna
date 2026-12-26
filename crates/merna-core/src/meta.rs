@@ -1,8 +1,11 @@
 //! Scene metadata (`meta.js` / `meta.json`) produced by the scene builder.
 
+use crate::feature::{FeatureDef, FeatureUse};
 use crate::tree::TreeStyle;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+
+pub use crate::feature::{FeatureBlock, FeatureKind, WaterRule};
 
 /// How a biome's ground mix is arranged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +96,10 @@ pub struct BiomeStyle {
     /// Full trees, percent.
     pub trees: u8,
     pub ground: GroundMix,
+    /// Baked features scattered in this biome (catalog ids with optional overrides). Empty means
+    /// no baked vegetation; the legacy densities above are presets the editor can expand into
+    /// this list.
+    pub features: Vec<FeatureUse>,
 }
 
 impl Default for BiomeStyle {
@@ -165,6 +172,7 @@ impl BiomeStyle {
             small_trees,
             trees,
             ground,
+            features: Vec::new(),
         }
     }
 
@@ -374,6 +382,10 @@ pub struct SceneMeta {
     /// Stamped structure placements.
     #[serde(default)]
     pub structures: Vec<StructureDef>,
+    /// Reusable feature catalog (patches, schematic models, trees); biomes list uses in
+    /// `BiomeStyle::features`.
+    #[serde(default)]
+    pub features: Vec<FeatureDef>,
     /// `waterCells` etc. are kept out of the struct on purpose.
     #[serde(skip)]
     pub extra: serde_json::Value,
@@ -448,6 +460,10 @@ impl SceneMeta {
             .get("structures")
             .and_then(|v| serde_json::from_value::<Vec<StructureDef>>(v.clone()).ok())
             .unwrap_or_default();
+        let features = value
+            .get("features")
+            .and_then(|v| serde_json::from_value::<Vec<FeatureDef>>(v.clone()).ok())
+            .unwrap_or_default();
         Ok(SceneMeta {
             id,
             title,
@@ -462,6 +478,7 @@ impl SceneMeta {
             tree_style,
             schematics,
             structures,
+            features,
             extra: value,
         })
     }

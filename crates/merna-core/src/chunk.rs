@@ -11,7 +11,7 @@
 use crate::nbt::*;
 use crate::palette::Palette;
 use crate::terrain::*;
-use crate::tree::DECO_DY;
+use crate::tree::{DECO_DY, SUB_DY};
 
 pub const DATA_VERSION: i32 = 2860;
 
@@ -32,6 +32,11 @@ pub struct ChunkColumns {
     pub deco: [u16; 256 * DECO_DY],
     /// Highest world Y written by the overlay (`i32::MIN` when there are no trees).
     pub deco_top: i32,
+    /// Sunk decoration overlay (half-buried models, submerged patches): column-major
+    /// `[ci * SUB_DY + d]`, d = `max(h, w) - y` (0 = surface, 0 = empty).
+    pub sub: [u16; 256 * SUB_DY],
+    /// Lowest world Y written by the sunk overlay (`i32::MAX` when empty).
+    pub sub_bottom: i32,
 }
 
 impl Default for ChunkColumns {
@@ -45,6 +50,8 @@ impl Default for ChunkColumns {
             biome_cell: [1; 16],
             deco: [0; 256 * DECO_DY],
             deco_top: i32::MIN,
+            sub: [0; 256 * SUB_DY],
+            sub_bottom: i32::MAX,
         }
     }
 }
@@ -271,6 +278,7 @@ fn write_section_blocks(
             let base = (lz << 4) | lx;
             let surface = h.max(w);
             let deco = &cols.deco[ci * DECO_DY..(ci + 1) * DECO_DY];
+            let sunk = &cols.sub[ci * SUB_DY..(ci + 1) * SUB_DY];
             for ly in 0..16usize {
                 let y = ymin + ly as i32;
                 let dy = y - surface - 1;
@@ -282,7 +290,22 @@ fn write_section_blocks(
                 let b = if over != 0 {
                     over
                 } else {
-                    block_at(y, h, w, top, sub, depth, sc.mesa[ci] != 0, mesa_off)
+                    // Sunk overlay: `d = surface - y` for y at/below the surface.
+                    let under = if y <= surface {
+                        let d = (surface - y) as usize;
+                        if d < SUB_DY {
+                            sunk[d]
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    if under != 0 {
+                        under
+                    } else {
+                        block_at(y, h, w, top, sub, depth, sc.mesa[ci] != 0, mesa_off)
+                    }
                 };
                 blocks[(ly << 8) | base] = b;
                 mask[(b >> 6) as usize] |= 1u64 << (b & 63);
@@ -410,6 +433,11 @@ pub fn build_chunk_nbt(
         }
     }
     max_top = max_top.max(cols.deco_top);
+    // Sections holding sunk decoration must take the general path instead of the deepslate fast
+    // path (which triggers for sections entirely below `min_layer_bottom`).
+    if cols.sub_bottom != i32::MAX {
+        min_layer_bottom = min_layer_bottom.min(cols.sub_bottom);
+    }
 
     w_tag(out, TAG_COMPOUND, "");
     w_tag(out, TAG_INT, "DataVersion");
@@ -486,6 +514,62 @@ mod tests {
         plain.deco_top = i32::MIN;
         let mut out = Vec::new();
         build_chunk_nbt(0, 0, &plain, &biomes, &pal, &mut sc, &mut out);
+        assert!(!String::from_utf8_lossy(&out).contains("minecraft:oak_log"));
+    }
+
+    #[test]
+    fn sunk_overlay_replaces_surface_and_deeper_blocks() {
+        let meta = SceneMeta::parse(r#"{"id":"t","width":16,"height":16,"hoff":64}"#).unwrap();
+        let pal = Palette::builtin();
+        let biomes = BiomeTable::from_meta(&meta);
+        let mut cols = ChunkColumns::default();
+        cols.h = [64; 256];
+        cols.w = [63; 256];
+        cols.depth = [4; 256];
+        // (0,0) at the surface y=64 (d=0); (1,0) three blocks down at y=61 (d=3).
+        cols.sub[0] = B_OAK_LOG;
+        cols.sub[SUB_DY + 3] = B_OAK_LEAVES;
+        cols.sub_bottom = 61;
+
+        let mut sc = ChunkScratch::new();
+        let mut out = Vec::new();
+        build_chunk_nbt(0, 0, &cols, &biomes, &pal, &mut sc, &mut out);
+        let txt = String::from_utf8_lossy(&out);
+        assert!(txt.contains("minecraft:oak_log"));
+        assert!(txt.contains("minecraft:oak_leaves"));
+
+        // Without the sunk overlay the terrain keeps grass and dirt there.
+        let mut plain = cols.clone();
+        plain.sub = [0; 256 * SUB_DY];
+        plain.sub_bottom = i32::MAX;
+        let mut out = Vec::new();
+        build_chunk_nbt(0, 0, &plain, &biomes, &pal, &mut sc, &mut out);
+        assert!(!String::from_utf8_lossy(&out).contains("minecraft:oak_log"));
+    }
+
+    #[test]
+    fn sunk_overlay_forces_a_deep_section_off_the_fast_path() {
+        let meta = SceneMeta::parse(r#"{"id":"t","width":16,"height":16,"hoff":64}"#).unwrap();
+        let pal = Palette::builtin();
+        let biomes = BiomeTable::from_meta(&meta);
+        let mut cols = ChunkColumns::default();
+        cols.h = [64; 256];
+        cols.w = [63; 256];
+        cols.depth = [4; 256];
+        // d = 31 -> y = 33 in the section y=32..47, which the deepslate fast path would skip.
+        cols.sub[5 * SUB_DY + 31] = B_OAK_LOG;
+        cols.sub_bottom = 33;
+
+        let mut sc = ChunkScratch::new();
+        let mut out = Vec::new();
+        build_chunk_nbt(0, 0, &cols, &biomes, &pal, &mut sc, &mut out);
+        assert!(String::from_utf8_lossy(&out).contains("minecraft:oak_log"));
+
+        // Had `sub_bottom` not lowered the fast-path threshold, the block would be dropped.
+        let mut broken = cols.clone();
+        broken.sub_bottom = i32::MAX;
+        let mut out = Vec::new();
+        build_chunk_nbt(0, 0, &broken, &biomes, &pal, &mut sc, &mut out);
         assert!(!String::from_utf8_lossy(&out).contains("minecraft:oak_log"));
     }
 }

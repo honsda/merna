@@ -4,14 +4,15 @@
 //! compressed chunks, regardless of the map height.
 
 use crate::chunk::{build_chunk_nbt, ChunkColumns, ChunkScratch};
+use crate::feature::{self, FeatureDef, FeatureKind, FeatureUse, WaterRule};
 use crate::level::{patch_level_dat, LevelPatch, DEFAULT_LEVEL_TEMPLATE};
 use crate::meta::{SceneMeta, SchematicDef, StructureDef};
-use crate::palette::Palette;
+use crate::palette::{parse_block, Palette};
 use crate::png::RowReader;
 use crate::region::write_region;
 use crate::schem::{self, Blueprint};
 use crate::terrain::{majority_biome_id, mesa_offset, BiomeTable, MAT_MESA};
-use crate::tree::{self, TreeKind, TreeSpec, TreeStyle, DECO_DY};
+use crate::tree::{self, TreeKind, TreeSpec, TreeStyle, DECO_DY, SUB_DY};
 use crate::MernaError;
 use libdeflater::{CompressionError, CompressionLvl, Compressor};
 use rayon::prelude::*;
@@ -286,8 +287,30 @@ struct DecoModel {
     ids: Vec<u16>,
 }
 
+/// Write one decoration block at world `y` into the column's overlay: above the surface it goes
+/// into `deco`, at or below the surface into `sub` (so models can sink and patches can sit on
+/// submerged ground). Out-of-range writes are dropped.
+#[inline]
+fn set_decoration(cols: &mut ChunkColumns, ci: usize, y: i32, id: u16) {
+    if id == 0 {
+        return;
+    }
+    let surface = cols.h[ci].max(cols.w[ci]);
+    let d = y - surface - 1;
+    if (0..DECO_DY as i32).contains(&d) {
+        cols.deco[ci * DECO_DY + d as usize] = id;
+        cols.deco_top = cols.deco_top.max(y);
+    } else if y <= surface {
+        let sd = surface - y;
+        if (0..SUB_DY as i32).contains(&sd) {
+            cols.sub[ci * SUB_DY + sd as usize] = id;
+            cols.sub_bottom = cols.sub_bottom.min(y);
+        }
+    }
+}
+
 impl DecoModel {
-    /// Stamp the model with its bottom-centre at `(x, base, z)` into the chunk overlay.
+    /// Stamp the model with its bottom-centre at `(x, base, z)` into the chunk overlays.
     fn stamp(&self, cols: &mut ChunkColumns, x0: i32, z0: i32, x: i32, base: i32, z: i32) {
         schem::place(&self.bp, x, base, z, |bx, by, bz, local| {
             let tx = bx - x0;
@@ -296,23 +319,89 @@ impl DecoModel {
                 return;
             }
             let ci = (tz * 16 + tx) as usize;
-            let surface = cols.h[ci].max(cols.w[ci]);
-            let d = by - surface - 1;
-            if (0..DECO_DY as i32).contains(&d) {
-                cols.deco[ci * DECO_DY + d as usize] = self.ids[local as usize];
-                cols.deco_top = cols.deco_top.max(by);
-            }
+            set_decoration(cols, ci, by, self.ids[local as usize]);
         });
+    }
+
+    /// Stamp with a 90-degree rotation (`rot` in `0..4`) and optional mirror around the vertical
+    /// axis. The model stays centred on `(x, z)`, bottom at `base`.
+    #[allow(clippy::too_many_arguments)]
+    fn stamp_xf(
+        &self,
+        cols: &mut ChunkColumns,
+        x0: i32,
+        z0: i32,
+        x: i32,
+        base: i32,
+        z: i32,
+        rot: u8,
+        mirror: bool,
+    ) {
+        let w = self.bp.size[0];
+        let l = self.bp.size[2];
+        for b in &self.bp.blocks {
+            let mut lx = b.x as i32;
+            let lz = b.z as i32;
+            if mirror {
+                lx = w - 1 - lx;
+            }
+            let (px, pz, nw, nl) = match rot & 3 {
+                0 => (lx, lz, w, l),
+                1 => (l - 1 - lz, lx, l, w),
+                2 => (w - 1 - lx, l - 1 - lz, w, l),
+                _ => (lz, w - 1 - lx, l, w),
+            };
+            let tx = x + px - nw / 2 - x0;
+            let tz = z + pz - nl / 2 - z0;
+            if !(0..16).contains(&tx) || !(0..16).contains(&tz) {
+                continue;
+            }
+            let ci = (tz * 16 + tx) as usize;
+            set_decoration(cols, ci, base + b.y as i32, self.ids[b.block as usize]);
+        }
     }
 }
 
-/// Custom-tree models (parallel to `meta.schematics`), structure models and their placements.
+/// A schematic model referenced by feature definitions.
+struct FeatureModel {
+    model: DecoModel,
+}
+
+/// One resolved `(biome, feature)` pair: the catalog definition, its per-biome overrides and the
+/// interned block/model tables.
+struct ActiveFeature {
+    def: FeatureDef,
+    density: u8,
+    spacing: u8,
+    offset: i32,
+    weight: u16,
+    /// Stable scatter salt (`FeatureDef::salt` mixed with the feature id).
+    salt: u32,
+    /// Chunk margin this feature can write into (blocks outside its root column).
+    reach: i32,
+    /// `patch`: interned block id + weight.
+    patch: Vec<(u16, u32)>,
+    /// `model`: index into `Deco::feature_models` + weight.
+    models: Vec<(usize, u32)>,
+    /// `tree`: parsed kind and shape overrides.
+    tree_kind: TreeKind,
+    trunk: u8,
+    canopy: u8,
+}
+
+/// Custom-tree models (parallel to `meta.schematics`), structure models, their placements and the
+/// per-biome baked feature lists.
 struct Deco {
     trees: Vec<Option<DecoModel>>,
     structures: Vec<(SchematicDef, DecoModel)>,
     placements: Vec<StructureDef>,
     /// How far outside a chunk a stamped model can reach (blocks).
     radius: i32,
+    /// Models referenced by feature definitions.
+    feature_models: Vec<FeatureModel>,
+    /// Per-biome active features, indexed like `meta.biomes`; sorted by ascending weight so
+    /// higher-weight features stamp last and win overlaps.
+    biome_features: Vec<Vec<ActiveFeature>>,
 }
 
 impl Deco {
@@ -324,23 +413,135 @@ impl Deco {
     }
 }
 
-/// Parse every `meta.schematics` file and intern its blocks into `pal`.
+/// Load one schematic and intern its palette into `pal`.
+fn load_model(def: &SchematicDef, dir: &Path, pal: &mut Palette) -> Result<DecoModel, String> {
+    let path = def.resolve(dir)?;
+    let bp = schem::load(&path)?;
+    let mut ids = Vec::with_capacity(bp.palette.len());
+    for block in &bp.palette {
+        let id = pal
+            .add(block.clone())
+            .map_err(|e| format!("{}: {e}", def.label()))?;
+        ids.push(id);
+    }
+    Ok(DecoModel { bp, ids })
+}
+
+/// Scatter salt derived from the feature id, so two features with the default `salt = 0` still
+/// decorrelate instead of sharing candidate columns.
+fn feature_salt(def: &FeatureDef) -> u32 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in def.id.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let base = (feature::mix64(h) >> 32) as u32 | 1;
+    if def.salt == 0 {
+        base
+    } else {
+        base ^ def.salt
+    }
+}
+
+/// Resolve one catalog definition + biome use into a runnable feature.
+#[allow(clippy::too_many_arguments)]
+fn resolve_feature(
+    def: &FeatureDef,
+    use_: &FeatureUse,
+    schematics: &[SchematicDef],
+    dir: &Path,
+    pal: &mut Palette,
+    feature_models: &mut Vec<FeatureModel>,
+    loaded: &mut Vec<(String, usize)>,
+) -> Result<ActiveFeature, String> {
+    let mut patch = Vec::new();
+    let mut models = Vec::new();
+    let mut reach = 0i32;
+    let mut tree_kind = TreeKind::Oak;
+    match def.kind {
+        FeatureKind::Patch => {
+            for b in &def.blocks {
+                if b.name.trim().is_empty() || b.weight == 0 {
+                    continue;
+                }
+                let parsed =
+                    parse_block(&b.name).map_err(|e| format!("feature {:?}: {e}", def.label()))?;
+                let id = pal
+                    .add(parsed)
+                    .map_err(|e| format!("feature {:?}: {e}", def.label()))?;
+                patch.push((id, b.weight as u32));
+            }
+        }
+        FeatureKind::Model => {
+            for m in &def.models {
+                if m.name.trim().is_empty() || m.weight == 0 {
+                    continue;
+                }
+                let idx = if let Some(&(_, i)) =
+                    loaded.iter().find(|(k, _)| k.eq_ignore_ascii_case(&m.name))
+                {
+                    i
+                } else {
+                    let sd = schematics
+                        .iter()
+                        .find(|s| {
+                            s.key.eq_ignore_ascii_case(&m.name)
+                                || s.label().eq_ignore_ascii_case(&m.name)
+                        })
+                        .ok_or_else(|| {
+                            format!(
+                                "feature {:?}: model {:?} is not in `schematics`",
+                                def.label(),
+                                m.name
+                            )
+                        })?;
+                    let model = load_model(sd, dir, pal)?;
+                    feature_models.push(FeatureModel { model });
+                    let i = feature_models.len() - 1;
+                    loaded.push((m.name.clone(), i));
+                    i
+                };
+                let bp = &feature_models[idx].model.bp;
+                reach = reach.max(bp.size[0] / 2 + 1).max(bp.size[2] / 2 + 1);
+                models.push((idx, m.weight as u32));
+            }
+        }
+        FeatureKind::Tree => {
+            tree_kind = tree::parse(&def.tree)
+                .ok()
+                .flatten()
+                .map(|s| s.kind)
+                .unwrap_or(TreeKind::Oak);
+            reach = tree::TREE_RADIUS;
+        }
+    }
+    Ok(ActiveFeature {
+        def: def.clone(),
+        density: def.density_for(use_),
+        spacing: def.spacing_for(use_),
+        offset: def.offset_for(use_),
+        weight: def.weight_for(use_),
+        salt: feature_salt(def),
+        reach,
+        patch,
+        models,
+        tree_kind,
+        trunk: def.trunk,
+        canopy: def.canopy,
+    })
+}
+
+/// Parse every `meta.schematics` file, intern its blocks into `pal`, and resolve the per-biome
+/// feature lists.
 fn load_deco(meta: &SceneMeta, dir: &Path, pal: &mut Palette) -> Result<Deco, String> {
     let mut trees = Vec::with_capacity(meta.schematics.len());
     let mut structures = Vec::new();
     let mut radius = 0i32;
     for def in &meta.schematics {
-        let path = def.resolve(dir)?;
-        let bp = schem::load(&path)?;
-        let mut ids = Vec::with_capacity(bp.palette.len());
-        for block in &bp.palette {
-            let id = pal
-                .add(block.clone())
-                .map_err(|e| format!("{}: {e}", def.label()))?;
-            ids.push(id);
-        }
-        radius = radius.max(bp.size[0] / 2 + 1).max(bp.size[2] / 2 + 1);
-        let model = DecoModel { bp, ids };
+        let model = load_model(def, dir, pal)?;
+        radius = radius
+            .max(model.bp.size[0] / 2 + 1)
+            .max(model.bp.size[2] / 2 + 1);
         if def.kind.eq_ignore_ascii_case("structure") {
             trees.push(None);
             structures.push((def.clone(), model));
@@ -348,11 +549,49 @@ fn load_deco(meta: &SceneMeta, dir: &Path, pal: &mut Palette) -> Result<Deco, St
             trees.push(Some(model));
         }
     }
+
+    let mut feature_models: Vec<FeatureModel> = Vec::new();
+    let mut loaded: Vec<(String, usize)> = Vec::new();
+    let mut biome_features: Vec<Vec<ActiveFeature>> =
+        (0..meta.biomes.len()).map(|_| Vec::new()).collect();
+    for (bi, biome) in meta.biomes.iter().enumerate() {
+        let uses = biome
+            .style
+            .as_ref()
+            .map(|s| s.features.as_slice())
+            .unwrap_or(&[]);
+        for use_ in uses {
+            let def = meta
+                .features
+                .iter()
+                .find(|d| d.id == use_.feature || d.label() == use_.feature)
+                .ok_or_else(|| {
+                    format!(
+                        "biome {:?}: feature {:?} is not in `features`",
+                        biome.key, use_.feature
+                    )
+                })?;
+            let active = resolve_feature(
+                def,
+                use_,
+                &meta.schematics,
+                dir,
+                pal,
+                &mut feature_models,
+                &mut loaded,
+            )?;
+            biome_features[bi].push(active);
+        }
+        biome_features[bi].sort_by_key(|f| f.weight);
+    }
+
     Ok(Deco {
         trees,
         structures,
         placements: meta.structures.clone(),
         radius,
+        feature_models,
+        biome_features,
     })
 }
 
@@ -377,6 +616,8 @@ fn fill_trees(
 ) {
     cols.deco = [0; 256 * DECO_DY];
     cols.deco_top = i32::MIN;
+    cols.sub = [0; 256 * SUB_DY];
+    cols.sub_bottom = i32::MAX;
     let width = band.width as i32;
     let height = band.height as i32;
     let band_z0 = band.row0 as i32;
@@ -452,6 +693,212 @@ fn fill_trees(
     }
 }
 
+/// Scatter every biome's baked features (patches, schematic models, trees) into the chunk
+/// overlays. Roots within each feature's reach of the chunk are considered, so cross-chunk models
+/// and canopies are written consistently by every chunk they touch.
+#[allow(clippy::too_many_arguments)]
+fn fill_features(
+    cols: &mut ChunkColumns,
+    cx: i32,
+    cz: i32,
+    band: &Band,
+    hoff: i32,
+    seed: u64,
+    style: TreeStyle,
+    deco: &Deco,
+    pal: &Palette,
+) {
+    if deco.biome_features.iter().all(|v| v.is_empty()) {
+        return;
+    }
+    let width = band.width as i32;
+    let height = band.height as i32;
+    let band_z0 = band.row0 as i32;
+    let band_z1 = band_z0 + band.rows as i32 - 1;
+    let x0 = cx * 16;
+    let z0 = cz * 16;
+
+    // Columns already carrying a tree (painted `trees.png` or the CLI tree brush): features must
+    // not bury an existing trunk base.
+    let mut occupied = [false; 256];
+    for ci in 0..256usize {
+        occupied[ci] = cols.deco[ci * DECO_DY] != 0;
+    }
+
+    let read = |wx: i32, wz: i32| -> Option<(i32, i32, u8, u8)> {
+        if wx < 0 || wz < 0 || wx >= width || wz >= height {
+            return None;
+        }
+        let wz = wz.clamp(band_z0, band_z1);
+        let i = (wz - band_z0) as usize * band.width as usize + wx as usize;
+        Some((
+            band.h[i] as i32 - hoff,
+            band.w[i] as i32 - hoff,
+            band.m[i],
+            band.b[i],
+        ))
+    };
+
+    for bi in 0..deco.biome_features.len() {
+        for rf in &deco.biome_features[bi] {
+            let reach = rf.reach.max(0);
+            feature::each_candidate(
+                seed,
+                rf.salt,
+                rf.spacing,
+                x0 - reach,
+                z0 - reach,
+                x0 + 15 + reach,
+                z0 + 15 + reach,
+                |wx, wz, h| {
+                    let Some((col_h, col_w, mat, cand_biome)) = read(wx, wz) else {
+                        return;
+                    };
+                    // Match the clamped biome used for terrain (out-of-range indices fall back to
+                    // the last biome).
+                    if (cand_biome as usize).min(deco.biome_features.len() - 1) != bi {
+                        return;
+                    }
+                    if !feature::accepted(feature::hash_bits(h, 1), rf.density) {
+                        return;
+                    }
+                    let def = &rf.def;
+                    if def.cluster_scale > 0 {
+                        let gate = feature::value_noise(
+                            wx,
+                            wz,
+                            def.cluster_scale as i32,
+                            seed ^ rf.salt as u64,
+                        );
+                        if gate * 100.0 < def.cluster_threshold as f32 {
+                            return;
+                        }
+                    }
+                    let Some(mat_def) = pal.material(mat) else {
+                        return;
+                    };
+                    if !feature::surface_matches(
+                        &def.surfaces,
+                        &mat_def.name,
+                        &mat_def.profile,
+                        mat_def.bare,
+                        mat_def.mesa,
+                    ) {
+                        return;
+                    }
+                    let surface = col_h.max(col_w);
+                    let wet = col_w > col_h;
+                    if def.max_slope > 0 {
+                        let mut slope = 0;
+                        let mut open = true;
+                        for (nx, nz) in [(wx - 1, wz), (wx + 1, wz), (wx, wz - 1), (wx, wz + 1)] {
+                            match read(nx, nz) {
+                                Some((nh, ..)) => slope = slope.max((nh - col_h).abs()),
+                                None => {
+                                    open = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !open || slope > def.max_slope as i32 {
+                            return;
+                        }
+                    }
+                    if let Some(y0) = def.y_min {
+                        if col_h < y0 {
+                            return;
+                        }
+                    }
+                    if let Some(y1) = def.y_max {
+                        if col_h > y1 {
+                            return;
+                        }
+                    }
+                    match def.water {
+                        WaterRule::Dry if wet => return,
+                        WaterRule::Submerged if !wet => return,
+                        _ => {}
+                    }
+
+                    let tx = wx - x0;
+                    let tz = wz - z0;
+                    let root_in_chunk = (0..16).contains(&tx) && (0..16).contains(&tz);
+                    if root_in_chunk {
+                        let ci = (tz * 16 + tx) as usize;
+                        if occupied[ci] {
+                            return;
+                        }
+                    }
+
+                    match def.kind {
+                        FeatureKind::Patch => {
+                            // Single-column: the chunk owning the root writes it.
+                            if !root_in_chunk {
+                                return;
+                            }
+                            let ci = (tz * 16 + tx) as usize;
+                            let Some((id, _)) = feature::pick_weighted(
+                                &rf.patch,
+                                |p| p.1,
+                                feature::hash_bits(h, 2),
+                            ) else {
+                                return;
+                            };
+                            set_decoration(cols, ci, col_h + 1, *id);
+                        }
+                        FeatureKind::Model => {
+                            let Some((mi, _)) = feature::pick_weighted(
+                                &rf.models,
+                                |p| p.1,
+                                feature::hash_bits(h, 2),
+                            ) else {
+                                return;
+                            };
+                            let model = &deco.feature_models[*mi].model;
+                            let rot = if def.rotate {
+                                (feature::hash_bits(h, 3) & 3) as u8
+                            } else {
+                                0
+                            };
+                            let mirror = def.mirror && feature::hash_bits(h, 4) & 1 == 1;
+                            model.stamp_xf(
+                                cols,
+                                x0,
+                                z0,
+                                wx,
+                                surface + 1 + rf.offset,
+                                wz,
+                                rot,
+                                mirror,
+                            );
+                        }
+                        FeatureKind::Tree => {
+                            let st = TreeStyle {
+                                trunk: if rf.trunk > 0 { rf.trunk } else { style.trunk },
+                                canopy: if rf.canopy > 0 {
+                                    rf.canopy
+                                } else {
+                                    style.canopy
+                                },
+                            };
+                            let tree = tree::painted(rf.tree_kind, seed, wx, wz, st);
+                            tree.blocks(wx, col_h, wz, |bx, by, bz, id| {
+                                let tx = bx - x0;
+                                let tz = bz - z0;
+                                if !(0..16).contains(&tx) || !(0..16).contains(&tz) {
+                                    return;
+                                }
+                                let ci = (tz * 16 + tx) as usize;
+                                set_decoration(cols, ci, by, id);
+                            });
+                        }
+                    }
+                },
+            );
+        }
+    }
+}
+
 /// Stamp every structure placement that can reach chunk `(cx, cz)`.
 fn fill_structures(cols: &mut ChunkColumns, cx: i32, cz: i32, band: &Band, hoff: i32, deco: &Deco) {
     if deco.structures.is_empty() || deco.placements.is_empty() {
@@ -490,6 +937,69 @@ fn fill_structures(cols: &mut ChunkColumns, cx: i32, cz: i32, band: &Band, hoff:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::terrain::{B_OAK_LEAVES, B_OAK_LOG, MAT_GRASS, MAT_STONE};
+
+    fn test_band(width: u32, height: u32, mat: u8, h: i32, wat: i32) -> Band {
+        let mut band = Band::new(width, height);
+        band.rows = height;
+        let n = (width * height) as usize;
+        band.h = vec![(h + 64).clamp(0, 255) as u8; n];
+        band.w = vec![(wat + 64).clamp(0, 255) as u8; n];
+        band.m = vec![mat; n];
+        band.b = vec![0; n];
+        band.t = vec![0; n];
+        band
+    }
+
+    fn flat_cols(h: i32, w: i32) -> ChunkColumns {
+        let mut cols = ChunkColumns::default();
+        cols.h = [h; 256];
+        cols.w = [w; 256];
+        cols.depth = [4; 256];
+        cols
+    }
+
+    fn active_patch(def: FeatureDef, patch: Vec<(u16, u32)>) -> ActiveFeature {
+        let (density, spacing, offset, weight) =
+            (def.density, def.spacing.max(1), def.offset, def.weight);
+        ActiveFeature {
+            def,
+            density,
+            spacing,
+            offset,
+            weight,
+            salt: 7,
+            reach: 0,
+            patch,
+            models: Vec::new(),
+            tree_kind: TreeKind::Oak,
+            trunk: 0,
+            canopy: 0,
+        }
+    }
+
+    fn active(
+        def: FeatureDef,
+        offset: i32,
+        models: Vec<(usize, u32)>,
+        reach: i32,
+    ) -> ActiveFeature {
+        let (density, spacing, weight) = (def.density, def.spacing.max(1), def.weight);
+        ActiveFeature {
+            def,
+            density,
+            spacing,
+            offset,
+            weight,
+            salt: 7,
+            reach,
+            patch: Vec::new(),
+            models,
+            tree_kind: TreeKind::Oak,
+            trunk: 0,
+            canopy: 0,
+        }
+    }
 
     fn empty_deco() -> Deco {
         Deco {
@@ -497,6 +1007,8 @@ mod tests {
             structures: Vec::new(),
             placements: Vec::new(),
             radius: 0,
+            feature_models: Vec::new(),
+            biome_features: Vec::new(),
         }
     }
 
@@ -620,6 +1132,8 @@ mod tests {
                 offset: 1,
             }],
             radius: 2,
+            feature_models: Vec::new(),
+            biome_features: Vec::new(),
         };
         let baseline = || {
             let mut cols = ChunkColumns::default();
@@ -642,6 +1156,403 @@ mod tests {
         let mut other = baseline();
         fill_structures(&mut other, 1, 0, &band, 64, &deco);
         assert!(other.deco.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn fill_features_patches_match_surfaces_and_repeat() {
+        let mut band = test_band(16, 16, MAT_GRASS, 64, 0);
+        for z in 0..16usize {
+            for x in 8..16usize {
+                band.m[z * 16 + x] = MAT_STONE;
+            }
+        }
+        let mut def = FeatureDef {
+            id: "flowers".into(),
+            kind: FeatureKind::Patch,
+            density: 100,
+            spacing: 1,
+            ..Default::default()
+        };
+        def.surfaces = vec!["grass".into()];
+        let pal = Palette::builtin();
+        let mut deco = empty_deco();
+        deco.biome_features = vec![vec![active_patch(def, vec![(B_OAK_LOG, 1)])]];
+
+        let mut cols = flat_cols(64, 0);
+        fill_features(
+            &mut cols,
+            0,
+            0,
+            &band,
+            64,
+            1,
+            TreeStyle::default(),
+            &deco,
+            &pal,
+        );
+        for z in 0..16usize {
+            for x in 0..16usize {
+                let ci = z * 16 + x;
+                let got = cols.deco[ci * DECO_DY];
+                if x < 8 {
+                    assert_eq!(
+                        got, B_OAK_LOG,
+                        "grass column {x},{z} should carry the patch"
+                    );
+                } else {
+                    assert_eq!(got, 0, "stone column {x},{z} should stay bare");
+                }
+            }
+        }
+
+        // Same seed and terrain reproduce the same overlay.
+        let mut again = flat_cols(64, 0);
+        fill_features(
+            &mut again,
+            0,
+            0,
+            &band,
+            64,
+            1,
+            TreeStyle::default(),
+            &deco,
+            &pal,
+        );
+        assert_eq!(cols.deco, again.deco);
+        assert_eq!(cols.sub, again.sub);
+    }
+
+    #[test]
+    fn fill_features_water_rules_place_submerged_patches_in_the_sunk_layer() {
+        let band = test_band(16, 16, MAT_GRASS, 64, 66);
+        let pal = Palette::builtin();
+        let build = |water: WaterRule| {
+            let def = FeatureDef {
+                id: "seagrass".into(),
+                kind: FeatureKind::Patch,
+                density: 100,
+                spacing: 1,
+                water,
+                ..Default::default()
+            };
+            let mut deco = empty_deco();
+            deco.biome_features = vec![vec![active_patch(def, vec![(B_OAK_LEAVES, 1)])]];
+            deco
+        };
+
+        // Ground top 64 under water top 66: the patch lands at y = 65 (index 66 - 65 = 1).
+        let mut sunk = flat_cols(64, 66);
+        fill_features(
+            &mut sunk,
+            0,
+            0,
+            &band,
+            64,
+            1,
+            TreeStyle::default(),
+            &build(WaterRule::Submerged),
+            &pal,
+        );
+        for ci in 0..256usize {
+            assert_eq!(sunk.sub[ci * SUB_DY + 1], B_OAK_LEAVES);
+            assert_eq!(sunk.deco[ci * DECO_DY], 0);
+        }
+        assert_eq!(sunk.sub_bottom, 65);
+
+        let mut dry = flat_cols(64, 66);
+        fill_features(
+            &mut dry,
+            0,
+            0,
+            &band,
+            64,
+            1,
+            TreeStyle::default(),
+            &build(WaterRule::Dry),
+            &pal,
+        );
+        assert!(dry.sub.iter().all(|&b| b == 0));
+        assert!(dry.deco.iter().all(|&b| b == 0));
+
+        // `Any` accepts the wet column too.
+        let mut any = flat_cols(64, 66);
+        fill_features(
+            &mut any,
+            0,
+            0,
+            &band,
+            64,
+            1,
+            TreeStyle::default(),
+            &build(WaterRule::Any),
+            &pal,
+        );
+        assert_eq!(any.sub[SUB_DY + 1], B_OAK_LEAVES);
+    }
+
+    #[test]
+    fn fill_features_models_spill_into_neighboring_chunks() {
+        use crate::schem::{Blueprint, SchemBlock};
+        let mut band = test_band(32, 16, MAT_GRASS, 64, 0);
+        // Only column (15, 7) has ground top 65; y_min/y_max isolates it as the single root.
+        band.h[7 * 32 + 15] = 65 + 64;
+        let bp = Blueprint {
+            name: "marker".into(),
+            size: [3, 1, 3],
+            palette: vec![parse_block("minecraft:oak_log").unwrap()],
+            blocks: vec![SchemBlock {
+                x: 2,
+                y: 0,
+                z: 1,
+                block: 0,
+            }],
+        };
+        let mut deco = empty_deco();
+        deco.feature_models = vec![FeatureModel {
+            model: DecoModel {
+                bp,
+                ids: vec![B_OAK_LOG],
+            },
+        }];
+        let def = FeatureDef {
+            id: "marker".into(),
+            kind: FeatureKind::Model,
+            density: 100,
+            spacing: 1,
+            y_min: Some(65),
+            y_max: Some(65),
+            ..Default::default()
+        };
+        deco.biome_features = vec![vec![active(def, 0, vec![(0, 1)], 2)]];
+        let pal = Palette::builtin();
+
+        // Chunk (0,0): the root is inside, but its only block lands at world x=16 (chunk 1).
+        let mut c0 = flat_cols(64, 0);
+        c0.h[7 * 16 + 15] = 65;
+        fill_features(
+            &mut c0,
+            0,
+            0,
+            &band,
+            64,
+            1,
+            TreeStyle::default(),
+            &deco,
+            &pal,
+        );
+        assert!(c0.deco.iter().all(|&b| b == 0));
+
+        // Chunk (1,0): the same root (now in the margin) writes local (0, 7) at y=66.
+        let mut c1 = flat_cols(64, 0);
+        fill_features(
+            &mut c1,
+            1,
+            0,
+            &band,
+            64,
+            1,
+            TreeStyle::default(),
+            &deco,
+            &pal,
+        );
+        assert_eq!(c1.deco[(7 * 16) * DECO_DY + 1], B_OAK_LOG);
+    }
+
+    #[test]
+    fn fill_features_sinks_models_with_negative_offset() {
+        use crate::schem::{Blueprint, SchemBlock};
+        let band = test_band(16, 16, MAT_GRASS, 65, 0);
+        let bp = Blueprint {
+            name: "boulder".into(),
+            size: [1, 1, 1],
+            palette: vec![parse_block("minecraft:stone").unwrap()],
+            blocks: vec![SchemBlock {
+                x: 0,
+                y: 0,
+                z: 0,
+                block: 0,
+            }],
+        };
+        let pal = Palette::builtin();
+        let run = |offset: i32| {
+            let mut deco = empty_deco();
+            deco.feature_models = vec![FeatureModel {
+                model: DecoModel {
+                    bp: bp.clone(),
+                    ids: vec![42],
+                },
+            }];
+            let def = FeatureDef {
+                id: "boulder".into(),
+                kind: FeatureKind::Model,
+                density: 100,
+                spacing: 1,
+                ..Default::default()
+            };
+            deco.biome_features = vec![vec![active(def, offset, vec![(0, 1)], 1)]];
+            let mut cols = flat_cols(65, 0);
+            fill_features(
+                &mut cols,
+                0,
+                0,
+                &band,
+                64,
+                1,
+                TreeStyle::default(),
+                &deco,
+                &pal,
+            );
+            cols
+        };
+
+        // Offset -2: base = 65 + 1 - 2 = 64, one below the surface (sub index 1).
+        let sunk = run(-2);
+        for ci in 0..256usize {
+            assert_eq!(sunk.sub[ci * SUB_DY + 1], 42);
+            assert_eq!(sunk.deco[ci * DECO_DY], 0);
+        }
+        assert_eq!(sunk.sub_bottom, 64);
+
+        // Offset 0 sits on the surface at y=66 (deco dy 0).
+        let top = run(0);
+        for ci in 0..256usize {
+            assert_eq!(top.deco[ci * DECO_DY], 42);
+        }
+        assert!(top.sub.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn fill_features_scatters_trees_on_allowed_surfaces() {
+        let band = test_band(16, 16, MAT_GRASS, 64, 0);
+        let pal = Palette::builtin();
+        let mut def = FeatureDef {
+            id: "trees".into(),
+            kind: FeatureKind::Tree,
+            tree: "oak".into(),
+            density: 100,
+            spacing: 4,
+            ..Default::default()
+        };
+        def.surfaces = vec!["grass".into()];
+        let mut deco = empty_deco();
+        deco.biome_features = vec![vec![active(def, 0, Vec::new(), tree::TREE_RADIUS)]];
+
+        let mut cols = flat_cols(64, 0);
+        fill_features(
+            &mut cols,
+            0,
+            0,
+            &band,
+            64,
+            1,
+            TreeStyle::default(),
+            &deco,
+            &pal,
+        );
+        assert!(cols.deco.iter().any(|&b| b == B_OAK_LOG));
+        assert!(cols.deco.iter().any(|&b| b == B_OAK_LEAVES));
+        assert!(cols.deco_top > 64);
+
+        // Stone band: the grass-only surface filter rejects every candidate.
+        let stone = test_band(16, 16, MAT_STONE, 64, 0);
+        let mut bare = flat_cols(64, 0);
+        fill_features(
+            &mut bare,
+            0,
+            0,
+            &stone,
+            64,
+            1,
+            TreeStyle::default(),
+            &deco,
+            &pal,
+        );
+        assert!(bare.deco.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn fill_features_applies_cluster_gate_and_slope_limit() {
+        let pal = Palette::builtin();
+
+        // Cluster threshold 100 rejects (almost) every candidate; the same feature without the
+        // gate fills the chunk.
+        let band = test_band(16, 16, MAT_GRASS, 64, 0);
+        let base = FeatureDef {
+            id: "clump".into(),
+            kind: FeatureKind::Patch,
+            density: 100,
+            spacing: 1,
+            cluster_scale: 24,
+            cluster_threshold: 100,
+            ..Default::default()
+        };
+        let mut gated = empty_deco();
+        gated.biome_features = vec![vec![active_patch(base.clone(), vec![(B_OAK_LEAVES, 1)])]];
+        let mut cols = flat_cols(64, 0);
+        fill_features(
+            &mut cols,
+            0,
+            0,
+            &band,
+            64,
+            1,
+            TreeStyle::default(),
+            &gated,
+            &pal,
+        );
+        let n = cols.deco.iter().filter(|&&b| b != 0).count();
+        assert!(n < 16, "cluster threshold 100 should rarely pass, got {n}");
+
+        // A cliff (left 64, right 70): columns touching the edge see slope 6 and are rejected;
+        // flat interior columns are accepted.
+        let mut cliff = test_band(16, 16, MAT_GRASS, 64, 0);
+        for z in 0..16usize {
+            for x in 8..16usize {
+                cliff.h[z * 16 + x] = 70 + 64;
+            }
+        }
+        let mut def = FeatureDef {
+            id: "slope".into(),
+            kind: FeatureKind::Patch,
+            density: 100,
+            spacing: 1,
+            max_slope: 1,
+            ..Default::default()
+        };
+        def.surfaces = vec!["grass".into()];
+        let mut slope_deco = empty_deco();
+        slope_deco.biome_features = vec![vec![active_patch(def, vec![(B_OAK_LEAVES, 1)])]];
+        let mut cols = flat_cols(64, 0);
+        for z in 0..16usize {
+            for x in 8..16usize {
+                cols.h[z * 16 + x] = 70;
+            }
+        }
+        fill_features(
+            &mut cols,
+            0,
+            0,
+            &cliff,
+            64,
+            1,
+            TreeStyle::default(),
+            &slope_deco,
+            &pal,
+        );
+        for z in 0..16usize {
+            assert_eq!(
+                cols.deco[(z * 16 + 7) * DECO_DY],
+                0,
+                "cliff edge should reject"
+            );
+            assert_eq!(
+                cols.deco[(z * 16 + 8) * DECO_DY],
+                0,
+                "cliff edge should reject"
+            );
+        }
+        assert_eq!(cols.deco[(3 * 16 + 3) * DECO_DY], B_OAK_LEAVES);
+        assert_eq!(cols.deco[(3 * 16 + 12) * DECO_DY], B_OAK_LEAVES);
     }
 }
 
@@ -690,6 +1601,7 @@ fn build_region(
             for &(li, cx, cz) in slice {
                 fill_columns(&mut w.cols, cx, cz, band, hoff, biomes, pal);
                 fill_trees(&mut w.cols, cx, cz, band, hoff, seed, trees, style, deco);
+                fill_features(&mut w.cols, cx, cz, band, hoff, seed, style, deco, pal);
                 fill_structures(&mut w.cols, cx, cz, band, hoff, deco);
                 build_chunk_nbt(cx, cz, &w.cols, biomes, pal, &mut w.cscratch, &mut w.nbt);
                 let raw_len = w.nbt.len() as u64;

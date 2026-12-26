@@ -487,6 +487,7 @@ fn check_chunk(
     width: usize,
     height: usize,
     hoff: i32,
+    sunk_deco: bool,
 ) -> ChunkCheck {
     let mut meta_errors: Vec<String> = Vec::new();
     let mut samples: Vec<String> = Vec::new();
@@ -596,9 +597,12 @@ fn check_chunk(
                 let got = cv.block(x as i32, y, z as i32);
                 blocks_checked += 1;
                 let want_name = pal.name(want);
-                // Decorations (trees, schematic trees, structures) sit above the terrain, so
-                // `air` there may hold any block state.
-                let ok = got == want_name || (want == B_AIR && y > h.max(w));
+                // Decorations (trees, schematic trees, structures, patches) sit above the terrain,
+                // so `air` there may hold any block state. Models with a negative offset and
+                // submerged patches also write into the sunk band at/below the surface.
+                let sunk_band =
+                    sunk_deco && y <= h.max(w) && y >= h.max(w) - (crate::tree::SUB_DY as i32 - 1);
+                let ok = got == want_name || (want == B_AIR && y > h.max(w)) || sunk_band;
                 if !ok {
                     bad += 1;
                     if first_bad.is_none() {
@@ -657,6 +661,7 @@ fn check_world(
     hoff: i32,
     nchunks_x: usize,
     nchunks_z: usize,
+    sunk_deco: bool,
 ) -> Result<Vec<RegionCheck>, String> {
     let files = list_regions(world)?;
     files
@@ -692,6 +697,7 @@ fn check_world(
                         maps.width,
                         maps.height,
                         hoff,
+                        sunk_deco,
                     );
                     rc.meta_errors.extend(c.meta_errors);
                     rc.biome_cells_checked += c.biome_cells_checked;
@@ -719,6 +725,23 @@ pub fn verify(opts: &VerifyOptions) -> Result<VerifyReport, MernaError> {
     let biomes = BiomeTable::from_meta(&meta);
     let pal = BlockPalette::from_meta(&meta).map_err(MernaError::msg)?;
     let biome_n = biomes.len().max(1);
+    // Scenes that sink structures/models below the surface write decoration blocks into the
+    // terrain band, so verification tolerates decoration there (plain scenes stay strict).
+    let sunk_deco = meta.structures.iter().any(|s| s.offset < 0)
+        || meta.biomes.iter().any(|b| {
+            b.style
+                .as_ref()
+                .map(|s| {
+                    s.features.iter().any(|u| {
+                        meta.features
+                            .iter()
+                            .find(|d| d.id == u.feature || d.label() == u.feature)
+                            .map(|d| d.offset_for(u) < 0)
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false)
+        });
     let t_load = std::time::Instant::now();
     let maps = load_maps(&opts.maps)?;
     let t_maps = t_load.elapsed();
@@ -737,6 +760,7 @@ pub fn verify(opts: &VerifyOptions) -> Result<VerifyReport, MernaError> {
         hoff,
         nchunks_x,
         nchunks_z,
+        sunk_deco,
     )
     .map_err(MernaError::msg)?;
     let t_world = t_scan.elapsed();

@@ -457,3 +457,168 @@ fn every_listed_version_tags_the_world_and_verifies() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn baked_features_export_sink_and_verify() {
+    use merna_core::nbt;
+    use merna_core::palette::parse_block;
+    use merna_core::region::read_region_raw;
+    use merna_core::schem::{self, Blueprint, SchemBlock};
+    use merna_core::verify::ChunkView;
+
+    let root = scratch("features");
+    let maps = root.join("maps");
+    make_scene(&maps, "features", 32, 32);
+    let n = 32 * 32;
+    // Flat dry grass, biome 0 (plains) everywhere.
+    write_png(
+        &maps.join("height.png"),
+        32,
+        32,
+        &vec![(64 + HOFF) as u8; n],
+    );
+    write_png(&maps.join("water.png"), 32, 32, &vec![0u8; n]);
+    write_png(&maps.join("materials.png"), 32, 32, &vec![0u8; n]);
+    write_png(&maps.join("biomes.png"), 32, 32, &vec![0u8; n]);
+
+    fs::create_dir_all(maps.join("schematics")).unwrap();
+    let boulder = Blueprint {
+        name: "boulder".into(),
+        size: [2, 2, 2],
+        palette: vec![parse_block("minecraft:cobblestone").unwrap()],
+        blocks: vec![
+            SchemBlock {
+                x: 0,
+                y: 0,
+                z: 0,
+                block: 0,
+            },
+            SchemBlock {
+                x: 1,
+                y: 1,
+                z: 1,
+                block: 0,
+            },
+        ],
+    };
+    schem::write_sponge(&maps.join("schematics/boulder.schem"), &boulder).unwrap();
+
+    let mut meta: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(maps.join("meta.json")).unwrap()).unwrap();
+    meta["schematics"] = serde_json::json!([
+        {"key": "boulder", "file": "schematics/boulder.schem", "kind": "structure"}
+    ]);
+    meta["features"] = serde_json::json!([
+        {
+            "id": "grass",
+            "label": "Grass",
+            "kind": "patch",
+            "blocks": [{"name": "minecraft:grass", "weight": 100}],
+            "density": 100,
+            "spacing": 1,
+            "weight": 100,
+            "surfaces": ["grass"]
+        },
+        {
+            "id": "boulder",
+            "label": "Boulders",
+            "kind": "model",
+            "models": [{"name": "boulder", "weight": 100}],
+            "density": 100,
+            "spacing": 8,
+            "offset": -1,
+            "weight": 200,
+            "rotate": true,
+            "mirror": true,
+            "surfaces": ["grass"]
+        }
+    ]);
+    // Partial biome style: only the feature list is set, the rest keeps its defaults.
+    meta["biomes"][0]["style"] = serde_json::json!({
+        "features": [{"feature": "grass"}, {"feature": "boulder"}]
+    });
+    fs::write(
+        maps.join("meta.json"),
+        serde_json::to_string_pretty(&meta).unwrap(),
+    )
+    .unwrap();
+
+    let out = root.join("world");
+    export(&ExportOptions::new(&maps, &out), None, None).unwrap();
+    // Sinking models below the surface is accepted by verification.
+    check_world(&maps, &out);
+
+    // Determinism: a second export produces identical chunk payloads.
+    let out2 = root.join("world2");
+    let mut o2 = ExportOptions::new(&maps, &out2);
+    o2.force = true;
+    export(&o2, None, None).unwrap();
+
+    let parse_all = |world: &Path| -> Vec<((i32, i32), ChunkView, Vec<u8>)> {
+        let mut dec = libdeflater::Decompressor::new();
+        let mut chunks = Vec::new();
+        for raw in read_region_raw(&world.join("region/r.0.0.mca")).unwrap() {
+            let mut cap = 64 * 1024usize;
+            let bytes = loop {
+                let mut buf = vec![0u8; cap];
+                match dec.zlib_decompress(&raw.payload, &mut buf) {
+                    Ok(len) => {
+                        buf.truncate(len);
+                        break buf;
+                    }
+                    Err(libdeflater::DecompressionError::InsufficientSpace) if cap < 64 << 20 => {
+                        cap *= 2
+                    }
+                    Err(e) => panic!("zlib: {e}"),
+                }
+            };
+            let cv = ChunkView::from_nbt(&nbt::read_compound(&bytes).unwrap()).unwrap();
+            let key = ((raw.local_index & 31) as i32, (raw.local_index >> 5) as i32);
+            chunks.push((key, cv, raw.payload.clone()));
+        }
+        chunks
+    };
+    let first = parse_all(&out);
+    let second = parse_all(&out2);
+    assert_eq!(first.len(), second.len());
+
+    let mut grass_tops = 0usize;
+    let mut sunk_boulders = 0usize;
+    let mut top_boulders = 0usize;
+    for (key, cv, payload) in &first {
+        let other = second
+            .iter()
+            .find(|(k, ..)| k == key)
+            .expect("same chunk set");
+        assert_eq!(other.2, *payload, "chunk {key:?} differs between exports");
+        for z in 0..16i32 {
+            for x in 0..16i32 {
+                let wx = key.0 * 16 + x;
+                let wz = key.1 * 16 + z;
+                if wx >= 32 || wz >= 32 {
+                    continue;
+                }
+                if cv.block(x, 65, z) == "minecraft:grass" {
+                    grass_tops += 1;
+                }
+                if cv.block(x, 64, z) == "minecraft:cobblestone" {
+                    sunk_boulders += 1;
+                }
+                if cv.block(x, 65, z) == "minecraft:cobblestone" {
+                    top_boulders += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        sunk_boulders > 0,
+        "expected a boulder sunk into the surface"
+    );
+    assert!(
+        top_boulders > 0,
+        "expected the boulder top above the surface"
+    );
+    assert!(grass_tops > 100, "expected dense grass, got {grass_tops}");
+
+    let _ = fs::remove_dir_all(&root);
+}

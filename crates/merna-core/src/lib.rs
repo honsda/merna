@@ -31,6 +31,7 @@
 //! ```
 
 pub mod chunk;
+pub mod feature;
 pub mod job;
 pub mod level;
 pub mod meta;
