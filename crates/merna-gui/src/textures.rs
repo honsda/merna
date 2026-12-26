@@ -880,7 +880,7 @@ mod tests {
 
     #[test]
     fn raw_atlas_keeps_greyscale_for_runtime_tinting() {
-        let dir = std::env::temp_dir().join(format!("merna_tint_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("merna_atlas_tint_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let block = dir.join("assets/minecraft/textures/block");
         std::fs::create_dir_all(&block).unwrap();

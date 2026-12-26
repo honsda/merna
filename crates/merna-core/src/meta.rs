@@ -57,20 +57,10 @@ impl Default for GroundMix {
         GroundMix {
             mode: GroundMode::Smooth,
             scale: 6,
-            blocks: vec![
-                GroundBlock {
-                    name: "GRASS".into(),
-                    weight: 70,
-                },
-                GroundBlock {
-                    name: "PODZOL".into(),
-                    weight: 15,
-                },
-                GroundBlock {
-                    name: "STONE".into(),
-                    weight: 15,
-                },
-            ],
+            blocks: vec![GroundBlock {
+                name: "GRASS".into(),
+                weight: 100,
+            }],
         }
     }
 }
@@ -302,7 +292,7 @@ impl GroundMix {
                     weight: 15,
                 },
             ]
-        } else if k.contains("hills") || k.contains("stony") || k.contains("peaks") {
+        } else if k.contains("stony") || k.contains("peaks") || k.contains("gravelly") {
             vec![
                 GroundBlock {
                     name: "STONE".into(),
@@ -313,8 +303,38 @@ impl GroundMix {
                     weight: 22,
                 },
             ]
+        } else if k.contains("hills") {
+            // Windswept hills/forest keep a grass surface with gravel patches.
+            vec![
+                GroundBlock {
+                    name: "GRASS".into(),
+                    weight: 72,
+                },
+                GroundBlock {
+                    name: "GRAVEL".into(),
+                    weight: 28,
+                },
+            ]
+        } else if k.contains("bamboo") {
+            // Vanilla only generates podzol in bamboo jungle: the bamboo feature drops it with a
+            // 20% chance, so the surface is mostly grass with scattered podzol.
+            vec![
+                GroundBlock {
+                    name: "GRASS".into(),
+                    weight: 88,
+                },
+                GroundBlock {
+                    name: "PODZOL".into(),
+                    weight: 12,
+                },
+            ]
         } else {
-            GroundMix::default().blocks
+            // Plains, forest, taiga, jungle, savanna, meadow and friends are grass over dirt in
+            // vanilla; podzol is not a surface block anywhere else in the overworld.
+            vec![GroundBlock {
+                name: "GRASS".into(),
+                weight: 100,
+            }]
         };
         GroundMix {
             mode: GroundMode::Smooth,
@@ -585,5 +605,57 @@ impl SceneMeta {
             "meta: neither meta.json nor meta.js found in {}",
             dir.display()
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn weights(key: &str) -> Vec<(String, u8)> {
+        BiomeStyle::for_key(key)
+            .ground
+            .blocks
+            .iter()
+            .map(|b| (b.name.clone(), b.weight))
+            .collect()
+    }
+
+    fn has(key: &str, block: &str) -> bool {
+        weights(key).iter().any(|(n, w)| n == block && *w > 0)
+    }
+
+    #[test]
+    fn vanilla_biomes_do_not_get_podzol_or_stone_speckles() {
+        // Vanilla overworld surfaces are grass over dirt; podzol only generates in bamboo jungle
+        // (the bamboo feature) and stone only on stony/gravelly peaks.
+        for key in [
+            "plains",
+            "sunflower_plains",
+            "forest",
+            "birch_forest",
+            "taiga",
+            "jungle",
+            "savanna",
+            "meadow",
+            "swamp",
+        ] {
+            assert!(!has(key, "PODZOL"), "{key} must not have podzol");
+            assert!(!has(key, "STONE"), "{key} must not have surface stone");
+            assert_eq!(weights(key), vec![("GRASS".to_string(), 100)], "{key}");
+        }
+        assert!(has("bamboo_jungle", "PODZOL"), "bamboo jungle drops podzol");
+        assert!(!has("bamboo_jungle", "STONE"));
+        assert!(has("stony_peaks", "STONE"));
+        assert!(has("stony_shore", "GRAVEL"));
+        assert!(has("windswept_hills", "GRAVEL"));
+        assert!(!has("windswept_hills", "STONE"));
+    }
+
+    #[test]
+    fn barren_biomes_are_stone_only() {
+        for key in ["nether_wastes", "the_end", "the_void"] {
+            assert_eq!(weights(key), vec![("STONE".to_string(), 100)], "{key}");
+        }
     }
 }

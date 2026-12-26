@@ -676,21 +676,23 @@ fn build_quads_pack_ext(
                 if nh_top >= top_y {
                     continue;
                 }
+                // Ordered top-left, top-right, bottom-right, bottom-left so the atlas tile's
+                // top edge lands on the wall's top edge (mesh_from maps corners 0/1 to it).
                 let corners = if dx != 0 {
                     let xf = if dx > 0 { x1f } else { x0f };
                     [
-                        nrm(xf, nh_top, z0f),
-                        nrm(xf, nh_top, z1f),
-                        nrm(xf, top_y, z1f),
                         nrm(xf, top_y, z0f),
+                        nrm(xf, top_y, z1f),
+                        nrm(xf, nh_top, z1f),
+                        nrm(xf, nh_top, z0f),
                     ]
                 } else {
                     let zf = if dz > 0 { z1f } else { z0f };
                     [
-                        nrm(x0f, nh_top, zf),
-                        nrm(x1f, nh_top, zf),
-                        nrm(x1f, top_y, zf),
                         nrm(x0f, top_y, zf),
+                        nrm(x1f, top_y, zf),
+                        nrm(x1f, nh_top, zf),
+                        nrm(x0f, nh_top, zf),
                     ]
                 };
                 let n = V3::new(dx as f32, 0.0, dz as f32);
@@ -1286,6 +1288,83 @@ mod tests {
         let mut near = Vec::new();
         push_quad(&mut near, &basis, rect, corners(0.0), Color32::WHITE);
         assert_eq!(near.len(), 1, "centre quad should be kept");
+    }
+
+    /// A 16x16 RGBA PNG of one colour (enough for `load_pack` to decode a tile).
+    fn solid_png(rgba: [u8; 4]) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut out, 16, 16);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            let mut data = Vec::with_capacity(16 * 16 * 4);
+            for _ in 0..16 * 16 {
+                data.extend_from_slice(&rgba);
+            }
+            w.write_image_data(&data).unwrap();
+        }
+        out
+    }
+
+    #[test]
+    fn textured_faces_sample_the_tile_right_side_up() {
+        // A one-block step between the two halves exposes vertical walls.
+        let mut w = WorldMap::new_flat("t", "Test", 64, 48, 64, merna_core::terrain::MAT_GRASS, 0);
+        for z in 0..48 {
+            for x in 0..32 {
+                w.heights[z * 64 + x] = 68.0;
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("merna_uv_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let block = dir.join("assets/minecraft/textures/block");
+        std::fs::create_dir_all(&block).unwrap();
+        for name in ["grass_block_side", "grass_block_top", "dirt"] {
+            std::fs::write(
+                block.join(format!("{name}.png")),
+                solid_png([120, 160, 90, 255]),
+            )
+            .unwrap();
+        }
+        let pack = crate::textures::load_pack(&dir).unwrap();
+
+        let opts = RenderOpts {
+            textured: true,
+            lighting: true,
+        };
+        let mut quads = build_quads_pack_ext(&w, &test_cam(), view_rect(), Some(&pack), None, opts);
+        let mesh = mesh_from(&mut quads, egui::TextureId::default());
+
+        let mut vertical = 0;
+        // The wall faces use the block's side texture; horizontal tops use the top texture, whose
+        // north-south orientation depends on the camera yaw and is not what this test checks.
+        let side = pack.tile_rect(pack.face("minecraft:grass_block").slot(false).unwrap());
+        for quad in mesh.vertices.chunks(4) {
+            if (quad[0].uv.x - side.min.x).abs() > 1e-4 || (quad[0].uv.y - side.min.y).abs() > 1e-4
+            {
+                continue;
+            }
+            let top = quad
+                .iter()
+                .min_by(|a, b| a.pos.y.partial_cmp(&b.pos.y).unwrap())
+                .unwrap();
+            let bottom = quad
+                .iter()
+                .max_by(|a, b| a.pos.y.partial_cmp(&b.pos.y).unwrap())
+                .unwrap();
+            if (top.pos.y - bottom.pos.y).abs() <= 1.0 {
+                continue; // edge-on: cannot tell up from down
+            }
+            vertical += 1;
+            assert!(
+                (top.uv.y - side.min.y).abs() < 1e-4 && (bottom.uv.y - side.max.y).abs() < 1e-4,
+                "the tile's top edge must map to the top of the wall"
+            );
+        }
+        assert!(vertical > 0, "expected at least one textured vertical wall");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
