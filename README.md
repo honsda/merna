@@ -223,6 +223,8 @@ World or Biome editor) and the logo or **>>** brings it back:
 
 ### The biome editor
 
+![the merna biome editor](docs/gui-biome.png)
+
 The **Biome editor** opens as a view in the main window (not a separate window) and works without
 loading a world: pick it in the side menu (or **Open biome editor** on the welcome screen) and merna
 creates a scratch 128 × 128 *Biome workshop* map. Choosing **World editor** in the side menu returns
@@ -303,14 +305,15 @@ can be loaded instead, or a maps folder dropped on the window.
 
 ### Export and verification
 
-![merna-gui after an export and reference verification](docs/gui.png)
+![merna-gui after exporting the coast example with Verify after export ticked](docs/gui.png)
 
 The export report shows regions, chunks, output size, compressed payload and elapsed time, and the
 verification result when **Verify after export** is ticked or a reference world is set.
 
 ![merna-gui during a 4096x4096 export](docs/gui-progress.png)
 
-Live progress during a 4096 × 4096 export, with **Cancel** (stops after the current region).
+Live progress during a 4096 × 4096 export from the world editor, with **Cancel** (stops after the
+current region).
 
 ---
 
