@@ -1596,3 +1596,12 @@ fn open_folder(path: &Path) {
         let _ = std::process::Command::new("xdg-open").arg(path).spawn();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn logo_decodes() {
+        let img = super::logo_image(64).expect("the shipped logo must decode");
+        assert_eq!(img.size, [64, 64]);
+    }
+}
