@@ -956,7 +956,10 @@ impl MernaApp {
                     let p = world::render_preview(&ed.world, 1024);
                     let img =
                         egui::ColorImage::from_rgba_unmultiplied([p.width, p.height], &p.pixels);
-                    let tex = ctx.load_texture("editor_preview", img, egui::TextureOptions::LINEAR);
+                    // Nearest magnification keeps the map crisp and pixel-aligned when zoomed in
+                    // (one block = one hard square), while linear minification stays smooth when
+                    // the whole world is shrunk to fit.
+                    let tex = ctx.load_texture("editor_preview", img, PIXELATED);
                     ed.preview_dims = (p.width, p.height);
                     ed.preview_tex = Some(tex);
                     ed.preview_dirty = false;
@@ -2283,6 +2286,15 @@ fn editor_tools_ui(ui: &mut egui::Ui, ed: &mut Editor, _actions: &mut Vec<Act>) 
 }
 
 const ACCENT: Color32 = Color32::from_rgb(122, 170, 245);
+
+/// Sampling for the 2D map preview: hard, pixel-aligned squares when zoomed in, smooth when the
+/// whole world is shrunk to fit. Keeps the painted raster looking like the blocks it represents.
+const PIXELATED: egui::TextureOptions = egui::TextureOptions {
+    magnification: egui::TextureFilter::Nearest,
+    minification: egui::TextureFilter::Linear,
+    wrap_mode: egui::TextureWrapMode::ClampToEdge,
+    mipmap_mode: None,
+};
 
 fn tool_button(ui: &mut egui::Ui, ed: &mut Editor, tool: Tool) {
     let selected = ed.tool == tool;
