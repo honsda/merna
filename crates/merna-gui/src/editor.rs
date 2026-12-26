@@ -2796,6 +2796,70 @@ impl CavePreset {
             CavePreset::Custom => "Blank cave biome",
         }
     }
+
+    /// Short button label used by the Underground tab.
+    fn short_label(self) -> &'static str {
+        match self {
+            CavePreset::LushCaves => "Lush caves",
+            CavePreset::DripstoneCaves => "Dripstone caves",
+            CavePreset::DeepDark => "Deep dark",
+            CavePreset::Custom => "Blank",
+        }
+    }
+
+    /// Hover text explaining what the preset writes into the biome.
+    fn hint(self) -> &'static str {
+        match self {
+            CavePreset::LushCaves => {
+                "Vanilla lush caves: id 50, Y -64..32, moss block floor on 65% of the cave surfaces"
+            }
+            CavePreset::DripstoneCaves => {
+                "Vanilla dripstone caves: id 49, Y -64..40, dripstone floor on 45% of the surfaces"
+            }
+            CavePreset::DeepDark => {
+                "Deep dark: dark colours, Y -64..-8 deepslate range, no sculk floor (1.18.2-safe)"
+            }
+            CavePreset::Custom => {
+                "Keep this biome's look and only turn it into an underground biome"
+            }
+        }
+    }
+}
+
+/// Apply an underground preset to the selected biome. The vanilla cave biomes take their fixed
+/// key, id, name and colours; the deep dark becomes a custom `deep_dark` biome; the blank preset
+/// leaves the biome's look alone and only enables the underground placement.
+fn apply_cave_preset(
+    world: &mut WorldMap,
+    sel: usize,
+    preset: CavePreset,
+) -> Result<String, String> {
+    if sel >= world.biomes.len() {
+        return Err("No biome selected.".into());
+    }
+    match preset {
+        CavePreset::LushCaves | CavePreset::DripstoneCaves => {
+            if !apply_vanilla_biome(world, sel, preset.key()) {
+                return Err("That vanilla cave biome is not available.".into());
+            }
+        }
+        CavePreset::DeepDark => {
+            let key = if world.biomes[sel].key.eq_ignore_ascii_case("deep_dark") {
+                world.biomes[sel].key.clone()
+            } else {
+                unique_biome_key(world, "minecraft", "deep_dark")
+            };
+            let row = &mut world.biomes[sel];
+            row.key = key;
+            row.name = "Deep Dark (1.19+ style)".into();
+            row.style = BiomeStyle::deep_dark();
+        }
+        CavePreset::Custom => {
+            // Keep the colours, ground mix and features; only make the biome underground.
+            world.biomes[sel].style.under = BiomeStyle::for_key("cave_biome").under;
+        }
+    }
+    Ok(world.biomes[sel].name.clone())
 }
 
 fn add_underground_biome(ed: &mut Editor, preset: CavePreset) -> Result<usize, String> {
@@ -3329,6 +3393,7 @@ fn biome_editor(ui: &mut egui::Ui, ed: &mut Editor) {
     let mut do_expand = false;
     let mut do_identity = false;
     let mut do_preset: Option<String> = None;
+    let mut do_cave_preset: Option<CavePreset> = None;
     let catalog: Vec<FeatureDef> = ed.world.features.clone();
     // Surface biome choices for the "above" picker of underground biomes.
     let above_choices: Vec<(String, String)> = ed
@@ -3432,6 +3497,24 @@ fn biome_editor(ui: &mut egui::Ui, ed: &mut Editor) {
         if tab == BiomeTab::Underground {
             ui.add_space(4.0);
             let mut changed = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label("Preset");
+                for preset in [
+                    CavePreset::LushCaves,
+                    CavePreset::DripstoneCaves,
+                    CavePreset::DeepDark,
+                    CavePreset::Custom,
+                ] {
+                    if ui
+                        .button(preset.short_label())
+                        .on_hover_text(preset.hint())
+                        .clicked()
+                    {
+                        do_cave_preset = Some(preset);
+                    }
+                }
+            });
             egui::CollapsingHeader::new("Underground placement")
                 .default_open(true)
                 .show(ui, |ui| {
@@ -3527,40 +3610,6 @@ fn biome_editor(ui: &mut egui::Ui, ed: &mut Editor) {
                                 });
                         });
                     });
-                });
-            egui::CollapsingHeader::new("How vanilla defines cave biomes")
-                .default_open(true)
-                .show(ui, |ui| {
-                    for (name, text) in [
-                        (
-                            "Lush caves (1.18.2, id 50, category underground)",
-                            "Temperature 0.5, downfall 0.5, rain. Multi-noise biome placed by high \
-                             humidity, so it is common under dark forests, bamboo jungles and \
-                             old-growth taigas and rare elsewhere; it can also appear under oceans \
-                             and deserts. Floors and ceilings are moss blocks with moss carpets, \
-                             grass, azalea bushes and cave vines; glow berries, axolotls and \
-                             tropical fish spawn. Carvers: cave, cave_extra_underground, canyon.",
-                        ),
-                        (
-                            "Dripstone caves (1.18.2, id 49, category underground)",
-                            "Temperature 0.8, downfall 0.4, rain. Multi-noise biome placed by high \
-                             continentalness: common inland and under mountains, essentially never \
-                             under oceans or coasts. Dripstone blocks and pointed dripstone cover \
-                             the surfaces. Carvers: cave, cave_extra_underground, canyon.",
-                        ),
-                        (
-                            "Deep dark (1.19+, not a 1.18.2 biome)",
-                            "Stays in the deepslate layer (roughly Y -64..-8) under low-erosion \
-                             mountains and plateaus. Sculk patches, sculk veins, sensors, \
-                             shriekers and catalysts cover the floors, with amethyst geodes, \
-                             monster rooms and ancient cities. Use a custom key (deep_dark) and \
-                             pick Sculk only when the world targets 1.19 or newer.",
-                        ),
-                    ] {
-                        ui.add_space(4.0);
-                        ui.label(RichText::new(name).strong());
-                        ui.label(RichText::new(text).small().color(MUTED));
-                    }
                 });
             if changed {
                 do_identity = true;
@@ -3733,6 +3782,15 @@ fn biome_editor(ui: &mut egui::Ui, ed: &mut Editor) {
     if let Some(resource) = do_preset {
         if apply_vanilla_biome(&mut ed.world, sel, &resource) {
             do_identity = true;
+        }
+    }
+    if let Some(preset) = do_cave_preset {
+        match apply_cave_preset(&mut ed.world, sel, preset) {
+            Ok(name) => {
+                do_identity = true;
+                ed.status = Some((format!("Applied the {name} preset to this biome."), false));
+            }
+            Err(e) => ed.status = Some((e, true)),
         }
     }
     if do_identity {
@@ -5305,5 +5363,61 @@ mod tests {
         }
         assert!(!remove_biome(&mut ed, 0));
         assert_eq!(ed.world.biomes.len(), 1);
+    }
+
+    #[test]
+    fn cave_presets_fill_the_selected_biome() {
+        let mut ed = editor(Tool::Biome);
+        let n = ed.world.biomes.len();
+        let sel = 0;
+
+        // Lush caves become the real vanilla biome: fixed key/id, moss floor and a Y range.
+        apply_cave_preset(&mut ed.world, sel, CavePreset::LushCaves).unwrap();
+        let row = &ed.world.biomes[sel];
+        assert_eq!(row.key, "lush_caves");
+        assert_eq!(row.id, 50);
+        assert!(row.style.under.enabled);
+        assert_eq!(row.style.under.floor, "MOSS_BLOCK");
+        assert_eq!(row.style.under.coverage, 65);
+        assert_eq!((row.style.under.min_y, row.style.under.max_y), (-64, 32));
+
+        // Dripstone caves keep id 49 and a dripstone floor.
+        apply_cave_preset(&mut ed.world, sel, CavePreset::DripstoneCaves).unwrap();
+        let row = &ed.world.biomes[sel];
+        assert_eq!(row.key, "dripstone_caves");
+        assert_eq!(row.id, 49);
+        assert_eq!(row.style.under.floor, "DRIPSTONE_BLOCK");
+        assert_eq!(row.style.under.max_y, 40);
+
+        // The deep dark is a custom deep_dark biome restricted to the deepslate layer.
+        apply_cave_preset(&mut ed.world, sel, CavePreset::DeepDark).unwrap();
+        let row = &ed.world.biomes[sel];
+        assert_eq!(row.key, "deep_dark");
+        assert!(row.style.under.enabled);
+        assert_eq!((row.style.under.min_y, row.style.under.max_y), (-64, -8));
+
+        // Blank only enables the placement and leaves the rest of the biome alone.
+        apply_cave_preset(&mut ed.world, sel, CavePreset::Custom).unwrap();
+        let row = &ed.world.biomes[sel];
+        assert_eq!(row.key, "deep_dark");
+        assert!(row.style.under.enabled);
+        assert_eq!(row.style.under.floor, "STONE");
+
+        // No biome is added: the preset filled the selected one.
+        assert_eq!(ed.world.biomes.len(), n);
+    }
+
+    #[test]
+    fn add_underground_biome_appends_a_preset_biome() {
+        let mut ed = editor(Tool::Biome);
+        let n = ed.world.biomes.len();
+        let idx = add_underground_biome(&mut ed, CavePreset::DripstoneCaves).unwrap();
+        assert_eq!(ed.world.biomes.len(), n + 1);
+        assert_eq!(idx, n);
+        let row = &ed.world.biomes[idx];
+        assert_eq!(row.key, "dripstone_caves");
+        assert!(row.style.under.enabled);
+        assert_eq!(BiomeTab::Underground, ed.biome_tab);
+        assert_eq!(ed.biome, idx);
     }
 }

@@ -139,20 +139,11 @@ picker (new, add underground..., duplicate, delete) and the save buttons pinned 
   chunk sections between **bottom Y** and **top Y**, and the chosen surface biome above them, so
   one column can be a normal surface biome at the top and a cave biome below. **Cave surface** picks
   the block that lines carved caves (moss, dripstone, sculk, deepslate, stone, gravel, sand or
-  nothing) and **surface coverage %** how much of it gets that block; **Add underground...** in the
-  picker header adds lush caves, dripstone caves, a 1.19-style deep dark or a blank cave biome with
-  those fields filled in. The same tab explains how vanilla defines its cave biomes:
-  * *Lush caves* (id 50, category underground): the multi-noise placement rule puts them where
-    humidity is high, so they sit under dark forests, bamboo jungles and old-growth taigas and can
-    reach under oceans and deserts; moss blocks, moss carpets, azalea and glow berries line the
-    caves, with axolotls and tropical fish. Temperature 0.5, downfall 0.5, rain.
-  * *Dripstone caves* (id 49, category underground): placed by high continentalness, so they are
-    common inland and under mountains and essentially never under oceans; the surfaces are
-    dripstone blocks and pointed dripstone. Temperature 0.8, downfall 0.4, rain.
-  * *Deep dark* (1.19+, so not a 1.18.2 biome): the deepslate layer (roughly Y -64..-8) under
-    low-erosion mountains, floored with sculk, sculk veins, sensors, shriekers and catalysts, with
-    amethyst geodes, monster rooms and ancient cities. Sculk only exists from 1.19 on, so the
-    preset keeps the stone-safe floor and the editor leaves the block choice to you.
+  nothing) and **surface coverage %** how much of it gets that block. The **Preset** row fills the
+  biome in place with **Lush caves** (id 50, moss floor, Y -64..32), **Dripstone caves** (id 49,
+  dripstone floor, Y -64..40), **Deep dark** (dark colours, deepslate range, 1.18.2-safe floor) or
+  **Blank** (keep the look, only go underground); **Add underground...** in the picker header adds
+  the same presets as new biomes.
 * **Blocks** — your custom 16 × 16 blocks and the button that opens the pixel editor.
 * **Catalog** — the shared feature catalog (patches of weighted block states, schematic models,
   built-in trees), which lists your custom blocks as `custom:<name>`.
