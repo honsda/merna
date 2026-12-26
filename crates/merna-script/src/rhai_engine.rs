@@ -31,7 +31,20 @@ pub fn run_file(file: &Path) -> Result<Run, String> {
     let src = fs::read_to_string(file)
         .map_err(|e| format!("script: cannot read {}: {e}", file.display()))?;
     let base = file.parent().unwrap_or_else(|| Path::new("."));
-    run_source(&src, base, &file.display().to_string())
+    let base = absolute(base);
+    run_source(&src, &base, &file.display().to_string())
+}
+
+/// Make a base directory absolute (against the current directory) so paths resolved while
+/// building the pipeline stay put when the pipeline is later executed with the same base.
+fn absolute(base: &Path) -> PathBuf {
+    if base.is_absolute() {
+        return base.to_path_buf();
+    }
+    match std::env::current_dir() {
+        Ok(cwd) => cwd.join(base),
+        Err(_) => base.to_path_buf(),
+    }
 }
 
 pub fn run_source(src: &str, base: &Path, name: &str) -> Result<Run, String> {

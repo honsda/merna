@@ -375,6 +375,67 @@ fn texture_file_is_copied_into_the_scene() {
 }
 
 #[test]
+fn relative_script_path_resolves_outputs_once_against_the_script_folder() {
+    // `merna script run examples/coast.rhai` passes a relative script path. Paths inside the
+    // script resolve against the script folder when the pipeline is built, and must not be joined
+    // with that folder a second time when the pipeline is executed (`run_file`, then `run(base)`).
+    let dir = scratch("relative-path");
+    let script_dir = dir.join("scripts");
+    fs::create_dir_all(&script_dir).unwrap();
+    let script = script_dir.join("demo.rhai");
+    fs::write(
+        &script,
+        r#"
+            let s = scene_new(#{ id: "rel", width: 16, height: 16, hoff: 64, base: 66 });
+            s.save("maps/rel");
+            s.export_world(#{ out: "maps/rel-world" });
+        "#,
+    )
+    .unwrap();
+
+    let cwd = std::env::current_dir().unwrap();
+    let rel_script = relative(&cwd, &script);
+    assert!(rel_script.is_relative(), "{rel_script:?}");
+    let base = rel_script.parent().unwrap();
+
+    let run = merna_script::run_file(&rel_script).unwrap();
+    match &run.pipelines[0].steps[0] {
+        Step::Save { dir } => {
+            assert!(
+                dir.is_absolute(),
+                "save path was not resolved against the script: {dir:?}"
+            );
+            assert!(dir.ends_with("scripts/maps/rel"), "{dir:?}");
+        }
+        other => panic!("unexpected first step: {other:?}"),
+    }
+    run.pipelines[0].run(base).unwrap();
+    assert!(script_dir.join("maps/rel/meta.json").is_file());
+    assert!(script_dir.join("maps/rel-world/level.dat").is_file());
+    assert!(
+        !script_dir.join("scripts").exists(),
+        "outputs were nested one folder too deep"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Path of `to` as seen from `from` (both absolute, same drive or root).
+fn relative(from: &std::path::Path, to: &std::path::Path) -> PathBuf {
+    use std::path::Component;
+    let f: Vec<Component> = from.components().collect();
+    let t: Vec<Component> = to.components().collect();
+    let shared = f.iter().zip(&t).take_while(|(a, b)| a == b).count();
+    let mut out = PathBuf::new();
+    for _ in shared..f.len() {
+        out.push("..");
+    }
+    for c in &t[shared..] {
+        out.push(c.as_os_str());
+    }
+    out
+}
+
+#[test]
 fn script_rejects_unknown_feature_and_datapack_without_save() {
     let dir = scratch("script-errors");
     let src = r#"
