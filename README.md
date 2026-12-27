@@ -681,6 +681,19 @@ The examples use Windows/PowerShell. On Linux and macOS the binaries are `target
 Windows builds and tests run in CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)). Linux
 and macOS are supported by the code but are not exercised automatically.
 
+The Windows executables embed the app icon (`assets/merna.ico`), a version resource and an
+application manifest (`asInvoker`, long-path aware, UTF-8 console code page for the CLI, per-monitor
+DPI for the GUI). To sign a build with your own Authenticode code-signing certificate (an OV/EV
+certificate or an Azure Trusted Signing profile), run:
+
+```powershell
+.\scripts\sign-windows.ps1 -Pfx certs\merna.pfx -Files dist\merna-<release>\merna.exe, dist\merna-<release>\merna-gui.exe
+```
+
+`-Thumbprint <sha1>` signs with a certificate already installed in `CurrentUser\My`; the script adds
+an RFC 3161 timestamp and runs `signtool verify /pa`. On macOS, distribute a Developer ID signed and
+notarized app bundle (Apple does not accept Authenticode); Linux binaries need no signing.
+
 ---
 
 ## Documentation

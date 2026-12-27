@@ -50,9 +50,10 @@ struct Args {
     reference: Option<PathBuf>,
 }
 
-/// The shipped mark (`docs/mernaiconnotext.png`), box-filtered down to 64 × 64 for the window icon.
+/// The app icon (`assets/merna-256.png`: the white mark on a dark green rounded square),
+/// box-filtered down to 64 × 64 for the window / taskbar icon.
 fn window_icon() -> Option<egui::IconData> {
-    const PNG: &[u8] = include_bytes!("../../../docs/mernaiconnotext.png");
+    const PNG: &[u8] = include_bytes!("../../../assets/merna-256.png");
     const SIZE: usize = 64;
     let mut dec = png::Decoder::new(std::io::Cursor::new(PNG));
     dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);

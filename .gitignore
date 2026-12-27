@@ -21,6 +21,7 @@ Cargo.lock.bak
 *.png
 !docs/**/*.png
 !brushes/**/*.png
+!assets/**/*.png
 
 # Benchmark / run artifacts
 bench_*.json
