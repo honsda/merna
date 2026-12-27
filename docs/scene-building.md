@@ -231,7 +231,9 @@ Beyond the exporter's own fields (`width`, `height`, `hoff`, `terrain`, `biomes`
   `nodataCells`, `title`, `generator`.
 
 `merna export` uses `title` for `LevelName` (falling back to `id`), `spawn` for the spawn point
-(falling back to a dry column on the middle row), and `--spawn X,Z` overrides both.
+(falling back to a dry column on the middle row), and `--spawn X,Z` overrides both. A scene can also
+carry `trees` (for example `"mixed:6"`): `merna export` then scatters vanilla trees by default, and
+`--trees KIND[:PERCENT]` or `--trees none` overrides it.
 
 ## 4. Tiled build
 
