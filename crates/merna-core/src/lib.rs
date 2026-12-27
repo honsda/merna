@@ -66,8 +66,11 @@ pub use version::{McVersion, DEFAULT_MCV, MC_VERSIONS};
 /// and does not use this constant).
 pub const BLOCK_M: f64 = 30.0;
 
-/// Version string shown by the CLI.
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Release label shown by the CLI, the GUI and the HTTP API.
+///
+/// This is the release tag (`A0.1`), not the numeric crate version (`0.1.0`): the latter stays in
+/// `Cargo.toml` and the Windows version resource, which only accepts numeric versions.
+pub const VERSION: &str = "A0.1";
 
 /// Error type used by the public API.
 #[derive(Debug, Clone)]

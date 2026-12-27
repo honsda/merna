@@ -1291,7 +1291,7 @@ impl eframe::App for MernaApp {
                     }
                     ui.vertical(|ui| {
                         ui.label(RichText::new("merna").heading().strong());
-                        ui.label(RichText::new(format!("v{VERSION}")).small().color(MUTED));
+                        ui.label(RichText::new(VERSION).small().color(MUTED));
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                         if ui
