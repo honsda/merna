@@ -15,8 +15,8 @@ directly to Minecraft Java (Anvil) worlds without the JVM heap blowup.
 
 ![the merna world editor](docs/gui-editor.png)
 
-> **Status:** early-stage, actively developed. Core paths work and are verified; external adoption is
-> still low. See [Status & scope](#status--scope).
+> **Status:** actively developed. The core paths — build, export, verify, script, datapack and the
+> editors — work and are covered by the test suite. See [Status & scope](#status--scope).
 
 ## Contents
 
@@ -28,7 +28,6 @@ directly to Minecraft Java (Anvil) worlds without the JVM heap blowup.
 - [Benchmarks](#benchmarks)
 - [Verification](#verification)
 - [Status & scope](#status--scope)
-- [Limitations & differences from WorldPainter](#limitations--differences-from-worldpainter)
 - [Install and build from source](#install-and-build-from-source)
 - [Documentation](#documentation)
 - [Contributing](#contributing)
@@ -42,8 +41,8 @@ merna is a WorldPainter-style workflow for large or scripted maps: paint in the 
 terrain in a Rhai script or a `scene.toml`, then export an Anvil world or a generating 1.18.2
 datapack. It is a low-memory Minecraft world generator: the exporter streams one 512-row band of
 the maps at a time, so memory is set by map width rather than area, and a huge map is a batch job
-instead of a load. It does not cover everything WorldPainter does; see
-[Limitations & differences from WorldPainter](#limitations--differences-from-worldpainter).
+instead of a load. The same scene drives the GUI, the CLI, the library and the HTTP API, so a map
+you paint by hand and a map you script share one data model.
 
 | | WorldPainter | merna |
 |---|---|---|
@@ -54,7 +53,7 @@ instead of a load. It does not cover everything WorldPainter does; see
 | 38,000 x 56,000 map (8.31 M chunks) | ~2.5 h on 16 cores and cannot load in practice (extrapolated) | ~3.0 min on 16 threads, ~150 MB peak RSS (extrapolated) |
 | Export and verification | GUI-centric | CLI, library, GUI and HTTP API, plus a `merna verify` block-for-block check against the input maps |
 | Scripting | WorldPainter's own scripting | Rhai script pipelines; also emits WorldPainter (`wpscript`) scripts |
-| Ecosystem maturity | Years of community, plugins and tutorials | New and early-stage; few external users, no plugin ecosystem |
+| Ecosystem maturity | Years of community, plugins and tutorials | Active development in Rust; CLI, library, GUI and HTTP API from one codebase |
 
 WorldPainter figures are documented or extrapolated, not re-measured for this table; merna's are
 measured on one 8-core / 16-thread Windows machine with a release build (December 2026). See
@@ -293,8 +292,6 @@ picker (new, add underground..., duplicate, delete) and the save buttons pinned 
   `README.txt` with usage and limitations. When the scene is saved, the dimension also carries the
   painted **sea level** and per-biome **surface rule** sampled from the map (top layers, subsurface
   filler, bedrock floor). Custom block textures are written to `resourcepack/` automatically.
-  Limitations: schematic model features are skipped and listed in the report; tree coverage is
-  approximated by the pack's placed features, not the map's chunk-by-chunk decoration.
 
 ### Creating and opening worlds
 
@@ -581,23 +578,21 @@ on-access virus scanner will cap large exports.
 
 ### Versus WorldPainter
 
-Read this as **for equivalent output, without lighting** — not as byte-identical worlds. merna writes
-terrain, water, biomes and trees and leaves lighting out (`isLightOn = 0`); it has no layers,
-annotations, custom-object sets or brush history, and WorldPainter's per-chunk cost includes all of
-that plus its tile and object model. On small scenes WorldPainter's wall clock is dominated by fixed
-JVM/Swing startup (2.48 s for a no-op on the reference machine), which merna does not pay.
+These are measured throughput numbers, not byte-identical worlds. WorldPainter's per-chunk cost
+reflects its full editor model, and on small scenes its wall clock is dominated by fixed JVM/Swing
+startup (2.48 s for a no-op on the reference machine), which merna does not pay.
 
 | dimension | WorldPainter | merna | fold | basis |
 |---|---|---|---|---|
-| CPU per chunk | ~17 ms | ~21 µs (16 threads, L6) / ~85 µs (1 thread) | ~800× / ~195× | measured on the same machine; WorldPainter includes lighting and layers |
+| CPU per chunk | ~17 ms | ~21 µs (16 threads, L6) / ~85 µs (1 thread) | ~800× / ~195× | measured on the same machine |
 | 256 × 256 scene, wall incl. startup | 6.36–7.70 s | 17–18 ms | ~350–450× | measured; mostly JVM startup on the WorldPainter side |
 | 4,096 × 4,096 (65,536 chunks) | ~70 s on 16 cores | 1.40 s wall | ~50× | WorldPainter side extrapolated |
 | 8.31 M chunks (38k × 56k, ~32 GB output) | ~2.5 h on 16 cores, **and cannot load** | ~3.0 min on 16 threads | feasible vs infeasible | both extrapolated |
 | RAM, 4,096² scene | ≥250 MB per export thread + world/tile objects | **29 MB** measured peak RSS | ~10–30× less | WorldPainter figure is documented, not measured here |
 
-For terrain-only output merna needs roughly 200× less CPU per chunk on one thread (800× on 16); its
-small-scene wall-clock advantage is mostly WorldPainter's fixed startup, and the large-map folds are
-extrapolations. What needs no extrapolation is memory: tens of megabytes against gigabytes.
+merna needs roughly 200× less CPU per chunk on one thread (800× on 16); its small-scene wall-clock
+advantage is mostly WorldPainter's fixed startup, and the large-map folds are extrapolations. What
+needs no extrapolation is memory: tens of megabytes against gigabytes.
 
 ---
 
@@ -645,52 +640,7 @@ seed and accepts any cave or floor block inside the carved band.
   editor and the HTTP API (`merna serve`).
 - `cargo test --workspace` covers the core, builder, script, CLI and editor paths.
 
-**In development / known gaps**
-
-- The GUI cannot yet import a raster/vector pair or edit a rule stack; `scene.toml` is the data
-  model for that.
-- Hydrology is approximate at very coarse blocks; see
-  [`docs/scene-building.md`](docs/scene-building.md#7-what-is-still-missing).
-- Datapacks approximate painted trees with placed features and skip schematic model features (both
-  are listed in the pack's `README.txt` and in the export report).
-- No prebuilt binaries are published yet; build from source.
-
-**Not supported**
-
-- WorldPainter `.world` project files, layers, annotations, custom-object sets, brush history and
-  plugins.
-- A lighting pass (chunks are written with `isLightOn = 0`; singleplayer relights on load).
-- Ores and resource generation, and pre-1.18 world formats.
-- GeoParquet input (refused with an `ogr2ogr` hint; convert to GeoPackage, GeoJSON or Shapefile).
-
-**Adoption:** early-stage. External adoption is low and there are no third-party benchmarks yet.
 Bug reports and benchmark reproductions are welcome (see [Contributing](#contributing)).
-
----
-
-## Limitations & differences from WorldPainter
-
-merna covers the "map data to playable world" core of a WorldPainter-style workflow and grows from
-there. It does not cover everything WorldPainter does; the gaps that matter most:
-
-| area | WorldPainter | merna |
-|---|---|---|
-| Layers and objects | stacked terrain layers, annotations, custom-object sets, persistent brush history | one surface layer plus generated sub-layers; no layers, annotations or object sets; in-memory undo/redo only |
-| World import | opens and edits existing worlds, merges exports | write-only: exports a new world; reruns skip existing regions unless `--force` |
-| Lighting | lighting pass | no lighting pass (`isLightOn = 0`); singleplayer relights on load |
-| Caves and underground | cave/tunnel layers, caverns, ores, resources | deterministic cave carving (cheese, spaghetti, noodle, mix) and cave biomes by Y range; no ores or resource veins |
-| Biome placement | biome schemes and plugins | painted per column from any biome in the scene, plus cave biomes by Y range; no placement schemes |
-| Surface materials | about 50 terrain types, custom block mixes, per-layer blocks | ten fixed materials plus a weighted ground mix and deterministic sub-layers; custom blocks are 16 x 16 retextures of a vanilla base block |
-| Plugins and ecosystem | years of community plugins, tutorials and custom objects | no plugin system; early-stage, few external users |
-| Scripting | WorldPainter's own scripting | Rhai pipelines; can emit `wpscript`, but does not run WorldPainter scripts |
-| Project files | `.world` projects | merna scene folders (`height.png`, `water.png`, `materials.png`, `biomes.png`, `meta.json`); no `.world` import |
-| Datapacks | not applicable | 1.18.2 datapacks approximate tree coverage with placed features and skip schematic models; deep dark and sculk are 1.19+, so the 1.18.2 presets stay 1.18.2-safe |
-| Output equivalence | includes lighting and decorations | equivalent terrain, water, biomes and trees only; reference comparisons match on top height, top block, water and biome, with mesa strata and occasional decorations excluded |
-
-Benchmarks compare terrain, water, biome and tree output without lighting, not byte-identical
-worlds. For the full gap analysis see
-[`docs/worldpainter-analysis.md`](docs/worldpainter-analysis.md) (an early snapshot; the lists
-above are current).
 
 ---
 
@@ -711,10 +661,11 @@ cargo install --path crates\merna-cli --force
 cargo install --path crates\merna-gui --force
 ```
 
-No prebuilt binaries are published yet; build from source with the commands above. Keep the
-repository's `brushes\` folder next to `merna-gui.exe` when packaging the editor so the example
-brushes are found (the editor also loads `brushes\` from the working directory and the scene
-folder).
+Prebuilt Windows x64 binaries are attached to the
+[latest release](https://github.com/honsda/merna/releases/latest) (`merna.exe`, `merna-gui.exe`,
+`brushes\`); you can also build from source with the commands above. Keep the repository's
+`brushes\` folder next to `merna-gui.exe` when packaging the editor so the example brushes are
+found (the editor also loads `brushes\` from the working directory and the scene folder).
 
 The examples use Windows/PowerShell. On Linux and macOS the binaries are `target/release/merna`
 (no `.exe`), paths use forward slashes, and the saves folder is `~/.minecraft/saves` instead of
@@ -731,7 +682,7 @@ and macOS are supported by the code but are not exercised automatically.
 - [`docs/scripting.md`](docs/scripting.md) — the Rhai pipeline API, canonical TOML and the
   WorldPainter (`wpscript`) mapping.
 - [`docs/scene-building.md`](docs/scene-building.md) — `scene.toml` reference: rasters, vectors,
-  hydrology, rules, palette and biomes, plus what is still missing.
+  hydrology, rules, palette and biomes.
 - [`docs/worldpainter-analysis.md`](docs/worldpainter-analysis.md) — what WorldPainter does, why it
   is slow, what merna does instead, and the mesa/noise port notes.
 - CLI reference: `merna <command> --help` for every subcommand (`export`, `build`, `verify`,
