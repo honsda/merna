@@ -854,3 +854,40 @@ fn caves_carve_and_underground_biome_verifies() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn fixed_mtime_makes_exports_byte_reproducible() {
+    let root = scratch("mtime-repro");
+    let maps = root.join("maps");
+    make_scene(&maps, "repro", 64, 64);
+
+    // Two exports of the same scene with the same fixed timestamp must be identical byte for
+    // byte, including level.dat (no wall-clock time leaks into the output).
+    let a = root.join("a");
+    let b = root.join("b");
+    let mut oa = ExportOptions::new(&maps, &a);
+    oa.mtime = Some(1_700_000_000);
+    let mut ob = ExportOptions::new(&maps, &b);
+    ob.mtime = Some(1_700_000_000);
+    export(&oa, None, None).unwrap();
+    export(&ob, None, None).unwrap();
+
+    for rel in ["region/r.0.0.mca", "level.dat"] {
+        let ba = fs::read(a.join(rel)).unwrap();
+        let bb = fs::read(b.join(rel)).unwrap();
+        assert_eq!(ba, bb, "{rel} must be byte-identical with a fixed mtime");
+    }
+
+    // A different timestamp changes the region header timestamps, so the files differ.
+    let c = root.join("c");
+    let mut oc = ExportOptions::new(&maps, &c);
+    oc.mtime = Some(1_700_000_001);
+    export(&oc, None, None).unwrap();
+    assert_ne!(
+        fs::read(a.join("region/r.0.0.mca")).unwrap(),
+        fs::read(c.join("region/r.0.0.mca")).unwrap(),
+        "a different mtime must change the region file"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

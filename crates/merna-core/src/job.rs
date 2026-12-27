@@ -71,6 +71,11 @@ pub struct ExportOptions {
     /// Do not write `level.dat`.
     #[serde(default)]
     pub no_level: bool,
+    /// Fixed export timestamp in Unix seconds, written to the region chunk headers and
+    /// `level.dat` `LastPlayed`. Set it (for example `0`) to make exports byte-for-byte
+    /// reproducible across runs and machines; `None` uses the current time.
+    #[serde(default)]
+    pub mtime: Option<i64>,
 }
 
 impl ExportOptions {
@@ -90,6 +95,7 @@ impl ExportOptions {
             mc_version: None,
             trees: None,
             no_level: false,
+            mtime: None,
         }
     }
 }
@@ -1762,11 +1768,16 @@ pub fn export(
     fs::create_dir_all(opts.out.join("region"))
         .map_err(|e| MernaError::msg(format!("cannot create {}: {e}", opts.out.display())))?;
 
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-    let now_secs = (now_ms / 1000) as u32;
+    // A fixed `mtime` makes the region headers and `level.dat` reproducible; otherwise the
+    // current time is used (the world shows "last played" as now).
+    let now_ms = match opts.mtime {
+        Some(secs) => secs.saturating_mul(1000),
+        None => SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0),
+    };
+    let now_secs = (now_ms / 1000).clamp(0, u32::MAX as i64) as u32;
 
     let any_planned = planned.iter().any(|&p| p);
     // A pinned spawn (`meta.spawn` or the option) is `(x, y, z)`; `y <= 0` asks for

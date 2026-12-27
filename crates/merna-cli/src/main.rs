@@ -127,6 +127,11 @@ struct ExportArgs {
     #[arg(long)]
     no_level: bool,
 
+    /// Fixed timestamp (Unix seconds) for the region chunk headers and level.dat, so exports
+    /// are byte-for-byte reproducible across machines (default: the current time)
+    #[arg(long, value_name = "UNIX_SECS", allow_negative_numbers = true)]
+    mtime: Option<i64>,
+
     /// Verify the exported world against the maps after exporting
     #[arg(long)]
     verify: bool,
@@ -408,6 +413,7 @@ impl ExportArgs {
         o.mc_version = self.mc_version.clone();
         o.trees = self.trees.clone();
         o.no_level = self.no_level;
+        o.mtime = self.mtime;
         o
     }
 }
