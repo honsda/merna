@@ -1738,7 +1738,15 @@ pub fn export(
         .map_err(MernaError::msg)?
     };
     // Trees are derived from the scene seed and the terrain, so the spec is parsed once here.
-    let trees = match opts.trees.as_deref() {
+    // An explicit option wins; otherwise the scene's own `meta.trees` default applies
+    // (`--trees none` still turns trees off).
+    let tree_spec = opts.trees.clone().or_else(|| {
+        meta.extra
+            .get("trees")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    });
+    let trees = match tree_spec.as_deref() {
         Some(s) => tree::parse(s).map_err(MernaError::msg)?,
         None => None,
     };

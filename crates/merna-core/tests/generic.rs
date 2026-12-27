@@ -295,6 +295,43 @@ fn tree_scatter_exports_deterministically_and_verifies() {
 }
 
 #[test]
+fn meta_trees_default_applies_and_none_overrides() {
+    let root = scratch("meta-trees");
+    let maps = root.join("maps");
+    make_scene(&maps, "meta-trees", 32, 32);
+    // Flatten to dry grass, then make the scene itself ask for trees via `meta.trees`.
+    let n = 32 * 32;
+    write_png(
+        &maps.join("height.png"),
+        32,
+        32,
+        &vec![(64 + HOFF) as u8; n],
+    );
+    write_png(&maps.join("water.png"), 32, 32, &vec![0u8; n]);
+    write_png(&maps.join("materials.png"), 32, 32, &vec![0u8; n]);
+    let meta_path = maps.join("meta.json");
+    let mut meta: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&meta_path).unwrap()).unwrap();
+    meta["trees"] = serde_json::Value::String("mixed:100".into());
+    fs::write(&meta_path, serde_json::to_string_pretty(&meta).unwrap()).unwrap();
+
+    // No option: the scene default is used and the world verifies.
+    let on = root.join("on");
+    let rep = export(&ExportOptions::new(&maps, &on), None, None).unwrap();
+    assert_eq!(rep.trees.as_deref(), Some("mixed:100"));
+    check_world(&maps, &on);
+
+    // Explicit `none` turns the scene default off.
+    let off = root.join("off");
+    let mut o = ExportOptions::new(&maps, &off);
+    o.trees = Some("none".into());
+    let rep = export(&o, None, None).unwrap();
+    assert_eq!(rep.trees, None);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn custom_models_export_and_verify() {
     use merna_core::nbt;
     use merna_core::palette::parse_block;

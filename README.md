@@ -354,9 +354,9 @@ merna help | version
 Common `export` flags: `--threads N`, `--compression 1..12` (default 6), `--region X,Z` /
 `--range X1,Z1,X2,Z2` (partial export), `--force` (re-export; otherwise existing regions are
 skipped so a rerun resumes), `--seed`, `--name`, `--spawn`, `--mc-version` (1.18.2 … 1.21.8 or
-`latest`), `--trees KIND[:PERCENT]` (`none`/`oak`/`birch`/`spruce`/`mixed`, default 4 %), `--mtime`
-(fixed Unix-seconds timestamp), `--verify`, `--dry-run`, `--json`, `--quiet`. Run
-`merna export --help` for the full list.
+`latest`), `--trees KIND[:PERCENT]` (`none`/`oak`/`birch`/`spruce`/`mixed`, default 4 %, or the
+scene's `meta.trees` when set; `--trees none` turns trees off), `--mtime` (fixed Unix-seconds
+timestamp), `--verify`, `--dry-run`, `--json`, `--quiet`. Run `merna export --help` for the full list.
 
 Exports are deterministic: the same maps and options always produce the same blocks, and the world
 seed defaults to the scene id, so no `--seed` is needed to reproduce one. Adding `--mtime 0` also

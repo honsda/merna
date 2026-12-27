@@ -316,7 +316,7 @@ impl MernaApp {
             seed: String::new(),
             level_name: String::new(),
             mc_version: merna_core::DEFAULT_MCV.to_string(),
-            trees: "none".to_string(),
+            trees: String::new(),
             no_level: false,
             scene: SceneState::Empty,
             scene_rx: None,
@@ -493,7 +493,8 @@ impl MernaApp {
         }
         opts.mc_version = Some(self.mc_version.clone());
         let trees = self.trees.trim();
-        opts.trees = if trees.is_empty() || trees.eq_ignore_ascii_case("none") {
+        // Empty = the scene's own `meta.trees` default; `none` turns trees off.
+        opts.trees = if trees.is_empty() {
             None
         } else {
             Some(trees.to_string())
@@ -1419,8 +1420,10 @@ impl Drop for MernaApp {
 // Rendering helpers
 // ---------------------------------------------------------------------------
 
-/// Tree scatter presets; the stored value is `none` or `KIND[:PERCENT]`.
-pub(crate) const TREE_CHOICES: [(&str, &str); 6] = [
+/// Tree scatter presets; the stored value is empty (the scene's `meta.trees` default), `none`
+/// or `KIND[:PERCENT]`.
+pub(crate) const TREE_CHOICES: [(&str, &str); 7] = [
+    ("", "scene default"),
     ("none", "none"),
     ("oak", "oak (4%)"),
     ("oak:8", "oak (8%)"),
@@ -1431,8 +1434,13 @@ pub(crate) const TREE_CHOICES: [(&str, &str); 6] = [
 
 /// Shared tree dropdown (main export options and the editor export panel).
 pub(crate) fn trees_combo(ui: &mut egui::Ui, id: &str, trees: &mut String) {
+    let shown = if trees.is_empty() {
+        "scene default"
+    } else {
+        trees.as_str()
+    };
     egui::ComboBox::from_id_salt(id)
-        .selected_text(trees.clone())
+        .selected_text(shown)
         .show_ui(ui, |ui| {
             for (value, label) in TREE_CHOICES {
                 ui.selectable_value(trees, value.to_string(), label);

@@ -119,7 +119,8 @@ struct ExportArgs {
     mc_version: Option<String>,
 
     /// Tree scatter above the terrain: none, oak, birch, spruce or mixed, optionally
-    /// rounded with a density, e.g. `oak:8` (percent of suitable columns; default 4)
+    /// rounded with a density, e.g. `oak:8` (percent of suitable columns; default 4).
+    /// Overrides the scene's `meta.trees` default (`none` turns trees off)
     #[arg(long, value_name = "KIND[:PERCENT]")]
     trees: Option<String>,
 
