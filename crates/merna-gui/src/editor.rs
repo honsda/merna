@@ -170,6 +170,10 @@ pub struct Editor {
     preview_dims: (usize, usize),
     preview_dirty: bool,
     last_render: Option<Instant>,
+    /// `(x0, z0, x1, z1, stride)` the current preview texture was rendered for.
+    preview_key: Option<(u32, u32, u32, u32, u32)>,
+    /// Block rectangle `(x0, z0, x1, z1)` the current preview texture covers.
+    preview_rect: (u32, u32, u32, u32),
 
     zoom: f32,
     center: egui::Vec2,
@@ -276,6 +280,8 @@ impl Editor {
             preview_dims: (0, 0),
             preview_dirty: true,
             last_render: None,
+            preview_key: None,
+            preview_rect: (0, 0, 0, 0),
             zoom: 1.0,
             center,
             needs_fit: true,
@@ -368,6 +374,8 @@ impl Editor {
         self.preview_tex = None;
         self.preview_dims = (0, 0);
         self.preview_dirty = true;
+        self.preview_key = None;
+        self.preview_rect = (0, 0, 0, 0);
     }
 
     // -- resource pack -------------------------------------------------------
@@ -962,6 +970,78 @@ pub fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
     }
 }
 
+/// Largest side of the 2D viewport preview texture. The texture covers only the visible block
+/// region; this just caps unusually large viewports, and off-screen blocks are never rendered.
+const PREVIEW_MAX_SIDE: usize = 2048;
+
+/// (Re)render the 2D preview for the blocks currently visible in `rect`, unless the cached
+/// texture already matches the visible region and the world is unchanged. While a stroke is in
+/// progress the world changes many times a second, so content-only refreshes are throttled to
+/// ~30 fps; panning and zooming refresh immediately. Blocks outside the visible rectangle are
+/// never sampled or uploaded.
+fn sync_preview(ed: &mut Editor, ctx: &egui::Context, rect: egui::Rect) {
+    let w = ed.world.width.max(1);
+    let h = ed.world.height.max(1);
+    let zoom = ed.zoom.max(1e-4);
+    let half_w = rect.width() * 0.5 / zoom;
+    let half_h = rect.height() * 0.5 / zoom;
+    let fx0 = (ed.center.x - half_w).floor().clamp(0.0, w as f32);
+    let fx1 = (ed.center.x + half_w).ceil().clamp(0.0, w as f32);
+    let fz0 = (ed.center.y - half_h).floor().clamp(0.0, h as f32);
+    let fz1 = (ed.center.y + half_h).ceil().clamp(0.0, h as f32);
+    if fx1 <= fx0 || fz1 <= fz0 {
+        return; // the whole map is outside the viewport
+    }
+    let (x0, x1) = (fx0 as u32, fx1 as u32);
+    let (z0, z1) = (fz0 as u32, fz1 as u32);
+    let vw = (x1 - x0) as usize;
+    let vh = (z1 - z0) as usize;
+    let cap_w = (rect.width().ceil() as usize).clamp(1, PREVIEW_MAX_SIDE);
+    let cap_h = (rect.height().ceil() as usize).clamp(1, PREVIEW_MAX_SIDE);
+    // One texel per block once the zoom is at least 100%; further out, about one texel per screen
+    // pixel. The cap keeps huge viewports bounded on very large monitors.
+    let mut stride = if zoom >= 1.0 {
+        1
+    } else {
+        (1.0 / zoom).ceil() as usize
+    };
+    stride = stride
+        .max(vw.div_ceil(cap_w))
+        .max(vh.div_ceil(cap_h))
+        .max(1);
+    let key = (x0, z0, x1, z1, stride as u32);
+    let key_changed = ed.preview_key != Some(key);
+    if !key_changed && !ed.preview_dirty {
+        return;
+    }
+    if !key_changed {
+        let due = ed
+            .last_render
+            .map(|t| t.elapsed() >= Duration::from_millis(33))
+            .unwrap_or(true);
+        if !due {
+            return;
+        }
+    }
+    let p = world::render_preview_region(&ed.world, x0, z0, x1, z1, stride as u32);
+    if p.width == 0 || p.height == 0 {
+        return;
+    }
+    let img = egui::ColorImage::from_rgba_unmultiplied([p.width, p.height], &p.pixels);
+    // Nearest magnification keeps the map crisp and pixel-aligned (one block = hard squares)
+    // while linear minification stays smooth if a texture is ever drawn smaller than its texels.
+    if let Some(tex) = ed.preview_tex.as_mut() {
+        tex.set(img, PIXELATED);
+    } else {
+        ed.preview_tex = Some(ctx.load_texture("editor_preview", img, PIXELATED));
+    }
+    ed.preview_dims = (p.width, p.height);
+    ed.preview_key = Some(key);
+    ed.preview_rect = (x0, z0, x1, z1);
+    ed.preview_dirty = false;
+    ed.last_render = Some(Instant::now());
+}
+
 fn screen_to_world(ed: &Editor, rect: egui::Rect, p: egui::Pos2) -> egui::Vec2 {
     egui::vec2(
         ed.center.x + (p.x - rect.center().x) / ed.zoom,
@@ -1180,23 +1260,8 @@ impl MernaApp {
         }
         if self.mode == Mode::Editor {
             if let Some(ed) = self.editor.as_mut() {
-                let due = ed
-                    .last_render
-                    .map(|t| t.elapsed() >= Duration::from_millis(33))
-                    .unwrap_or(true);
-                if ed.preview_dirty && due {
-                    let p = world::render_preview(&ed.world, 1024);
-                    let img =
-                        egui::ColorImage::from_rgba_unmultiplied([p.width, p.height], &p.pixels);
-                    // Nearest magnification keeps the map crisp and pixel-aligned when zoomed in
-                    // (one block = one hard square), while linear minification stays smooth when
-                    // the whole world is shrunk to fit.
-                    let tex = ctx.load_texture("editor_preview", img, PIXELATED);
-                    ed.preview_dims = (p.width, p.height);
-                    ed.preview_tex = Some(tex);
-                    ed.preview_dirty = false;
-                    ed.last_render = Some(Instant::now());
-                }
+                // The 2D preview is rendered on demand in `ui_viewport_2d`, where the visible
+                // block region is known, so blocks outside the camera view are never rasterized.
                 if ed.preview_dirty || ed.stroke.is_some() {
                     ctx.request_repaint();
                 }
@@ -1536,6 +1601,10 @@ impl MernaApp {
             }
         }
 
+        if let Some(ed) = self.editor.as_mut() {
+            sync_preview(ed, ctx, rect);
+        }
+
         // ---- draw ----
         let ed = self.editor.as_ref().unwrap();
         let painter = ui.painter_at(rect);
@@ -1543,16 +1612,22 @@ impl MernaApp {
         let tl = world_to_screen(ed, rect, 0.0, 0.0);
         let br = world_to_screen(ed, rect, ed.world.width as f32, ed.world.height as f32);
         let wrect = egui::Rect::from_min_max(tl, br);
+        let (px0, pz0, px1, pz1) = ed.preview_rect;
         match &ed.preview_tex {
-            Some(tex) => {
+            Some(tex) if px1 > px0 && pz1 > pz0 => {
+                // The texture covers only the visible block region; place it over that region so
+                // it stays registered with the map while panning or zooming.
+                let ptl = world_to_screen(ed, rect, px0 as f32, pz0 as f32);
+                let pbr = world_to_screen(ed, rect, px1 as f32, pz1 as f32);
+                let prect = egui::Rect::from_min_max(ptl, pbr);
                 painter.image(
                     tex.id(),
-                    wrect,
+                    prect,
                     egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                     Color32::WHITE,
                 );
             }
-            None => {
+            _ => {
                 painter.rect_filled(wrect, 0.0, Color32::from_rgb(46, 50, 56));
             }
         }
@@ -1662,6 +1737,10 @@ impl MernaApp {
         let bg = egui::Rect::from_min_size(pos, galley.size()).expand2(egui::vec2(7.0, 4.0));
         painter.rect_filled(bg, 4.0, Color32::from_rgba_unmultiplied(10, 12, 16, 200));
         painter.galley(pos, galley, Color32::WHITE);
+        if ed.preview_dirty {
+            // A content refresh was throttled; come back when the 33 ms window has passed.
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
     }
 
     pub fn ui_new_dialog(&mut self, ctx: &egui::Context) {

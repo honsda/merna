@@ -1131,26 +1131,46 @@ pub struct Preview {
     pub pixels: Vec<u8>,
 }
 
-/// Render a shaded top-down preview of the world: material colours tinted by biome, water depth
-/// in blue, hillshading from the heights. The longest side is at most `max_side` pixels.
-pub fn render_preview(w: &WorldMap, max_side: u32) -> Preview {
+/// Render the shaded top-down preview (material colours tinted by biome, water depth in blue,
+/// hillshading from the heights) of the block rectangle `[x0, x1) x [z0, z1)` at `stride` blocks
+/// per texel. The rectangle is clipped to the map; an empty rectangle returns an empty preview.
+/// Only the requested rectangle is sampled, so the 2D viewport can render just the blocks the
+/// camera currently sees, at one texel per block when zoomed in.
+pub fn render_preview_region(
+    w: &WorldMap,
+    x0: u32,
+    z0: u32,
+    x1: u32,
+    z1: u32,
+    stride: u32,
+) -> Preview {
     let width = w.width.max(1) as usize;
     let height = w.height.max(1) as usize;
-    let max_side = max_side.max(16) as usize;
-    let stride = ((width.max(height) + max_side - 1) / max_side).max(1);
-    let pw = width.div_ceil(stride);
-    let ph = height.div_ceil(stride);
+    let stride = stride.max(1) as usize;
+    let x0 = (x0 as usize).min(width);
+    let z0 = (z0 as usize).min(height);
+    let x1 = (x1 as usize).clamp(x0, width);
+    let z1 = (z1 as usize).clamp(z0, height);
+    if x1 <= x0 || z1 <= z0 {
+        return Preview {
+            width: 0,
+            height: 0,
+            pixels: Vec::new(),
+        };
+    }
+    let pw = (x1 - x0).div_ceil(stride);
+    let ph = (z1 - z0).div_ceil(stride);
     let mut pixels = vec![0u8; pw * ph * 4];
     let tints: Vec<[f32; 3]> = w.biomes.iter().map(|b| b.grass_rgb()).collect();
     let fallback = [0.50, 0.60, 0.40];
     let sx = stride as f32;
 
     for pz in 0..ph {
-        let z = (pz * stride + stride / 2).min(height - 1);
+        let z = (z0 + pz * stride + stride / 2).min(z1 - 1).min(height - 1);
         let zl = z.saturating_sub(stride);
         let zr = (z + stride).min(height - 1);
         for px in 0..pw {
-            let x = (px * stride + stride / 2).min(width - 1);
+            let x = (x0 + px * stride + stride / 2).min(x1 - 1).min(width - 1);
             let xl = x.saturating_sub(stride);
             let xr = (x + stride).min(width - 1);
             let i = z * width + x;
@@ -1204,6 +1224,17 @@ pub fn render_preview(w: &WorldMap, max_side: u32) -> Preview {
         height: ph,
         pixels,
     }
+}
+
+/// Render a shaded top-down preview of the whole world, at most `max_side` pixels on its longest
+/// side.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn render_preview(w: &WorldMap, max_side: u32) -> Preview {
+    let width = w.width.max(1);
+    let height = w.height.max(1);
+    let max_side = max_side.max(16);
+    let stride = width.max(height).div_ceil(max_side).max(1);
+    render_preview_region(w, 0, 0, w.width, w.height, stride)
 }
 
 #[cfg(test)]
@@ -1539,5 +1570,92 @@ mod tests {
         assert_eq!(meta.textures.len(), 1);
         assert_eq!(meta.textures[0].name, "glow");
         assert_eq!(meta.width, 8);
+    }
+
+    fn varied_world() -> WorldMap {
+        let mut w = WorldMap::new_flat("t", "Test", 12, 10, 64, 0, 0);
+        for z in 0..10u32 {
+            for x in 0..12u32 {
+                let i = w.index(x, z);
+                w.heights[i] = 60.0 + ((x * 3 + z * 5) % 9) as f32;
+                w.mat[i] = ((x + z) % 4) as u8;
+                w.biome[i] = ((x * 2 + z) % 2) as u8;
+                if x >= 4 && x < 9 && z >= 3 && z < 7 {
+                    w.water[i] = 72.0;
+                }
+                if (x + z) % 7 == 0 {
+                    w.tree[i] = 1;
+                }
+            }
+        }
+        w
+    }
+
+    #[test]
+    fn preview_region_matches_the_same_blocks_of_the_full_preview() {
+        let w = varied_world();
+        let full = render_preview(&w, 64);
+        assert_eq!((full.width, full.height), (12, 10));
+
+        // stride 1: every texel is one block, sampled at its own coordinates.
+        let (x0, z0, x1, z1) = (3u32, 2u32, 9u32, 8u32);
+        let part = render_preview_region(&w, x0, z0, x1, z1, 1);
+        assert_eq!((part.width, part.height), (6, 6));
+        for pz in 0..part.height {
+            for px in 0..part.width {
+                let a = (pz * part.width + px) * 4;
+                let b = ((pz + z0 as usize) * full.width + px + x0 as usize) * 4;
+                assert_eq!(
+                    &part.pixels[a..a + 4],
+                    &full.pixels[b..b + 4],
+                    "region texel ({px},{pz}) must match the full preview block ({},{})",
+                    px + x0 as usize,
+                    pz + z0 as usize
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn preview_region_stride_samples_centres_and_clips_to_the_map() {
+        // Constant heights make the hillshade independent of stride, so a stride-2 texel can be
+        // compared directly with the single block at its centre.
+        let mut w = WorldMap::new_flat("t", "Test", 12, 10, 64, 0, 0);
+        for z in 0..10u32 {
+            for x in 0..12u32 {
+                let i = w.index(x, z);
+                w.mat[i] = ((x + z) % 4) as u8;
+                w.biome[i] = ((x * 2 + z) % 2) as u8;
+                if x >= 4 && x < 9 && z >= 3 && z < 7 {
+                    w.water[i] = 72.0;
+                }
+                if (x + z) % 7 == 0 {
+                    w.tree[i] = 1;
+                }
+            }
+        }
+        let part = render_preview_region(&w, 3, 2, 9, 8, 2);
+        assert_eq!((part.width, part.height), (3, 3));
+        for pz in 0..part.height {
+            for px in 0..part.width {
+                let wx = 3 + (px as u32) * 2 + 1; // centre of the stride-2 cell
+                let wz = 2 + (pz as u32) * 2 + 1;
+                let one = render_preview_region(&w, wx, wz, wx + 1, wz + 1, 1);
+                let a = (pz * part.width + px) * 4;
+                assert_eq!(
+                    &part.pixels[a..a + 4],
+                    &one.pixels[..4],
+                    "texel ({px},{pz}) must sample the centre block ({wx},{wz})"
+                );
+            }
+        }
+
+        let clipped = render_preview_region(&w, 10, 8, 100, 100, 1);
+        assert_eq!((clipped.width, clipped.height), (2, 2));
+        let empty = render_preview_region(&w, 50, 50, 60, 60, 1);
+        assert_eq!((empty.width, empty.height), (0, 0));
+        assert!(empty.pixels.is_empty());
+        let inverted = render_preview_region(&w, 5, 5, 3, 3, 1);
+        assert_eq!((inverted.width, inverted.height), (0, 0));
     }
 }

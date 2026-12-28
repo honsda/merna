@@ -3,6 +3,7 @@
 //! A proper `clap` CLI: `export`, `verify`, `bench`, `info`, `serve`, `gui`, `completions`.
 //! `merna --maps DIR --out DIR` is still accepted as shorthand for `merna export`.
 
+mod install;
 mod serve;
 
 use clap::{Args, CommandFactory, Parser, Subcommand};
@@ -60,6 +61,10 @@ enum Command {
     Script(ScriptArgs),
     /// Open the graphical interface (merna-gui)
     Gui(GuiArgs),
+    /// Install merna (CLI + desktop app) for this user and add it to PATH
+    Install(install::InstallArgs),
+    /// Remove an installation created by `merna install`
+    Uninstall(install::UninstallArgs),
     /// Print shell completions
     Completions(CompletionsArgs),
 }
@@ -434,7 +439,7 @@ fn main() {
         let mut cmd = Cli::command();
         let _ = cmd.print_help();
         println!(
-            "\n\nTip: `merna gui` opens the desktop app once merna-gui is installed\n     (cargo install --path crates/merna-gui)."
+            "\n\nTip: `merna install` copies the CLI and desktop app into %LOCALAPPDATA%\\Programs\\merna\n     and adds it to your user PATH; `merna gui` opens the desktop app."
         );
         pause_if_double_clicked();
         return;
@@ -459,6 +464,8 @@ fn main() {
         Command::Serve(a) => serve::serve(&a.addr),
         Command::Script(a) => cmd_script(a),
         Command::Gui(a) => cmd_gui(a),
+        Command::Install(a) => install::cmd_install(a),
+        Command::Uninstall(a) => install::cmd_uninstall(a),
         Command::Completions(a) => cmd_completions(a),
     };
     if let Err(e) = result {
@@ -1340,7 +1347,7 @@ fn cmd_gui(a: GuiArgs) -> Result<(), String> {
 /// pipe open. `CreateProcessW` with `bInheritHandles = FALSE` gives the GUI no console and no
 /// stdio handles at all, which is all a windows-subsystem app needs.
 #[cfg(windows)]
-fn spawn_detached(exe: &Path, args: &[std::ffi::OsString]) -> Result<(), String> {
+pub(crate) fn spawn_detached(exe: &Path, args: &[std::ffi::OsString]) -> Result<(), String> {
     use std::ffi::{c_void, OsStr};
     use std::os::windows::ffi::OsStrExt;
 
@@ -1469,7 +1476,7 @@ fn spawn_detached(exe: &Path, args: &[std::ffi::OsString]) -> Result<(), String>
 }
 
 #[cfg(not(windows))]
-fn spawn_detached(exe: &Path, args: &[std::ffi::OsString]) -> Result<(), String> {
+pub(crate) fn spawn_detached(exe: &Path, args: &[std::ffi::OsString]) -> Result<(), String> {
     use std::process::{Command, Stdio};
     let mut cmd = Command::new(exe);
     cmd.args(args)

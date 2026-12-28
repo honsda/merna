@@ -208,7 +208,12 @@ World or Biome editor) and the logo or **>>** brings it back:
   uses; drag to orbit, right-drag to pan, wheel to zoom. By default the height axis is scaled
   automatically (up to 8×) so wide, low maps read as terrain instead of flat slabs; **View
   settings** has **Auto height scale**, a manual **Height scale** slider (1.0 is true 1:1:1),
-  **Minecraft textures** and **Lighting**, and the overlay shows the scale in use. The **Caves** collapsible in the side panel carves
+  **Minecraft textures** and **Lighting**, and the overlay shows the scale in use. Both viewports
+  address the whole map at any size, including multi-thousand-block band maps: the 2D viewport
+  renders only the block rectangle currently on screen (one texel per block when zoomed in), and
+  the 3D viewport cuts the map into tiles, culls every tile outside the camera frustum so blocks
+  out of view are never turned into geometry, and picks a per-tile level of detail that reaches
+  block resolution as you zoom in. The **Caves** collapsible in the side panel carves
   deterministic 3D caves into the exported world: cheese chambers, spaghetti tunnels, thin noodles
   or a mix, with a density slider, a bottom/top Y range and an optional lava level. Carving keeps
   the top two blocks of every column solid, so heightmaps, trees and structures stay valid, and it
@@ -644,6 +649,11 @@ seed and accepts any cave or floor block inside the carved band.
   dimensions with painted fidelity, and a resource pack for custom block textures.
 - World editor, biome editor, cave carving and underground biomes, model review, the 16 x 16 pixel
   editor and the HTTP API (`merna serve`).
+- Windows installer/uninstaller (`install.cmd`, `merna install` / `merna uninstall`): per-user copy
+  into `%LOCALAPPDATA%\Programs\merna`, user `PATH`, Start Menu shortcut and Apps entry.
+- Large-map viewports: the 2D preview and 3D view address the full map at full detail (e.g. an
+  11,596 x 3,420-block band map), with screen-space per-tile level of detail and frustum culling in
+  3D so blocks outside the view are never meshed.
 - `cargo test --workspace` covers the core, builder, script, CLI and editor paths.
 
 Bug reports and benchmark reproductions are welcome (see [Contributing](#contributing)).
@@ -668,10 +678,39 @@ cargo install --path crates\merna-gui --force
 ```
 
 Prebuilt Windows x64 binaries are attached to the
-[latest release](https://github.com/honsda/merna/releases/latest) (`merna.exe`, `merna-gui.exe`,
-`brushes\`); you can also build from source with the commands above. Keep the repository's
-`brushes\` folder next to `merna-gui.exe` when packaging the editor so the example brushes are
-found (the editor also loads `brushes\` from the working directory and the scene folder).
+[latest release](https://github.com/honsda/merna/releases/latest)
+(`merna-A0.1-windows-x64.zip`, with `SHA256SUMS.txt`); you can also build from source with the
+commands above. Keep the repository's `brushes\` folder next to `merna-gui.exe` when packaging the
+editor so the example brushes are found (the editor also loads `brushes\` from the working
+directory and the scene folder).
+
+### Windows installer
+
+Unzip `merna-A0.1-windows-x64.zip`, then double-click `install.cmd` (or run `merna.exe install`).
+It is a per-user install and needs no administrator rights:
+
+- copies `merna.exe`, `merna-gui.exe`, `brushes\`, `examples\`, `LICENSE` and `NOTICE` into
+  `%LOCALAPPDATA%\Programs\merna`;
+- puts that folder first on your user `PATH` (written to `HKCU\Environment`, keeping the existing
+  value's type and entries, and broadcasting the change to open programs);
+- adds a **merna** shortcut to the Start Menu that opens the editor;
+- registers a **merna A0.1** entry under Settings > Apps (Uninstall);
+
+Open a new terminal after installing so it picks up the new `PATH`, then run `merna --version`
+from any folder (`merna A0.1`). From that terminal `merna` is the CLI and `merna gui` (or
+`merna-gui`) opens the editor.
+
+```powershell
+merna install --dir D:\Tools\merna   # install somewhere else
+merna install --no-path              # do not touch PATH
+merna install --no-shortcut          # no Start Menu shortcut
+merna uninstall                      # remove files, PATH entry, shortcut and Apps entry
+merna uninstall --keep-path          # keep the PATH entry
+```
+
+`MERNA_NO_PAUSE=1` makes `install.cmd` exit without waiting for a key press (for scripted
+installs). `merna uninstall` deletes its own executable at exit and reports which items it removed.
+Running the installer again replaces an existing install in place.
 
 The examples use Windows/PowerShell. On Linux and macOS the binaries are `target/release/merna`
 (no `.exe`), paths use forward slashes, and the saves folder is `~/.minecraft/saves` instead of
@@ -705,7 +744,8 @@ notarized app bundle (Apple does not accept Authenticode); Linux binaries need n
 - [`docs/worldpainter-analysis.md`](docs/worldpainter-analysis.md) — what WorldPainter does, why it
   is slow, what merna does instead, and the mesa/noise port notes.
 - CLI reference: `merna <command> --help` for every subcommand (`export`, `build`, `verify`,
-  `datapack`, `script`, `bench`, `info`, `schem`, `serve`, `gui`, `completions`).
+  `datapack`, `script`, `bench`, `info`, `schem`, `serve`, `gui`, `completions`, `install`,
+  `uninstall`).
 - Library reference: `cargo doc --workspace --no-deps --open`, plus the library examples in
   [How to use it](#how-to-use-it).
 

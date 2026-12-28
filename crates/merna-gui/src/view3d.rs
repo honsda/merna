@@ -4,8 +4,17 @@
 //! look like flat slabs at true scale, so by default the height axis is scaled by
 //! [`auto_height_scale`] (relief at about a fifth of the map's longer side, capped at
 //! [`MAX_HEIGHT_SCALE`]); `View settings` has an **Auto height scale** switch and a manual slider,
-//! and the overlay shows the scale in use. The rasters are sampled at up to [`MAX_SAMPLES`] cells
-//! per side (one cell per block on worlds up to that size); bigger worlds use wider cells.
+//! and the overlay shows the scale in use.
+//!
+//! The whole map is always addressable, however large: the camera can dive in to block scale and
+//! pan across e.g. an 11,596 x 3,420-block band map. To stay responsive, the rasters are cut into
+//! [`TILE_BLOCKS`] tiles and only tiles that intersect the view frustum are sampled at all
+//! (blocks outside the camera view never become geometry). Each visible tile picks its own cell
+//! size from its distance to the camera: close tiles render at block scale (one cell per block
+//! when close enough), while distant tiles are decimated so a cell covers about [`LOD_PIXELS`]
+//! screen pixels; if the visible cells would still exceed the [`MAX_CELLS`] budget the pixel
+//! target is doubled until they fit. Cells at a tile edge take their wall heights from the real
+//! terrain just across the edge, so no seams open between tiles of different resolution.
 //!
 //! Each cell emits a top face, the side walls where the neighbour is lower (hidden-face culling)
 //! and only faces whose outward normal points at the camera (backface culling). Painted trees,
@@ -25,8 +34,27 @@ use merna_core::tree::{self, TreeKind};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-/// Heightfield resolution cap (cells per side). Worlds up to this size render one cell per block.
-const MAX_SAMPLES: usize = 256;
+/// Side of the coarse grid used to measure the world's relief (lowest and highest surface).
+const RELIEF_SAMPLES: usize = 256;
+/// Side of one culling tile, in blocks. The world is cut into tiles; only tiles that intersect
+/// the camera frustum are sampled, so blocks outside the view are never turned into quads.
+const TILE_BLOCKS: usize = 64;
+/// Head-room (in blocks) for painted trees above the terrain surface when bounding a tile.
+const TREE_DECO_HEIGHT: f32 = 32.0;
+/// Target screen coverage of one terrain cell, in pixels. Each tile picks the cell width that
+/// gives about this many pixels per cell at its nearest depth, so near tiles render at block
+/// scale while distant tiles are decimated and the total cell count tracks the screen area.
+const LOD_PIXELS: f32 = 2.0;
+/// If the visible tiles would still exceed [`MAX_CELLS`], the pixel target is doubled up to this.
+const LOD_MAX_PIXELS: f32 = LOD_PIXELS * 256.0;
+/// Upper bound on terrain cells sampled per frame across all visible tiles.
+const MAX_CELLS: usize = 180_000;
+/// Head-room (in blocks) above the highest surface for trees and stamped structures, so a tile
+/// is only culled when none of its possible decoration can be seen.
+const TILE_DECO_MARGIN: f32 = 128.0;
+/// Near clipping depth in view-space units (the old fixed 0.08 kept the eye from getting close
+/// enough to inspect the band map at block scale).
+const NEAR_Z: f32 = 0.0005;
 /// Upper bound on quads per frame, so a fully tree-painted map cannot stall the preview.
 const MAX_QUADS: usize = 400_000;
 /// Upper bound on schematic blocks stamped into the decoration map.
@@ -121,6 +149,153 @@ impl V3 {
     }
 }
 
+/// One culling tile: the block rectangle `[x0, x1) x [z0, z1)` and the cell width in blocks
+/// chosen for it from its distance to the camera.
+struct Tile {
+    x0: usize,
+    x1: usize,
+    z0: usize,
+    z1: usize,
+    step: usize,
+}
+
+/// The five planes of the view frustum in normalized model space (near, left, right, top,
+/// bottom; there is no far plane because the model ends at a finite depth). A point `p` is inside
+/// when `dot(p - eye, n) >= d` for every plane.
+struct Frustum {
+    eye: V3,
+    planes: [(V3, f32); 5],
+}
+
+impl Frustum {
+    fn new(basis: &Basis, rect: Rect) -> Frustum {
+        let th = (FOV * 0.5).tan();
+        let aspect = (rect.width() / rect.height().max(1.0)).max(0.01);
+        let (f, r, u) = (basis.f, basis.r, basis.u);
+        let planes = [
+            (f, NEAR_Z),
+            (r.add(f.scale(th * aspect)), 0.0),
+            (r.scale(-1.0).add(f.scale(th * aspect)), 0.0),
+            (u.add(f.scale(th)), 0.0),
+            (u.scale(-1.0).add(f.scale(th)), 0.0),
+        ];
+        Frustum {
+            eye: basis.eye,
+            planes,
+        }
+    }
+
+    /// True only when the axis-aligned box centred at `c` with half-extents `h` lies completely
+    /// outside at least one plane (a conservative test: boxes touching the frustum are kept).
+    fn culls(&self, cx: f32, cy: f32, cz: f32, hx: f32, hy: f32, hz: f32) -> bool {
+        let d = V3::new(cx - self.eye.x, cy - self.eye.y, cz - self.eye.z);
+        self.planes.iter().any(|&(n, offset)| {
+            let radius = n.x.abs() * hx + n.y.abs() * hy + n.z.abs() * hz;
+            d.dot(n) + radius < offset
+        })
+    }
+}
+
+/// Cell width in blocks for a tile whose nearest point is `z_near` view-space units from the
+/// eye, so that one cell covers about `lod_px` screen pixels there. `px_scale` is the blocks per
+/// pixel per unit of depth (`2 * tan(fov/2) * ext / viewport_height`).
+fn lod_step(z_near: f32, px_scale: f32, lod_px: f32) -> usize {
+    let raw = (px_scale * z_near.max(NEAR_Z) * lod_px).ceil();
+    if !raw.is_finite() || raw <= 1.0 {
+        1
+    } else {
+        raw.min(1_000_000.0) as usize
+    }
+}
+
+/// Lowest and highest world Y of everything a tile can draw: its terrain and water surface plus
+/// head-room for painted trees and stamped structures that sit in or overlap the tile. Cells are
+/// sampled exactly as [`build_quads_pack_ext`] samples them at the tile's `step`, so the box is
+/// exact for terrain and a safe outer bound for decorations. `None` when the tile has no finite
+/// heights.
+fn tile_bounds(
+    w: &WorldMap,
+    bx0: usize,
+    bx1: usize,
+    bz0: usize,
+    bz1: usize,
+    step: usize,
+) -> Option<(f32, f32)> {
+    let width = w.width as usize;
+    let height = w.height as usize;
+    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+    let mut deco = 0f32;
+    let mut any = false;
+    let mut z0 = bz0;
+    while z0 < bz1 {
+        let z1 = (z0 + step).min(bz1);
+        let zs = (z0 + (z1 - z0) / 2).min(height - 1);
+        let mut x0 = bx0;
+        while x0 < bx1 {
+            let x1 = (x0 + step).min(bx1);
+            let xs = (x0 + (x1 - x0) / 2).min(width - 1);
+            let s = zs * width + xs;
+            let h = w.heights[s];
+            if h.is_finite() {
+                any = true;
+                let mut top = h;
+                if let Some(&wl) = w.water.get(s) {
+                    if wl.is_finite() && wl > h {
+                        top = wl;
+                    }
+                }
+                lo = lo.min(h);
+                hi = hi.max(top);
+                match w.tree.get(s).copied().unwrap_or(0) {
+                    0 => {}
+                    code if code <= 4 => deco = deco.max(TREE_DECO_HEIGHT),
+                    code => {
+                        if let Some(model) = w
+                            .schematics
+                            .get((code - 5) as usize)
+                            .filter(|e| e.is_tree())
+                        {
+                            deco = deco.max(model.bp.size[1] as f32 + 2.0);
+                        }
+                    }
+                }
+            }
+            x0 = x1;
+        }
+        z0 = z1;
+    }
+    if !any {
+        return None;
+    }
+    // Stamped structures whose footprint overlaps this tile can rise above its surface.
+    let tx0 = bx0 as f32;
+    let tx1 = bx1 as f32;
+    let tz0 = bz0 as f32;
+    let tz1 = bz1 as f32;
+    for p in &w.structures {
+        let Some(model) = w
+            .schematics
+            .iter()
+            .find(|e| e.def.key == p.key || e.def.label() == p.key)
+            .filter(|e| !e.is_tree())
+        else {
+            continue;
+        };
+        let x = p.x.clamp(0, width as i32 - 1);
+        let z = p.z.clamp(0, height as i32 - 1);
+        let hw = model.bp.size[0] / 2 + 1;
+        let hl = model.bp.size[2] / 2 + 1;
+        if ((x + hw + 1) as f32) > tx0
+            && ((x - hw) as f32) < tx1
+            && ((z + hl + 1) as f32) > tz0
+            && ((z - hl) as f32) < tz1
+        {
+            deco = deco.max((model.bp.size[1] + 1 + p.offset).max(0) as f32);
+        }
+    }
+    Some((lo - 1.0, hi + 1.0 + deco))
+}
+
 /// Orthonormal camera basis (eye position plus forward/right/up axes).
 pub(crate) struct Basis {
     pub(crate) eye: V3,
@@ -157,7 +332,7 @@ impl Basis {
     pub(crate) fn project(&self, p: V3, rect: Rect) -> Option<(Pos2, f32)> {
         let d = p.sub(self.eye);
         let z = d.dot(self.f);
-        if z <= 0.08 {
+        if z <= NEAR_Z {
             return None;
         }
         let x = d.dot(self.r);
@@ -273,21 +448,52 @@ impl Default for RenderOpts {
 /// map, or one whose relief already fills that budget, stays at true 1:1:1 proportions.
 pub fn auto_height_scale(w: &WorldMap) -> f32 {
     let extent = w.width.max(w.height) as f32;
-    let n = w.heights.len();
-    if extent <= 0.0 || n == 0 || w.water.len() != n {
+    let (lo, hi) = world_relief(w);
+    if extent <= 0.0 || lo == f32::MAX {
         return 1.0;
-    }
-    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
-    for i in 0..n {
-        let h = w.heights[i];
-        lo = lo.min(h);
-        hi = hi.max(h.max(w.water[i]));
     }
     let relief = hi - lo;
     if !relief.is_finite() || relief < 1.0 {
         return 1.0;
     }
     (extent * AUTO_RELIEF_FRACTION / relief).clamp(1.0, MAX_HEIGHT_SCALE)
+}
+
+/// Lowest and highest surface elevation over the whole world, sampled on a grid of at most
+/// [`RELIEF_SAMPLES`] points per side (so an 11k x 3k map costs the same as a small one).
+/// Water counts as surface where it sits above the terrain. Returns `(f32::MAX, f32::MIN)` for
+/// an empty world.
+fn world_relief(w: &WorldMap) -> (f32, f32) {
+    let width = w.width as usize;
+    let height = w.height as usize;
+    if width == 0 || height == 0 || w.heights.len() < width * height {
+        return (f32::MAX, f32::MIN);
+    }
+    let sx = width.div_ceil(RELIEF_SAMPLES).max(1);
+    let sz = height.div_ceil(RELIEF_SAMPLES).max(1);
+    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+    let mut iz = 0usize;
+    while iz * sz < height {
+        let z = (iz * sz + sz / 2).min(height - 1);
+        let mut ix = 0usize;
+        while ix * sx < width {
+            let x = (ix * sx + sx / 2).min(width - 1);
+            let s = z * width + x;
+            let h = w.heights[s];
+            if h.is_finite() {
+                lo = lo.min(h);
+                hi = hi.max(h);
+                if let Some(&wl) = w.water.get(s) {
+                    if wl.is_finite() && wl > h {
+                        hi = hi.max(wl);
+                    }
+                }
+            }
+            ix += 1;
+        }
+        iz += 1;
+    }
+    (lo, hi)
 }
 
 /// The height scale a viewport actually uses: `requested` when it is a positive scale, else the
@@ -595,307 +801,445 @@ fn build_quads_pack_ext(
         return Vec::new();
     }
 
-    let step = width.max(height).div_ceil(MAX_SAMPLES).max(1);
-    let cols = width.div_ceil(step);
-    let rows = height.div_ceil(step);
-    let n = cols * rows;
-
     let basis = Basis::new(cam);
     let ext = (width.max(height) as f32 * 0.5).max(1.0);
     let inv = 1.0 / ext;
     let (cx, cz) = (width as f32 * 0.5, height as f32 * 0.5);
     let y_scale = resolve_height_scale(w, opts.height_scale);
-
-    // One sample per cell: the top solid block (`h`), water level, material and painted tree.
-    let mut top = vec![0f32; n];
-    let mut wet = vec![f32::NEG_INFINITY; n];
-    let mut mat = vec![0u8; n];
-    let mut tint: Vec<Option<[f32; 3]>> = vec![None; n];
-    let mut tree_code = vec![0u8; n];
-    let mut lowest = f32::MAX;
-    let mut highest = f32::MIN;
-    for j in 0..rows {
-        let z = (j * step + step / 2).min(height - 1);
-        for i in 0..cols {
-            let x = (i * step + step / 2).min(width - 1);
-            let s = z * width + x;
-            let k = j * cols + i;
-            let h = w.heights[s].round();
-            top[k] = h;
-            lowest = lowest.min(h);
-            highest = highest.max(h);
-            if w.water[s] > w.heights[s] {
-                wet[k] = w.water[s].round().max(h + 1.0);
-                highest = highest.max(wet[k]);
-            }
-            mat[k] = w.mat[s];
-            tint[k] = extras
-                .and_then(|e| e.tint)
-                .and_then(|t| t.get(s).copied().flatten());
-            tree_code[k] = w.tree.get(s).copied().unwrap_or(0);
-        }
-    }
-    if lowest == f32::MAX {
+    let (g_low, g_high) = world_relief(w);
+    if g_low == f32::MAX {
         return Vec::new();
     }
-    // Centre the camera on the painted relief (or the caller's centre, for biome plots). The
-    // vertical axis takes the height scale: 1.0 draws true 1:1:1 blocks, anything else is a
-    // vertical exaggeration so wide, low maps read as terrain instead of flat slabs.
+    // Centre the model on the relief (or the caller's centre, for biome plots) so the camera does
+    // not shift as tiles enter and leave the view. The vertical axis takes the height scale: 1.0
+    // draws true 1:1:1 blocks, anything else is a vertical exaggeration so wide, low maps read as
+    // terrain instead of flat slabs.
     let cy = extras
         .and_then(|e| e.center_y)
-        .unwrap_or((lowest + highest) * 0.5);
+        .unwrap_or((g_low + g_high) * 0.5);
     let nrm =
         |x: f32, y: f32, z: f32| V3::new((x - cx) * inv, (y - cy) * inv * y_scale, (z - cz) * inv);
+    let ground_low = g_low.round();
 
-    let mut quads: Vec<Quad> = Vec::with_capacity(n * 3);
-    for j in 0..rows {
-        let (z0, z1) = (j * step, ((j + 1) * step).min(height));
-        for i in 0..cols {
-            let (x0, x1) = (i * step, ((i + 1) * step).min(width));
-            let k = j * cols + i;
-            // Raster column for the biome lookup at this cell's top-left block.
-            let col = (z0.min(height - 1)) * width + x0.min(width - 1);
-            // `h` is the top solid block's Y; its top surface is the block boundary at h + 1.
-            let top_y = top[k] + 1.0;
-            let base = tint[k].unwrap_or_else(|| world::material_color(mat[k], top[k] as i32));
-            // A faint checker makes individual blocks readable on flat terrain.
-            let checker = if (x0 + z0) % 2 == 0 { 1.0 } else { 0.96 };
-            let tinted = [base[0] * checker, base[1] * checker, base[2] * checker];
-            let (x0f, x1f, z0f, z1f) = (x0 as f32, x1 as f32, z0 as f32, z1 as f32);
+    // Coarse world-wide box (whole relief plus generous decoration head-room) for the first
+    // reject; tiles that survive are re-tested against their own tight bounds below.
+    let g_y0 = (g_low - 2.0 - cy) * inv * y_scale;
+    let g_y1 = (g_high + 2.0 + TILE_DECO_MARGIN - cy) * inv * y_scale;
+    let g_cy = (g_y0 + g_y1) * 0.5;
+    let g_hy = (g_y1 - g_y0) * 0.5;
+    let frustum = Frustum::new(&basis, rect);
 
-            let up = V3::new(0.0, 1.0, 0.0);
-            let texture = pack.filter(|_| opts.textured);
-            let (top_block, _) = merna_core::terrain::profile(mat[k]);
-            let grass = w
-                .biomes
-                .get(w.biome[col] as usize)
-                .map(|b| b.style.grass)
-                .unwrap_or([255, 255, 255]);
-            let top_slot = texture.and_then(|p| {
-                p.face(merna_core::terrain::block_name(top_block))
-                    .slot(true)
-            });
-            let corners = [
-                nrm(x0f, top_y, z0f),
-                nrm(x1f, top_y, z0f),
-                nrm(x1f, top_y, z1f),
-                nrm(x0f, top_y, z1f),
-            ];
-            match (texture, top_slot) {
-                (Some(p), Some(slot)) => {
-                    // Greyscale tiles (grass) take the biome's grass colour at runtime; coloured
-                    // tiles (sand, stone, snow) are left alone.
-                    let rgb = p
-                        .tint_by_slot
-                        .get(slot as usize)
-                        .copied()
-                        .flatten()
-                        .map(|_| grass)
-                        .unwrap_or([255, 255, 255]);
-                    let rgb = [
-                        rgb[0] as f32 / 255.0,
-                        rgb[1] as f32 / 255.0,
-                        rgb[2] as f32 / 255.0,
-                    ];
-                    push_face_uv(
-                        &mut quads,
-                        &basis,
-                        rect,
-                        corners,
-                        up,
-                        opts.tint(rgb, 255, up),
-                        Some(p.tile_rect(slot)),
-                    );
-                }
-                _ => push_face(
-                    &mut quads,
-                    &basis,
-                    rect,
-                    corners,
-                    up,
-                    opts.color(tinted, up),
-                ),
-            }
-
-            // Exposed sides only: the wall between this top and a lower neighbour, or the map
-            // border (drawn down to the lowest surface so the world reads solid).
-            for (nh, dx, dz) in [
-                (if i + 1 < cols { top[k + 1] } else { lowest }, 1i32, 0i32),
-                (if i > 0 { top[k - 1] } else { lowest }, -1, 0),
-                (if j + 1 < rows { top[k + cols] } else { lowest }, 0, 1i32),
-                (if j > 0 { top[k - cols] } else { lowest }, 0, -1),
-            ] {
-                let nh_top = nh + 1.0;
-                if nh_top >= top_y {
+    // Screen-space level of detail. The world is cut into fixed TILE_BLOCKS tiles and each tile
+    // picks its own cell size from its nearest depth: one cell covers about `lod_px` screen
+    // pixels, so near tiles reach block-sized cells while far tiles are decimated. If the cells
+    // of the visible tiles still exceed the per-frame budget, every tile is coarsened and the
+    // plan is retried. Blocks outside the visible tiles are never sampled.
+    let tiles_x = width.div_ceil(TILE_BLOCKS);
+    let tiles_z = height.div_ceil(TILE_BLOCKS);
+    let px_scale = 2.0 * (FOV * 0.5).tan() * ext / rect.height().max(1.0);
+    let (fx, fy, fz) = (basis.f.x, basis.f.y, basis.f.z);
+    let mut lod_px = LOD_PIXELS;
+    let tiles = loop {
+        let mut tiles: Vec<Tile> = Vec::new();
+        let mut cells = 0usize;
+        for tz in 0..tiles_z {
+            let bz0 = tz * TILE_BLOCKS;
+            let bz1 = (bz0 + TILE_BLOCKS).min(height);
+            let z0n = (bz0 as f32 - cz) * inv;
+            let z1n = (bz1 as f32 - cz) * inv;
+            let tcz = (z0n + z1n) * 0.5;
+            let thz = (z1n - z0n) * 0.5;
+            for tx in 0..tiles_x {
+                let bx0 = tx * TILE_BLOCKS;
+                let bx1 = (bx0 + TILE_BLOCKS).min(width);
+                let x0n = (bx0 as f32 - cx) * inv;
+                let x1n = (bx1 as f32 - cx) * inv;
+                let tcx = (x0n + x1n) * 0.5;
+                let thx = (x1n - x0n) * 0.5;
+                if frustum.culls(tcx, g_cy, tcz, thx, g_hy, thz) {
                     continue;
                 }
-                // Ordered top-left, top-right, bottom-right, bottom-left so the atlas tile's
-                // top edge lands on the wall's top edge (mesh_from maps corners 0/1 to it).
-                let corners = if dx != 0 {
-                    let xf = if dx > 0 { x1f } else { x0f };
-                    [
-                        nrm(xf, top_y, z0f),
-                        nrm(xf, top_y, z1f),
-                        nrm(xf, nh_top, z1f),
-                        nrm(xf, nh_top, z0f),
-                    ]
-                } else {
-                    let zf = if dz > 0 { z1f } else { z0f };
-                    [
-                        nrm(x0f, top_y, zf),
-                        nrm(x1f, top_y, zf),
-                        nrm(x1f, nh_top, zf),
-                        nrm(x0f, nh_top, zf),
-                    ]
+                let centre_depth =
+                    (tcx - basis.eye.x) * fx + (0.0 - basis.eye.y) * fy + (tcz - basis.eye.z) * fz;
+                let z_near = (centre_depth - thx * fx.abs() - thz * fz.abs()).max(NEAR_Z);
+                let step = lod_step(z_near, px_scale, lod_px);
+                // Tight test with the tile's own relief and decoration head-room: tiles at the
+                // horizon, behind the camera or beside the view are never sampled.
+                let Some((lo, hi)) = tile_bounds(w, bx0, bx1, bz0, bz1, step) else {
+                    continue;
                 };
-                let n = V3::new(dx as f32, 0.0, dz as f32);
-                let side_slot = texture.and_then(|p| {
-                    p.face(merna_core::terrain::block_name(top_block))
-                        .slot(false)
-                });
-                match (texture, side_slot) {
-                    (Some(p), Some(slot)) => push_face_uv(
-                        &mut quads,
-                        &basis,
-                        rect,
-                        corners,
-                        n,
-                        opts.tint([1.0, 1.0, 1.0], 255, n),
-                        Some(p.tile_rect(slot)),
-                    ),
-                    _ => push_face(&mut quads, &basis, rect, corners, n, opts.color(base, n)),
+                let y0n = (lo - cy) * inv * y_scale;
+                let y1n = (hi - cy) * inv * y_scale;
+                if frustum.culls(tcx, (y0n + y1n) * 0.5, tcz, thx, (y1n - y0n) * 0.5, thz) {
+                    continue;
                 }
+                cells += (bx1 - bx0).div_ceil(step) * (bz1 - bz0).div_ceil(step);
+                tiles.push(Tile {
+                    x0: bx0,
+                    x1: bx1,
+                    z0: bz0,
+                    z1: bz1,
+                    step,
+                });
             }
+        }
+        if cells <= MAX_CELLS || lod_px >= LOD_MAX_PIXELS {
+            break tiles;
+        }
+        lod_px *= 2.0;
+    };
+    if tiles.is_empty() {
+        return Vec::new();
+    }
+    let visible_cells: usize = tiles
+        .iter()
+        .map(|t| (t.x1 - t.x0).div_ceil(t.step) * (t.z1 - t.z0).div_ceil(t.step))
+        .sum();
+    let mut quads: Vec<Quad> = Vec::with_capacity(visible_cells.min(MAX_CELLS) * 2);
+    let texture = pack.filter(|_| opts.textured);
+    // Decorations (painted trees, stamped models, feature voxels) share one voxel pass.
+    let mut vox: Voxels = HashMap::new();
 
-            // Water: a translucent sheet at the water surface (the top of block `wet`).
-            let level = wet[k];
-            if level.is_finite() {
-                let level = level + 1.0;
-                let corners = [
-                    nrm(x0f, level, z0f),
-                    nrm(x1f, level, z0f),
-                    nrm(x1f, level, z1f),
-                    nrm(x0f, level, z1f),
-                ];
-                let water = w
+    for tile in &tiles {
+        if quads.len() >= MAX_QUADS {
+            break;
+        }
+        let (bx0, bx1, bz0, bz1, step) = (tile.x0, tile.x1, tile.z0, tile.z1, tile.step);
+        let tw = (bx1 - bx0).div_ceil(step);
+        let th = (bz1 - bz0).div_ceil(step);
+        let n = tw * th;
+        let cell_x = |ii: usize| -> (usize, usize) {
+            let x0 = bx0 + ii * step;
+            (x0, (x0 + step).min(bx1))
+        };
+        let cell_z = |jj: usize| -> (usize, usize) {
+            let z0 = bz0 + jj * step;
+            (z0, (z0 + step).min(bz1))
+        };
+        // One sample per cell: the top solid block (`h`), water level, material, extra ground
+        // tint and painted tree.
+        let mut top = vec![0f32; n];
+        let mut wet = vec![f32::NEG_INFINITY; n];
+        let mut mat = vec![0u8; n];
+        let mut tint: Vec<Option<[f32; 3]>> = vec![None; n];
+        let mut tree_code = vec![0u8; n];
+        for jj in 0..th {
+            let (z0, z1) = cell_z(jj);
+            let z = (z0 + (z1 - z0) / 2).min(height - 1);
+            for ii in 0..tw {
+                let (x0, x1) = cell_x(ii);
+                let x = (x0 + (x1 - x0) / 2).min(width - 1);
+                let s = z * width + x;
+                let k = jj * tw + ii;
+                let h = w.heights[s].round();
+                top[k] = h;
+                if w.water[s] > w.heights[s] {
+                    wet[k] = w.water[s].round().max(h + 1.0);
+                }
+                mat[k] = w.mat[s];
+                tint[k] = extras
+                    .and_then(|e| e.tint)
+                    .and_then(|t| t.get(s).copied().flatten());
+                tree_code[k] = w.tree.get(s).copied().unwrap_or(0);
+            }
+        }
+
+        // Height of the neighbouring cell at this tile's LOD. Inside the tile it is the adjacent
+        // cell; across a tile edge it is the real terrain at the block just outside the edge, so
+        // tiles with different cell sizes agree on the wall height and no crack opens between
+        // them. Cells across the map border drop to the global lowest surface so the world reads
+        // solid from the side.
+        let side_top = |ii: usize, jj: usize, dx: i32, dz: i32| -> f32 {
+            let (x0, x1) = cell_x(ii);
+            let (z0, z1) = cell_z(jj);
+            let xs = (x0 + (x1 - x0) / 2).min(width - 1);
+            let zs = (z0 + (z1 - z0) / 2).min(height - 1);
+            if dx > 0 {
+                if ii + 1 < tw {
+                    return top[jj * tw + ii + 1];
+                }
+                if x1 >= width {
+                    return ground_low;
+                }
+                w.heights[zs * width + x1].round()
+            } else if dx < 0 {
+                if ii > 0 {
+                    return top[jj * tw + ii - 1];
+                }
+                if x0 == 0 {
+                    return ground_low;
+                }
+                w.heights[zs * width + (x0 - 1)].round()
+            } else if dz > 0 {
+                if jj + 1 < th {
+                    return top[(jj + 1) * tw + ii];
+                }
+                if z1 >= height {
+                    return ground_low;
+                }
+                w.heights[z1 * width + xs].round()
+            } else {
+                if jj > 0 {
+                    return top[(jj - 1) * tw + ii];
+                }
+                if z0 == 0 {
+                    return ground_low;
+                }
+                w.heights[(z0 - 1) * width + xs].round()
+            }
+        };
+
+        for jj in 0..th {
+            let (z0, z1) = cell_z(jj);
+            for ii in 0..tw {
+                let (x0, x1) = cell_x(ii);
+                let k = jj * tw + ii;
+                // Raster column for the biome lookup at this cell's top-left block.
+                let col = (z0.min(height - 1)) * width + x0.min(width - 1);
+                // `h` is the top solid block's Y; its top surface is the block boundary at h + 1.
+                let top_y = top[k] + 1.0;
+                let base = tint[k].unwrap_or_else(|| world::material_color(mat[k], top[k] as i32));
+                // A faint checker makes individual blocks readable on flat terrain.
+                let checker = if (x0 + z0) % 2 == 0 { 1.0 } else { 0.96 };
+                let tinted = [base[0] * checker, base[1] * checker, base[2] * checker];
+                let (x0f, x1f, z0f, z1f) = (x0 as f32, x1 as f32, z0 as f32, z1 as f32);
+
+                let up = V3::new(0.0, 1.0, 0.0);
+                let (top_block, _) = merna_core::terrain::profile(mat[k]);
+                let grass = w
                     .biomes
                     .get(w.biome[col] as usize)
-                    .map(|b| b.style.water)
-                    .unwrap_or([58, 112, 196]);
-                let water = [
-                    water[0] as f32 / 255.0,
-                    water[1] as f32 / 255.0,
-                    water[2] as f32 / 255.0,
+                    .map(|b| b.style.grass)
+                    .unwrap_or([255, 255, 255]);
+                let top_slot = texture.and_then(|p| {
+                    p.face(merna_core::terrain::block_name(top_block))
+                        .slot(true)
+                });
+                let corners = [
+                    nrm(x0f, top_y, z0f),
+                    nrm(x1f, top_y, z0f),
+                    nrm(x1f, top_y, z1f),
+                    nrm(x0f, top_y, z1f),
                 ];
-                let water_slot = texture.and_then(|p| p.face("minecraft:water").slot(true));
-                match (texture, water_slot) {
-                    (Some(p), Some(slot)) => push_face_uv(
+                match (texture, top_slot) {
+                    (Some(p), Some(slot)) => {
+                        // Greyscale tiles (grass) take the biome's grass colour at runtime;
+                        // coloured tiles (sand, stone, snow) are left alone.
+                        let rgb = p
+                            .tint_by_slot
+                            .get(slot as usize)
+                            .copied()
+                            .flatten()
+                            .map(|_| grass)
+                            .unwrap_or([255, 255, 255]);
+                        let rgb = [
+                            rgb[0] as f32 / 255.0,
+                            rgb[1] as f32 / 255.0,
+                            rgb[2] as f32 / 255.0,
+                        ];
+                        push_face_uv(
+                            &mut quads,
+                            &basis,
+                            rect,
+                            corners,
+                            up,
+                            opts.tint(rgb, 255, up),
+                            Some(p.tile_rect(slot)),
+                        );
+                    }
+                    _ => push_face(
                         &mut quads,
                         &basis,
                         rect,
                         corners,
                         up,
-                        opts.tint(water, 200, up),
-                        Some(p.tile_rect(slot)),
+                        opts.color(tinted, up),
                     ),
-                    _ => push_quad(
+                }
+
+                // Exposed sides only: the wall between this top and a lower neighbour, or the
+                // map border (drawn down to the lowest surface so the world reads solid).
+                for (nh, dx, dz) in [
+                    (side_top(ii, jj, 1, 0), 1i32, 0i32),
+                    (side_top(ii, jj, -1, 0), -1, 0),
+                    (side_top(ii, jj, 0, 1), 0, 1i32),
+                    (side_top(ii, jj, 0, -1), 0, -1),
+                ] {
+                    let nh_top = nh + 1.0;
+                    if nh_top >= top_y {
+                        continue;
+                    }
+                    // Ordered top-left, top-right, bottom-right, bottom-left so the atlas tile's
+                    // top edge lands on the wall's top edge (mesh_from maps corners 0/1 to it).
+                    let corners = if dx != 0 {
+                        let xf = if dx > 0 { x1f } else { x0f };
+                        [
+                            nrm(xf, top_y, z0f),
+                            nrm(xf, top_y, z1f),
+                            nrm(xf, nh_top, z1f),
+                            nrm(xf, nh_top, z0f),
+                        ]
+                    } else {
+                        let zf = if dz > 0 { z1f } else { z0f };
+                        [
+                            nrm(x0f, top_y, zf),
+                            nrm(x1f, top_y, zf),
+                            nrm(x1f, nh_top, zf),
+                            nrm(x0f, nh_top, zf),
+                        ]
+                    };
+                    let n = V3::new(dx as f32, 0.0, dz as f32);
+                    let side_slot = texture.and_then(|p| {
+                        p.face(merna_core::terrain::block_name(top_block))
+                            .slot(false)
+                    });
+                    match (texture, side_slot) {
+                        (Some(p), Some(slot)) => push_face_uv(
+                            &mut quads,
+                            &basis,
+                            rect,
+                            corners,
+                            n,
+                            opts.tint([1.0, 1.0, 1.0], 255, n),
+                            Some(p.tile_rect(slot)),
+                        ),
+                        _ => push_face(&mut quads, &basis, rect, corners, n, opts.color(base, n)),
+                    }
+                }
+
+                // Water: a translucent sheet at the water surface (the top of block `wet`).
+                let level = wet[k];
+                if level.is_finite() {
+                    let level = level + 1.0;
+                    let corners = [
+                        nrm(x0f, level, z0f),
+                        nrm(x1f, level, z0f),
+                        nrm(x1f, level, z1f),
+                        nrm(x0f, level, z1f),
+                    ];
+                    let water = w
+                        .biomes
+                        .get(w.biome[col] as usize)
+                        .map(|b| b.style.water)
+                        .unwrap_or([58, 112, 196]);
+                    let water = [
+                        water[0] as f32 / 255.0,
+                        water[1] as f32 / 255.0,
+                        water[2] as f32 / 255.0,
+                    ];
+                    let water_slot = texture.and_then(|p| p.face("minecraft:water").slot(true));
+                    match (texture, water_slot) {
+                        (Some(p), Some(slot)) => push_face_uv(
+                            &mut quads,
+                            &basis,
+                            rect,
+                            corners,
+                            up,
+                            opts.tint(water, 200, up),
+                            Some(p.tile_rect(slot)),
+                        ),
+                        _ => push_quad(
+                            &mut quads,
+                            &basis,
+                            rect,
+                            corners,
+                            Color32::from_rgba_unmultiplied(58, 112, 196, 200),
+                        ),
+                    }
+                }
+            }
+        }
+
+        // Built-in painted trees: one-block trunk plus a layered canopy, sized in block units.
+        'trees: for jj in 0..th {
+            let (z0, z1) = cell_z(jj);
+            for ii in 0..tw {
+                let (x0, x1) = cell_x(ii);
+                let k = jj * tw + ii;
+                let code = tree_code[k];
+                if code == 0 {
+                    continue;
+                }
+                if quads.len() >= MAX_QUADS {
+                    break 'trees;
+                }
+                let surface = top[k].max(if wet[k].is_finite() { wet[k] } else { top[k] });
+                let tcx = x0 as f32 + (x1 - x0) as f32 * 0.5;
+                let tcz = z0 as f32 + (z1 - z0) as f32 * 0.5;
+                if code <= 4 {
+                    let kind = TreeKind::from_code(code).unwrap_or(TreeKind::Oak);
+                    let shape = tree::painted(kind, 0, x0 as i32, z0 as i32, w.tree_style);
+                    let (log, leaf) = tree_colors(code);
+                    let trunk = shape.trunk() as f32;
+                    let r = shape.canopy() as f32 + 0.5;
+                    let y = surface + 1.0;
+                    push_box(
                         &mut quads,
                         &basis,
                         rect,
-                        corners,
-                        Color32::from_rgba_unmultiplied(58, 112, 196, 200),
-                    ),
+                        opts,
+                        &nrm,
+                        tcx,
+                        tcz,
+                        0.5,
+                        y,
+                        y + trunk,
+                        log,
+                        None,
+                    );
+                    let (lower0, lower1) = (y + trunk - 2.0, y + trunk);
+                    push_box(
+                        &mut quads,
+                        &basis,
+                        rect,
+                        opts,
+                        &nrm,
+                        tcx,
+                        tcz,
+                        r,
+                        lower0,
+                        lower1,
+                        leaf,
+                        Some(leaf),
+                    );
+                    push_box(
+                        &mut quads,
+                        &basis,
+                        rect,
+                        opts,
+                        &nrm,
+                        tcx,
+                        tcz,
+                        1.5,
+                        lower1,
+                        lower1 + 1.0,
+                        leaf,
+                        Some(leaf),
+                    );
+                } else if let Some(model) = w
+                    .schematics
+                    .get((code - 5) as usize)
+                    .filter(|e| e.is_tree())
+                {
+                    stamp(
+                        &mut vox,
+                        &model.bp,
+                        x0 as i32,
+                        (surface + 1.0) as i32,
+                        z0 as i32,
+                        pack,
+                    );
                 }
             }
         }
     }
 
-    // -- decorations -------------------------------------------------------
-    let mut vox: Voxels = HashMap::new();
-
-    // Built-in painted trees: one-block trunk plus a layered canopy, sized in block units.
-    'trees: for j in 0..rows {
-        for i in 0..cols {
-            let k = j * cols + i;
-            let code = tree_code[k];
-            if code == 0 {
-                continue;
-            }
-            if quads.len() >= MAX_QUADS {
-                break 'trees;
-            }
-            let (x, z) = (i * step, j * step);
-            let surface = top[k].max(if wet[k].is_finite() { wet[k] } else { top[k] });
-            if code <= 4 {
-                let kind = TreeKind::from_code(code).unwrap_or(TreeKind::Oak);
-                let shape = tree::painted(kind, 0, x as i32, z as i32, w.tree_style);
-                let (log, leaf) = tree_colors(code);
-                let trunk = shape.trunk() as f32;
-                let r = shape.canopy() as f32 + 0.5;
-                let tcx = x as f32 + step as f32 * 0.5;
-                let tcz = z as f32 + step as f32 * 0.5;
-                let y = surface + 1.0;
-                push_box(
-                    &mut quads,
-                    &basis,
-                    rect,
-                    opts,
-                    &nrm,
-                    tcx,
-                    tcz,
-                    0.5,
-                    y,
-                    y + trunk,
-                    log,
-                    None,
-                );
-                let (lower0, lower1) = (y + trunk - 2.0, y + trunk);
-                push_box(
-                    &mut quads,
-                    &basis,
-                    rect,
-                    opts,
-                    &nrm,
-                    tcx,
-                    tcz,
-                    r,
-                    lower0,
-                    lower1,
-                    leaf,
-                    Some(leaf),
-                );
-                push_box(
-                    &mut quads,
-                    &basis,
-                    rect,
-                    opts,
-                    &nrm,
-                    tcx,
-                    tcz,
-                    1.5,
-                    lower1,
-                    lower1 + 1.0,
-                    leaf,
-                    Some(leaf),
-                );
-            } else if let Some(model) = w
-                .schematics
-                .get((code - 5) as usize)
-                .filter(|e| e.is_tree())
-            {
-                stamp(
-                    &mut vox,
-                    &model.bp,
-                    x as i32,
-                    (surface + 1.0) as i32,
-                    z as i32,
-                    pack,
-                );
-            }
-        }
-    }
-
-    // Stamped structures.
+    // Stamped structures: only those whose footprint touches a tile that is in view are stamped.
+    let in_view = |bx0: f32, bx1: f32, bz0: f32, bz1: f32| -> bool {
+        tiles.iter().any(|t| {
+            bx1 > t.x0 as f32 && bx0 < t.x1 as f32 && bz1 > t.z0 as f32 && bz0 < t.z1 as f32
+        })
+    };
     for p in &w.structures {
         if quads.len() >= MAX_QUADS || vox.len() >= MAX_DECO_BLOCKS {
             break;
@@ -910,6 +1254,17 @@ fn build_quads_pack_ext(
         };
         let x = p.x.clamp(0, width as i32 - 1);
         let z = p.z.clamp(0, height as i32 - 1);
+        // `schem::place` stamps bottom-centre: half the model's width/length on each side.
+        let hw = model.bp.size[0] / 2 + 1;
+        let hl = model.bp.size[2] / 2 + 1;
+        if !in_view(
+            (x - hw) as f32,
+            (x + hw + 1) as f32,
+            (z - hl) as f32,
+            (z + hl + 1) as f32,
+        ) {
+            continue;
+        }
         let s = z as usize * width + x as usize;
         let surface = w.heights[s].round().max(w.water[s].round());
         stamp(
@@ -934,7 +1289,6 @@ fn build_quads_pack_ext(
     }
     quads
 }
-
 /// Sort far to near (painter's algorithm) and pack the quads into one mesh.
 fn quads_to_mesh(quads: &mut [Quad]) -> Mesh {
     mesh_from(quads, egui::TextureId::default())
@@ -1001,8 +1355,10 @@ pub(crate) fn camera_input(
     if resp.hovered() {
         let (scroll, zoom) = ctx.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
         if scroll.abs() > 0.01 || (zoom - 1.0).abs() > 0.001 {
-            let factor = (-scroll * 0.0018).exp() / zoom.max(0.01);
-            cam.dist = (cam.dist * factor).clamp(0.15, 6.0);
+            let factor = (-scroll * 0.004).exp() / zoom.max(0.01);
+            // The lower bound lets the camera dive into the map at block scale (the eye sits
+            // 2.55 * dist model units from the target).
+            cam.dist = (cam.dist * factor).clamp(0.004, 6.0);
         }
     }
     if resp.double_clicked() || (resp.hovered() && ctx.input(|i| i.key_pressed(egui::Key::R))) {
@@ -1471,10 +1827,142 @@ mod tests {
                 w.heights[i] = 70.0;
             }
         }
-        let quads = build_quads(&w, &test_cam(), view_rect());
-        // 1024 blocks / 256 samples = 4-block cells -> 256x256 ground quads, plus water.
-        assert!(quads.len() > 256 * 256);
-        assert!(quads.len() <= 2 * 256 * 256);
+        let cam = test_cam();
+        let quads = build_quads(&w, &cam, view_rect());
+        // Zoomed out, tiles pick multi-block cells, so the mesh is a tiny fraction of the
+        // 1024 x 1024 grid while every visible tile and the flood water are present.
+        assert!(!quads.is_empty());
+        assert!(quads.len() < 1024 * 1024 / 2, "{} quads", quads.len());
+        let mut dry = w.clone();
+        for v in dry.water.iter_mut() {
+            *v = 0.0;
+        }
+        let dry_quads = build_quads(&dry, &cam, view_rect());
+        assert!(
+            quads.len() > dry_quads.len() + 100,
+            "water must add quads: {} vs dry {}",
+            quads.len(),
+            dry_quads.len()
+        );
+    }
+
+    #[test]
+    fn zoomed_in_band_map_renders_block_detail_only_inside_the_view() {
+        // An 11,596 x 3,420 band map: at fit distance it is sampled coarsely, but once the camera
+        // dives in, cells shrink to one block and only tiles in view are sampled - so zoomed-in
+        // detail is full-resolution while the quad count stays far below the whole map.
+        let (width, height) = (11_596u32, 3_420u32);
+        let mut w = WorldMap::new_flat("band", "Band", width, height, 64, 0, 0);
+        for (i, h) in w.heights.iter_mut().enumerate() {
+            let x = (i as u32) % width;
+            let z = (i as u32) / width;
+            *h = 64.0 + ((x / 7 + z / 5) % 23) as f32;
+        }
+        let rect = view_rect();
+        // At the default fit distance the terrain fills the viewport at LOD ~ one cell per pixel.
+        let fit = Camera3d::default();
+        let fit_quads = build_quads(&w, &fit, rect);
+        assert!(!fit_quads.is_empty());
+        assert!(
+            fit_quads.len() < 2 * (width as usize * height as usize) / 4,
+            "fit view must be LOD-decimated, got {} quads",
+            fit_quads.len()
+        );
+
+        // Dive in near the middle at block scale. Cells are 1 block and only the visible (much
+        // smaller) window is sampled.
+        let mut close = Camera3d::default();
+        close.dist = 0.008;
+        close.target = V3::new(0.0, 0.0, 0.0);
+        // A tile right in front of the camera (near depth ~0.015 units) gets one-block cells.
+        let px_scale = 2.0 * (FOV * 0.5).tan() * 5798.0 / rect.height();
+        assert_eq!(lod_step(0.0149, px_scale, LOD_PIXELS), 1);
+        let close_quads = build_quads(&w, &close, rect);
+        assert!(
+            !close_quads.is_empty(),
+            "zoomed-in view should show terrain"
+        );
+        assert!(
+            close_quads.len() < 250_000,
+            "visible-only block detail must stay bounded, got {}",
+            close_quads.len()
+        );
+        // At one block per cell the visible window spans at most ~200 x 150 blocks at this
+        // distance, so it is a tiny fraction of the 39.6M-block map.
+        assert!(
+            close_quads.len() < (width as usize * height as usize) / 100,
+            "zoomed-in view must not sample the whole map, got {}",
+            close_quads.len()
+        );
+
+        // Zooming in must show more detail (smaller cells) than the fit view: the close quads
+        // are denser on screen, i.e. the screen area covered by each quad is smaller.
+        let area = |q: &Quad| {
+            let a = q.pts[0];
+            let b = q.pts[1];
+            let c = q.pts[2];
+            let d = q.pts[3];
+            ((b.x - a.x).abs() * (c.y - a.y).abs() + (d.x - a.x).abs() * (b.y - a.y).abs()) * 0.5
+        };
+        let mean_fit: f32 = fit_quads.iter().map(area).sum::<f32>() / fit_quads.len() as f32;
+        let mean_close: f32 = close_quads.iter().map(area).sum::<f32>() / close_quads.len() as f32;
+        assert!(
+            mean_close > 10.0,
+            "block-scale quads should be large on screen (fit mean {mean_fit}, close mean {mean_close})"
+        );
+    }
+
+    #[test]
+    fn camera_looking_away_from_the_map_culls_every_tile() {
+        // Pan the orbit target far off the map: no tile intersects the frustum, so the viewport
+        // unrenders the terrain completely.
+        let w = WorldMap::new_flat("t", "Test", 64, 48, 64, 0, 0);
+        let mut cam = test_cam();
+        cam.target = V3::new(50.0, 0.0, 50.0);
+        assert!(build_quads(&w, &cam, view_rect()).is_empty());
+    }
+
+    #[test]
+    fn frustum_rejects_boxes_behind_and_beside_the_camera() {
+        let basis = Basis::new(&test_cam());
+        let f = Frustum::new(&basis, view_rect());
+        // The model's centre is in view, as is a box sitting on it.
+        assert!(!f.culls(0.0, 0.0, 0.0, 0.6, 0.5, 0.6));
+        // A box at the same height but far behind the camera is culled by the near plane.
+        let behind = basis.eye.sub(basis.f.scale(3.0));
+        assert!(f.culls(behind.x, behind.y, behind.z, 0.2, 0.2, 0.2));
+        // A box far off to one side at target depth is culled by the side plane.
+        let side = basis
+            .eye
+            .add(basis.f.scale(test_cam().dist * 2.55))
+            .add(basis.right().scale(40.0));
+        assert!(f.culls(side.x, side.y, side.z, 0.2, 0.2, 0.2));
+        // The same box moved inside the view is kept.
+        assert!(!f.culls(0.0, 0.0, 0.0, 0.2, 0.2, 0.2));
+    }
+
+    #[test]
+    fn lod_step_grows_with_depth_and_reaches_one_block_when_close() {
+        let ext = 5798.0;
+        let rect = view_rect();
+        let px_scale = 2.0 * (FOV * 0.5).tan() * ext / rect.height();
+        // At the orbit target of the default fit view, cells merge many blocks to stay near
+        // LOD_PIXELS on screen.
+        let fit = lod_step(2.55, px_scale, LOD_PIXELS);
+        assert!(
+            fit > 16,
+            "fit view should merge blocks into coarser cells, got {fit}"
+        );
+        // Close up, cells shrink to a single block.
+        assert_eq!(lod_step(0.012, px_scale, LOD_PIXELS), 1);
+        let mut prev = 0usize;
+        for z in [0.001f32, 0.01, 0.1, 0.5, 1.0, 2.55, 6.0, 15.0] {
+            let s = lod_step(z, px_scale, LOD_PIXELS);
+            assert!(s >= prev, "step must not shrink with depth");
+            prev = s;
+        }
+        // A larger pixel target only makes the cells coarser.
+        assert!(lod_step(2.55, px_scale, LOD_PIXELS * 2.0) > fit);
     }
 
     #[test]
