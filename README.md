@@ -125,6 +125,9 @@ each one has `--help`.
   (oak, birch, spruce, mixed or imported models) and stamped structures on a zoomable 2D map with a
   live 3D orbit view.
 - Brushes, an eraser, undo/redo, and a pixel-aligned 2D viewport that stays crisp when zoomed in.
+- Global operations on a top bar: resize the canvas, cut/crop by rectangle or chunk, smooth,
+  sharpen, terrace, noise, erode, resample, and non-destructive layers (hide, opacity, reorder,
+  merge) like an image editor's layer stack.
 - Imported models: `.schem`, `.nbt`, `.schematic` and `.litematic` files painted as trees, stamped
   as structures, or wired into biomes as baked features (patches, models, trees).
 
@@ -218,6 +221,19 @@ World or Biome editor) and the logo or **>>** brings it back:
   or a mix, with a density slider, a bottom/top Y range and an optional lava level. Carving keeps
   the top two blocks of every column solid, so heightmaps, trees and structures stay valid, and it
   is off by default, so an untouched scene still exports exactly the same bytes as before.
+  A **top bar** above the viewport collects the global operations: **Resize…** (grow or shrink the
+  canvas, with the old map placed at an offset and the new area stretched, tiled or filled with a
+  chosen height, material and biome), **Cut / Crop…** (remove a rectangle or whole 16 × 16 chunks —
+  close the gap, fill it flat, or crop the map down to the selection), **Smooth…** and the
+  **Global ops** menu (smooth, sharpen, terrace, noise, erode, and **Resample map…** to scale the
+  whole map up or down — bilinear heights, nearest materials), and the **Layers** toggle with a
+  **Layer actions** menu. Every operation is a single undo step and moves painted layers along.
+  **Layers** work like an image editor's: brush strokes for height, water, material and biome go
+  into the active layer instead of the map, layers composite live in both viewports, and each can
+  be renamed, hidden, faded with an opacity slider, reordered, duplicated, cleared, merged down or
+  merged into the map — all without touching the base terrain. Saving or exporting bakes the
+  layers into the scene, so the scene on disk (and a plain `merna` export of it) is always
+  self-contained.
 * **Model review** — a rotatable, textured 3D view of an imported structure or tree, using your
   installed vanilla Minecraft textures automatically or a resource pack you load. Non-cube blocks
   (lanterns, chains, plants, carpets, slabs, stairs, walls, trapdoors, azalea, leaves) render as

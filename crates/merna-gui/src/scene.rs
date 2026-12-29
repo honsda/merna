@@ -110,7 +110,13 @@ pub fn build_preview(dir: &Path, hoff: i32) -> Result<Preview, String> {
     if w == 0 || h == 0 {
         return Err("empty map".into());
     }
-    if rw.width() != w || rw.height() != h || rm.width() != w || rm.height() != h || rb.width() != w || rb.height() != h {
+    if rw.width() != w
+        || rw.height() != h
+        || rm.width() != w
+        || rm.height() != h
+        || rb.width() != w
+        || rb.height() != h
+    {
         return Err("maps are not all the same size".into());
     }
 

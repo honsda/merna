@@ -9,6 +9,7 @@
 use crate::biomepreview::{BiomePreview, StructurePreview};
 use crate::brush::{self, Builtin, Mask};
 use crate::icons;
+use crate::ops::{self, FillMode, GlobalOp, LayerPaint, LayerStack, ResizeSpec};
 use crate::pixel::PixelEditor;
 use crate::view3d::Camera3d;
 use crate::world::{self, WorldMap};
@@ -116,14 +117,20 @@ pub enum WaterMode {
     Dry,
 }
 
-/// Undo snapshot of the four editable rasters.
+/// Undo snapshot of the editable rasters, the map size, the layer stack and the base map.
 struct Snapshot {
+    width: u32,
+    height: u32,
     heights: Vec<f32>,
     water: Vec<f32>,
     mat: Vec<u8>,
     biome: Vec<u8>,
     tree: Vec<u8>,
     structures: Vec<StructureDef>,
+    layers: Option<Box<LayerStack>>,
+    /// The un-layered base map when it differs from the displayed `world` (i.e. layers are
+    /// shown); `None` means `world` is itself the base.
+    base: Option<Box<WorldMap>>,
 }
 
 struct StrokeState {
@@ -220,6 +227,129 @@ pub struct Editor {
     pack_gen: u64,
     /// The vanilla pack was loaded automatically (failures stay quiet).
     auto_vanilla: bool,
+
+    /// The layer stack being edited (independent of `world.layers`, which only carries it
+    /// through world transforms).
+    pub layers: LayerStack,
+    /// The un-layered base map while layers are shown; `world` is the composite then.
+    base: Option<Box<WorldMap>>,
+    /// Bumped on every layer change so the viewports refresh their composite caches.
+    layer_rev: u64,
+    /// Layer that was selected when the current layer stroke began, with its state before it.
+    stroke_layer: Option<(usize, ops::Layer)>,
+    /// Whether the layers panel is open.
+    pub show_layers: bool,
+    /// Modal dialog state for the top-bar global operations.
+    dlg_resize: Option<ResizeDialog>,
+    dlg_cut: Option<CutDialog>,
+    dlg_smooth: Option<SmoothDialog>,
+    dlg_scale: Option<ScaleDialog>,
+    /// Offset (X, Z) used by the open resize dialog: where the old map's top-left lands.
+    dlg_offset: (i32, i32),
+    /// Fill material (terrain code) and biome (index) picked in the resize dialog.
+    dlg_fill_material: u8,
+    dlg_fill_biome: u8,
+    /// Layer whose opacity slider is being dragged (so the composite rebuilds once per gesture
+    /// instead of on every frame).
+    opacity_drag: Option<usize>,
+}
+
+/// Global resize dialog: target size and how new columns are filled.
+pub struct ResizeDialog {
+    width: u32,
+    height: u32,
+    fill: ops::FillMode,
+    fill_height: i32,
+    error: Option<String>,
+}
+
+/// Cut / crop dialog: rectangle, chunk snapping and what happens to the removed area.
+pub struct CutDialog {
+    x0: u32,
+    z0: u32,
+    x1: u32,
+    z1: u32,
+    mode: ops::CutMode,
+    chunk: bool,
+    fill_height: i32,
+    error: Option<String>,
+}
+
+/// Smooth / global operation dialog.
+pub struct SmoothDialog {
+    op: GlobalOp,
+    amount: f32,
+    seed: u32,
+    error: Option<String>,
+}
+
+/// Smooth map scale dialog.
+pub struct ScaleDialog {
+    width: u32,
+    height: u32,
+    error: Option<String>,
+}
+
+impl ResizeDialog {
+    fn new(ed: &Editor) -> ResizeDialog {
+        ResizeDialog {
+            width: ed.world.width,
+            height: ed.world.height,
+            fill: FillMode::Clamp,
+            fill_height: ed.world.heights.first().copied().unwrap_or(0.0).round() as i32,
+            error: None,
+        }
+    }
+}
+
+impl CutDialog {
+    fn new(ed: &Editor) -> CutDialog {
+        let (w, h) = (ed.world.width, ed.world.height);
+        let cw = (w / 4).max(16).min(w);
+        let ch = (h / 4).max(16).min(h);
+        let r = ops::Rect::centered(w, h, cw, ch);
+        CutDialog {
+            x0: r.x0,
+            z0: r.z0,
+            x1: r.x1,
+            z1: r.z1,
+            mode: ops::CutMode::Crop,
+            chunk: false,
+            fill_height: ed.world.heights.first().copied().unwrap_or(0.0).round() as i32,
+            error: None,
+        }
+    }
+}
+
+impl SmoothDialog {
+    fn new() -> SmoothDialog {
+        SmoothDialog {
+            op: GlobalOp::Smooth,
+            amount: 2.0,
+            seed: 1,
+            error: None,
+        }
+    }
+
+    fn default_amount(op: GlobalOp) -> f32 {
+        match op {
+            GlobalOp::Smooth => 2.0,
+            GlobalOp::Sharpen => 0.6,
+            GlobalOp::Terrace => 8.0,
+            GlobalOp::Noise => 3.0,
+            GlobalOp::Erode => 1.0,
+        }
+    }
+}
+
+impl ScaleDialog {
+    fn new(ed: &Editor) -> ScaleDialog {
+        ScaleDialog {
+            width: ed.world.width,
+            height: ed.world.height,
+            error: None,
+        }
+    }
 }
 
 impl Editor {
@@ -252,8 +382,12 @@ impl Editor {
         let center = egui::vec2(w_half(w.width), w_half(w.height));
         let brushes = brush::load_dirs(&brush_dirs(saved_dir.as_deref()));
         let structure_sel = w.schematics.iter().position(|e| !e.is_tree());
+        let mut layers = w.layers.as_deref().cloned().unwrap_or_default();
+        layers.repair();
+        let mut world = w;
+        world.layers = None;
         let mut ed = Editor {
-            world: w,
+            world,
             saved_dir,
             dirty: false,
             undo: Vec::new(),
@@ -307,6 +441,19 @@ impl Editor {
             atlas_gen: 0,
             pack_gen: 0,
             auto_vanilla: false,
+            layers,
+            base: None,
+            layer_rev: 0,
+            stroke_layer: None,
+            show_layers: true,
+            dlg_resize: None,
+            dlg_cut: None,
+            dlg_smooth: None,
+            dlg_scale: None,
+            dlg_offset: (0, 0),
+            dlg_fill_material: 0,
+            dlg_fill_biome: 0,
+            opacity_drag: None,
         };
         // Try the user's installed Minecraft textures quietly; a missing install just leaves the
         // flat colours (the side panel still offers Pack zip/folder and Use vanilla).
@@ -318,6 +465,56 @@ impl Editor {
     /// Mark the world as changed: stale scene, stale 2D preview and stale 3D feature cache.
     fn mark_dirty(&mut self) {
         self.dirty = true;
+        self.preview_dirty = true;
+        self.feature_rev = self.feature_rev.wrapping_add(1);
+    }
+
+    /// True while layers are being shown: the visible map is the composite and `base` holds the
+    /// un-layered rasters.
+    pub fn layers_shown(&self) -> bool {
+        self.base.is_some()
+    }
+
+    /// True while one of the global-operation dialogs is open (blocks canvas painting/undo keys).
+    pub fn ops_dialog_open(&self) -> bool {
+        self.dlg_resize.is_some()
+            || self.dlg_cut.is_some()
+            || self.dlg_smooth.is_some()
+            || self.dlg_scale.is_some()
+    }
+
+    /// The un-layered map when layers are hidden, otherwise the shown map itself.
+    #[cfg(test)]
+    fn base_world(&self) -> &WorldMap {
+        self.base.as_deref().unwrap_or(&self.world)
+    }
+
+    /// Rebuild the shown `world` from the base map and the layer stack. With no content left the
+    /// base map is restored as-is so layers stay free.
+    pub fn refresh_layers(&mut self) {
+        self.layer_rev = self.layer_rev.wrapping_add(1);
+        if self.layers.is_empty() {
+            self.world.layers = None;
+            if let Some(base) = self.base.take() {
+                self.world = *base;
+            }
+            self.preview_dirty = true;
+            self.feature_rev = self.feature_rev.wrapping_add(1);
+            return;
+        }
+        if self.base.is_none() {
+            let mut base = self.world.clone();
+            base.layers = None;
+            self.base = Some(Box::new(base));
+        }
+        let comp = self.layers.composite(self.base.as_deref().unwrap());
+        if comp.any {
+            self.world = comp.world;
+        } else {
+            self.world = self.base.as_deref().unwrap().clone();
+        }
+        // Carry the stack into the world so resize/crop transforms move it along.
+        self.world.layers = Some(Box::new(self.layers.clone()));
         self.preview_dirty = true;
         self.feature_rev = self.feature_rev.wrapping_add(1);
     }
@@ -498,22 +695,45 @@ impl Editor {
 
     fn snapshot(&self) -> Snapshot {
         Snapshot {
+            width: self.world.width,
+            height: self.world.height,
             heights: self.world.heights.clone(),
             water: self.world.water.clone(),
             mat: self.world.mat.clone(),
             biome: self.world.biome.clone(),
             tree: self.world.tree.clone(),
             structures: self.world.structures.clone(),
+            layers: Some(Box::new(self.layers.clone())),
+            base: self.base.clone(),
         }
     }
 
     fn restore(&mut self, s: Snapshot) {
+        let resized = s.width != self.world.width || s.height != self.world.height;
+        self.world.width = s.width;
+        self.world.height = s.height;
         self.world.heights = s.heights;
         self.world.water = s.water;
         self.world.mat = s.mat;
         self.world.biome = s.biome;
         self.world.tree = s.tree;
         self.world.structures = s.structures;
+        if resized {
+            self.needs_fit = true;
+        }
+        self.base = s.base;
+        if let Some(l) = s.layers {
+            self.layers = *l;
+        } else {
+            self.layers = LayerStack::new();
+        }
+        // Keep the world's carried stack in step with the restored one.
+        self.world.layers = if self.layers.is_empty() {
+            None
+        } else {
+            Some(Box::new(self.layers.clone()))
+        };
+        self.layer_rev = self.layer_rev.wrapping_add(1);
         self.mark_dirty();
     }
 
@@ -534,6 +754,9 @@ impl Editor {
         let cur = self.snapshot();
         self.redo.push(cur);
         self.restore(s);
+        // The restored snapshot carries the whole layer stack, so drop the visual stack's own
+        // history (which referred to the undone stack).
+        self.layers.clear_history();
         self.status = Some(("Undone.".into(), false));
         true
     }
@@ -545,6 +768,7 @@ impl Editor {
         let cur = self.snapshot();
         self.undo.push(cur);
         self.restore(s);
+        self.layers.clear_history();
         self.status = Some(("Redone.".into(), false));
         true
     }
@@ -585,8 +809,14 @@ impl Editor {
                 .map(|m| (m.width, m.height, m.alpha.clone())),
             _ => None,
         };
-        let w = &mut self.world;
-        let (ww, wh) = (w.width as i32, w.height as i32);
+        // When layers are shown, brush dabs paint into the active layer on top of the base and
+        // the previous layers; the full stack is then recomposed on the affected columns only.
+        let layer_no = if self.base.is_some() && !self.layers.is_empty() {
+            Some(self.layers.active.min(self.layers.len() - 1))
+        } else {
+            None
+        };
+        let (ww, wh) = (self.world.width as i32, self.world.height as i32);
         if ww == 0 || wh == 0 {
             return;
         }
@@ -597,6 +827,30 @@ impl Editor {
         if x0 > x1 || z0 > z1 {
             return;
         }
+        // The active layer is edited on top of the base and the layers below it; a hidden or
+        // fully transparent active layer is still edited down to the bottom-most visible layer.
+        let base_ref: &WorldMap = self.base.as_deref().unwrap_or(&self.world);
+        let mut scratch = if let Some(upto) = layer_no {
+            let mut w = base_ref.clone();
+            let mut below_i = upto;
+            while below_i > 0 {
+                below_i -= 1;
+                if self.layers.is_visible(below_i) {
+                    break;
+                }
+            }
+            let below = self.layers.composite_up_to(base_ref, below_i);
+            if below.any {
+                w = below.world;
+            }
+            Some(w)
+        } else {
+            None
+        };
+        let w: &mut WorldMap = match scratch.as_mut() {
+            Some(w) => w,
+            None => &mut self.world,
+        };
         let min_y = w.min_y() as f32;
         let max_y = w.max_y() as f32;
         let r2 = r * r;
@@ -778,6 +1032,69 @@ impl Editor {
             // Structures are placed once per click (see `stroke_to`), not painted per dab.
             Tool::Structure => {}
         }
+        if let (Some(li), Some(base), Some(scratch)) =
+            (layer_no, self.base.as_deref(), scratch.as_ref())
+        {
+            let kind = match tool {
+                Tool::Height => Some(LayerPaint::Height),
+                Tool::Water => Some(LayerPaint::Water),
+                Tool::Material => Some(LayerPaint::Material),
+                Tool::Biome => Some(LayerPaint::Biome),
+                // Trees and structures are not layered; fall through to the plain edit below.
+                Tool::Tree | Tool::Structure => None,
+            };
+            if let Some(kind) = kind {
+                let mut layer = self.layers.layers[li].clone();
+                absorb_layer(&mut layer, base, scratch, kind);
+                self.layers.layers[li] = layer;
+                // Re-composite the full stack for the painted columns only.
+                for z in z0..=z1 {
+                    for x in x0..=x1 {
+                        if falloff(x, z).is_none() {
+                            continue;
+                        }
+                        self.layers
+                            .composite_column(base, &mut self.world, x as u32, z as u32);
+                    }
+                }
+                self.layers.bump();
+                self.layer_rev = self.layer_rev.wrapping_add(1);
+                return;
+            }
+        }
+        // Trees and structures while layers are shown: apply the edit to the base map and
+        // refresh the shown composite at the affected columns.
+        if let (Some(base), Some(scratch)) = (self.base.as_deref_mut(), scratch.as_ref()) {
+            for z in z0..=z1 {
+                for x in x0..=x1 {
+                    if falloff(x, z).is_none() {
+                        continue;
+                    }
+                    let k = idx(x, z);
+                    base.tree[k] = scratch.tree[k];
+                }
+            }
+            for p in &scratch.structures {
+                let exists = base
+                    .structures
+                    .iter()
+                    .any(|q| q.key == p.key && q.x == p.x && q.z == p.z && q.offset == p.offset);
+                if !exists {
+                    base.structures.push(p.clone());
+                }
+            }
+            let base_full = self.base.as_deref().unwrap();
+            for z in z0..=z1 {
+                for x in x0..=x1 {
+                    if falloff(x, z).is_none() {
+                        continue;
+                    }
+                    self.layers
+                        .composite_column(base_full, &mut self.world, x as u32, z as u32);
+                }
+            }
+            self.layer_rev = self.layer_rev.wrapping_add(1);
+        }
     }
 
     /// Stamp the selected structure with its bottom centre on the surface under `(wx, wz)`.
@@ -793,12 +1110,16 @@ impl Editor {
         }
         let x = (wx.floor() as i32).clamp(0, self.world.width as i32 - 1);
         let z = (wz.floor() as i32).clamp(0, self.world.height as i32 - 1);
-        self.world.structures.push(StructureDef {
+        let def = StructureDef {
             key: entry.def.key.clone(),
             x,
             z,
             offset: self.structure_offset,
-        });
+        };
+        self.world.structures.push(def.clone());
+        if let Some(base) = self.base.as_deref_mut() {
+            base.structures.push(def);
+        }
         self.mark_dirty();
     }
 
@@ -866,6 +1187,12 @@ impl Editor {
 
     /// Continue (or begin) a stroke at world position `(wx, wz)`.
     fn stroke_to(&mut self, wx: f32, wz: f32, now: Instant) {
+        // Capture the active layer as it was before the stroke, so the whole stroke becomes one
+        // undo step of the layer stack's own history as well as of the map history.
+        if self.stroke.is_none() && self.base.is_some() && !self.layers.is_empty() {
+            let i = self.layers.active.min(self.layers.len() - 1);
+            self.stroke_layer = Some((i, self.layers.layers[i].clone()));
+        }
         // Structures are placed once per click, not smeared along the stroke.
         if self.tool == Tool::Structure {
             if self.stroke.is_none() {
@@ -924,6 +1251,459 @@ impl Editor {
             self.mark_dirty();
         }
     }
+
+    /// Finish the current brush stroke: record one layer-history entry for the active layer when
+    /// the stroke painted into it.
+    pub fn end_stroke(&mut self) {
+        self.stroke = None;
+        if let Some((i, before)) = self.stroke_layer.take() {
+            if i < self.layers.len() && self.layers.layers.get(i) != Some(&before) {
+                self.layers.record_change(i, before);
+                self.sync_stack_carried();
+            }
+        }
+    }
+
+    // -- global operations ---------------------------------------------------
+
+    /// A copy of the shown map with every layer baked in and no layer stack attached, plus how
+    /// many layers were merged. Used by export staging, which must not disturb the live editor.
+    pub fn baked_save_map(&self) -> (WorldMap, usize) {
+        let n = self.layers.len();
+        if n == 0 {
+            let mut m = self.world.clone();
+            m.layers = None;
+            return (m, 0);
+        }
+        // Same rule as save: bake hidden layers too, so the staged scene shows everything.
+        let mut sub = self.layers.clone();
+        for v in &mut sub.visible {
+            *v = true;
+        }
+        let base = self.base.as_deref().unwrap_or(&self.world);
+        let comp = sub.composite(base);
+        let mut m = if comp.any { comp.world } else { base.clone() };
+        m.layers = None;
+        (m, n)
+    }
+
+    /// Merge every layer into the base map in order (for save), leaving an empty stack.
+    /// Returns how many layers were merged.
+    pub fn bake_layers_for_save(&mut self) -> usize {
+        if self.layers.is_empty() {
+            if let Some(base) = self.base.take() {
+                self.world = *base;
+            }
+            self.world.layers = None;
+            return 0;
+        }
+        let merged = self.layers.len();
+        if self.base.is_some() {
+            // All layers are replaced by one bottom-up composite (hidden layers are baked too
+            // when saving: what is written is what the map would show with everything on).
+            let mut sub = self.layers.clone();
+            for v in &mut sub.visible {
+                *v = true;
+            }
+            let comp = sub.composite(self.base.as_deref().unwrap());
+            if comp.any {
+                self.world = comp.world;
+            } else {
+                self.world = self.base.as_deref().unwrap().clone();
+            }
+            self.base = None;
+        } else {
+            let comp = self.layers.composite(&self.world);
+            if comp.any {
+                self.world = comp.world;
+            }
+        }
+        self.world.layers = None;
+        self.layers = LayerStack::new();
+        self.layer_rev = self.layer_rev.wrapping_add(1);
+        self.preview_dirty = true;
+        self.feature_rev = self.feature_rev.wrapping_add(1);
+        merged
+    }
+
+    fn sync_stack_carried(&mut self) {
+        self.world.layers = if self.layers.is_empty() {
+            None
+        } else {
+            Some(Box::new(self.layers.clone()))
+        };
+    }
+
+    /// Resize the canvas with the chosen fill mode (and move layers along). The change is one
+    /// undo step and keeps the current view where possible.
+    pub fn op_resize(&mut self, spec: &ResizeSpec) -> Result<(), String> {
+        ops::validate_resize(spec)?;
+        self.push_undo();
+        self.end_stroke();
+        let ow = self.world.width;
+        let oh = self.world.height;
+        // Resize the un-layered base, then remap the layer stack into the new canvas.
+        let base_src = self.base.as_deref().unwrap_or(&self.world);
+        let mut out = ops::resize(base_src, spec)?;
+        if !self.layers.is_empty() {
+            self.layers.resize_all(
+                ow,
+                oh,
+                spec.width,
+                spec.height,
+                spec.offset_x,
+                spec.offset_z,
+            );
+        }
+        out.layers = None;
+        if self.layers.is_empty() {
+            self.base = None;
+            self.world = out;
+        } else {
+            self.base = Some(Box::new(out));
+            self.refresh_layers();
+        }
+        self.sync_stack_carried();
+        self.layer_rev = self.layer_rev.wrapping_add(1);
+        self.needs_fit = true;
+        self.mark_dirty();
+        self.status = Some((
+            format!(
+                "Resized the map to {} x {} blocks.",
+                spec.width, spec.height
+            ),
+            false,
+        ));
+        Ok(())
+    }
+
+    /// Resample the whole map (heights bilinear, categoricals nearest). Layers are baked by the
+    /// scaler, so they are cleared here afterwards.
+    pub fn op_scale(&mut self, width: u32, height: u32) -> Result<(), String> {
+        ops::validate_size(width, height)?;
+        self.push_undo();
+        self.end_stroke();
+        let src = self.base.as_deref().unwrap_or(&self.world);
+        let out = ops::scale(src, width, height)?;
+        self.layers = LayerStack::new();
+        self.base = None;
+        self.world = out;
+        self.world.layers = None;
+        self.layer_rev = self.layer_rev.wrapping_add(1);
+        self.needs_fit = true;
+        self.mark_dirty();
+        self.status = Some((
+            format!("Scaled the map to {width} x {height} blocks."),
+            false,
+        ));
+        Ok(())
+    }
+
+    /// Cut/crop a rectangle of the map (chunk aligned when `chunk` is set).
+    pub fn op_cut(
+        &mut self,
+        mut rect: ops::Rect,
+        mode: ops::CutMode,
+        chunk: bool,
+        fill_height: i32,
+    ) -> Result<(), String> {
+        let (ow, oh) = (self.world.width, self.world.height);
+        if chunk {
+            rect = rect.chunk_aligned();
+        }
+        rect = rect.clip(ow, oh);
+        if rect.is_empty() {
+            return Err("The selection is empty.".into());
+        }
+        if rect.width() == ow && rect.height() == oh {
+            return Err("That would remove the whole map. Use Resize instead.".into());
+        }
+        self.push_undo();
+        self.end_stroke();
+        let fill = fill_height.clamp(self.world.min_y(), self.world.max_y()) as f32;
+        let src = self.base.as_deref().unwrap_or(&self.world);
+        // Hand the live layer stack to the cut so it can move layer paint with the map.
+        let mut src = src.clone();
+        src.layers = if self.layers.is_empty() {
+            None
+        } else {
+            Some(Box::new(self.layers.clone()))
+        };
+        let mut out = match ops::cut_region(&src, rect, mode, fill) {
+            Ok(o) => o,
+            Err(e) => {
+                // Nothing changed except the snapshot we pushed; drop it.
+                self.undo.pop();
+                return Err(e);
+            }
+        };
+        let stack = out.layers.take().map(|b| *b).unwrap_or_default();
+        let mut out = out;
+        out.layers = None;
+        match mode {
+            ops::CutMode::CloseGap | ops::CutMode::Crop => {
+                self.layers = stack;
+                self.layers.repair();
+            }
+            ops::CutMode::FillHole => {
+                // Paint inside the hole was cleared by cut_region; keep the live stack in sync.
+                let in_hole = |k: u32| -> bool {
+                    let (x, z) = (k % ow, k / ow);
+                    x >= rect.x0 && x < rect.x1 && z >= rect.z0 && z < rect.z1
+                };
+                for l in &mut self.layers.layers {
+                    l.heights.retain(|k, _| !in_hole(*k));
+                    l.materials.retain(|k, _| !in_hole(*k));
+                    l.biomes.retain(|k, _| !in_hole(*k));
+                    l.water.retain(|k, _| !in_hole(*k));
+                }
+                self.layers.prune_empty();
+            }
+        }
+        let (nw, nh) = (out.width, out.height);
+        if self.layers.is_empty() {
+            self.layers = LayerStack::new();
+            self.base = None;
+            self.world = out;
+        } else {
+            self.base = Some(Box::new(out));
+            self.refresh_layers();
+        }
+        self.sync_stack_carried();
+        self.layer_rev = self.layer_rev.wrapping_add(1);
+        self.needs_fit = true;
+        self.mark_dirty();
+        self.status = Some((
+            format!(
+                "{} {} x {} blocks ({} chunk(s)).",
+                match mode {
+                    ops::CutMode::CloseGap => "Cut and closed the gap; the map is now",
+                    ops::CutMode::FillHole => "Filled the hole; the map is",
+                    ops::CutMode::Crop => "Cropped the map to",
+                },
+                nw,
+                nh,
+                ops::chunks_in(rect),
+            ),
+            false,
+        ));
+        Ok(())
+    }
+
+    /// Run a smooth/global op over the whole map, as one undo step. With layers, the op is
+    /// applied to the base map below the layers so the layers stay live on top.
+    pub fn op_global(&mut self, op: GlobalOp, amount: f32, seed: u32) -> Result<(), String> {
+        if !amount.is_finite() || amount == 0.0 {
+            return Err("The amount must not be zero.".into());
+        }
+        if op == GlobalOp::Smooth && amount < 0.0 {
+            return Err("The smooth pass count must be positive.".into());
+        }
+        self.push_undo();
+        self.end_stroke();
+        if let Some(base) = self.base.as_deref_mut() {
+            ops::apply_global_op(base, op, amount, seed);
+            self.refresh_layers();
+        } else {
+            ops::apply_global_op(&mut self.world, op, amount, seed);
+        }
+        self.sync_stack_carried();
+        self.layer_rev = self.layer_rev.wrapping_add(1);
+        self.mark_dirty();
+        self.status = Some((
+            format!(
+                "Applied {} ({}).",
+                op.label(),
+                global_amount_label(op, amount)
+            ),
+            false,
+        ));
+        Ok(())
+    }
+
+    /// Merge all visible layers into the base map (one undo step) and keep hidden ones.
+    pub fn op_merge_visible_layers(&mut self) -> usize {
+        if self.layers.is_empty() || self.base.is_none() {
+            return 0;
+        }
+        self.push_undo();
+        self.end_stroke();
+        // Compose only visible layers (bottom-up), keep hidden layers live on top.
+        let base_src = self.base.as_deref().unwrap().clone();
+        let mut out = base_src.clone();
+        let mut keep: Vec<ops::Layer> = Vec::new();
+        let mut keep_vis: Vec<bool> = Vec::new();
+        let mut keep_op: Vec<f32> = Vec::new();
+        let mut count = 0usize;
+        for (i, l) in self.layers.layers.iter().enumerate() {
+            if !self.layers.is_visible(i) {
+                keep.push(l.clone());
+                keep_vis.push(false);
+                keep_op.push(self.layers.opacity(i));
+            } else if !l.is_empty() && self.layers.opacity(i) > 0.0 {
+                count += 1;
+            }
+        }
+        let mut sub = self.layers.clone();
+        sub.layers = self
+            .layers
+            .layers
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.layers.is_visible(*i))
+            .map(|(_, l)| l.clone())
+            .collect();
+        sub.visible = vec![true; sub.layers.len()];
+        sub.opacity = self
+            .layers
+            .opacity
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.layers.is_visible(*i))
+            .map(|(_, o)| *o)
+            .collect();
+        sub.repair_parallel();
+        let comp = sub.composite(&base_src);
+        if comp.any {
+            out = comp.world;
+        }
+        out.layers = None;
+        if keep.is_empty() {
+            self.layers = LayerStack::new();
+            self.base = None;
+            self.world = out;
+        } else {
+            self.layers.layers = keep;
+            self.layers.visible = keep_vis;
+            self.layers.opacity = keep_op;
+            self.layers.active = 0;
+            self.layers.clear_history();
+            self.layers.repair();
+            self.base = Some(Box::new(out));
+            self.refresh_layers();
+        }
+        self.sync_stack_carried();
+        self.mark_dirty();
+        self.status = Some((
+            format!("Merged {count} visible layer(s) into the map."),
+            false,
+        ));
+        count
+    }
+
+    /// Merge one layer into the map (drops the layer) as one undo step.
+    pub fn op_merge_layer(&mut self, i: usize) -> bool {
+        if self.layers.is_empty() || i >= self.layers.len() || self.base.is_none() {
+            return false;
+        }
+        self.push_undo();
+        self.end_stroke();
+        let mut base = self.base.as_deref().unwrap().clone();
+        self.layers.merge_into(i, &mut base);
+        base.layers = None;
+        if self.layers.is_empty() {
+            self.world = base;
+            self.base = None;
+            self.layers = LayerStack::new();
+        } else {
+            self.base = Some(Box::new(base));
+            self.refresh_layers();
+        }
+        self.sync_stack_carried();
+        self.mark_dirty();
+        true
+    }
+
+    /// Apply a layer-stack undo/redo step to the live map.
+    pub fn op_layer_undo(&mut self, redo: bool) {
+        if self.layers.is_empty() {
+            return;
+        }
+        self.push_undo();
+        let changed = if redo {
+            self.layers.redo()
+        } else {
+            self.layers.undo()
+        };
+        if changed {
+            if self.layers.is_empty() {
+                if let Some(base) = self.base.take() {
+                    self.world = *base;
+                }
+                self.world.layers = None;
+            } else {
+                self.refresh_layers();
+            }
+            self.mark_dirty();
+        } else {
+            self.undo.pop();
+        }
+    }
+}
+
+fn global_amount_label(op: GlobalOp, amount: f32) -> String {
+    match op {
+        GlobalOp::Smooth => format!("{amount:.0} pass(es)"),
+        GlobalOp::Terrace => format!("{amount:.0} blocks per step"),
+        GlobalOp::Erode => format!("{amount:+.1} blocks"),
+        GlobalOp::Sharpen => format!("{amount:+.2} strength"),
+        GlobalOp::Noise => format!("{amount:.1} blocks of variation"),
+    }
+}
+
+/// Fold the difference between the un-layered `before` and `after` maps into one paint kind of
+/// `layer` (the column kinds are painted in separate strokes, so only one kind differs).
+fn absorb_layer(layer: &mut ops::Layer, before: &WorldMap, after: &WorldMap, kind: LayerPaint) {
+    let n = (before.width as usize * before.height as usize)
+        .min(after.width as usize * after.height as usize)
+        .min(layer_scratch_len(before, after));
+    let min_y = before.min_y() as f32;
+    let max_y = before.max_y() as f32;
+    let max_m = before.terrain.len().saturating_sub(1).min(9) as u8;
+    let max_b = before.biomes.len().saturating_sub(1) as u8;
+    for k in 0..n {
+        match kind {
+            LayerPaint::Height => {
+                let (a, b) = (before.heights[k], after.heights[k]);
+                if a != b {
+                    let cur = layer.height_at(k as u32);
+                    let next = (cur + (b - a)).clamp(min_y - max_y, max_y - min_y);
+                    layer.set_height(k as u32, next);
+                }
+            }
+            LayerPaint::Material => {
+                let (a, b) = (before.mat[k], after.mat[k]);
+                if a != b {
+                    layer.materials.insert(k as u32, b.min(max_m));
+                }
+            }
+            LayerPaint::Biome => {
+                let (a, b) = (before.biome[k], after.biome[k]);
+                if a != b {
+                    layer.biomes.insert(k as u32, b.min(max_b));
+                }
+            }
+            LayerPaint::Water => {
+                let (a, b) = (before.water[k], after.water[k]);
+                if a != b && b.is_finite() {
+                    layer.water.insert(k as u32, b);
+                }
+            }
+        }
+    }
+}
+
+fn layer_scratch_len(before: &WorldMap, after: &WorldMap) -> usize {
+    before
+        .heights
+        .len()
+        .min(after.heights.len())
+        .min(before.water.len())
+        .min(after.water.len())
+        .min(before.mat.len())
+        .min(after.mat.len())
+        .min(before.biome.len())
+        .min(after.biome.len())
 }
 
 fn w_half(v: u32) -> f32 {
@@ -1295,12 +2075,24 @@ impl MernaApp {
             }
         };
         let ed = self.editor.as_mut().unwrap();
+        let baked = ed.bake_layers_for_save();
         match ed.world.save(&dir) {
             Ok(()) => {
                 ed.saved_dir = Some(dir.clone());
                 ed.world.source_dir = Some(dir.clone());
                 ed.dirty = false;
-                ed.status = Some((format!("Saved scene to {}", dir.display()), false));
+                ed.status = Some((
+                    format!(
+                        "Saved scene to {}{}",
+                        dir.display(),
+                        if baked > 0 {
+                            format!(" ({baked} layer(s) baked into the map)")
+                        } else {
+                            String::new()
+                        }
+                    ),
+                    false,
+                ));
             }
             Err(e) => {
                 ed.status = Some((format!("Save failed: {e}"), true));
@@ -1334,8 +2126,12 @@ impl MernaApp {
                 return;
             }
         }
+        // Export stages the shown map; bake every live layer into the staged copy so the PNGs
+        // match, but leave the editor's own layers untouched.
+        let ed = self.editor.as_ref().unwrap();
+        let (stage, _baked) = ed.baked_save_map();
         let dir = world::work_dir(&ed.world.id);
-        if let Err(e) = ed.world.save(&dir) {
+        if let Err(e) = stage.save(&dir) {
             self.outcome = Some(err(format!("could not stage the edited world: {e}")));
             return;
         }
@@ -1578,8 +2374,9 @@ impl MernaApp {
         }
 
         // Left button paints.
-        let painting =
-            primary_down && resp.is_pointer_button_down_on() && self.new_dialog.is_none();
+        let modal =
+            self.new_dialog.is_some() || self.editor.as_ref().is_some_and(|e| e.ops_dialog_open());
+        let painting = primary_down && resp.is_pointer_button_down_on() && !modal;
         if painting {
             if let (Some(p), Some(ed)) = (pointer_pos, self.editor.as_ref()) {
                 if rect.contains(p) {
@@ -1597,7 +2394,7 @@ impl MernaApp {
             .unwrap_or(false)
         {
             if let Some(ed) = self.editor.as_mut() {
-                ed.stroke = None;
+                ed.end_stroke();
             }
         }
 
@@ -1937,6 +2734,1186 @@ impl MernaApp {
 }
 
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Top bar: global operations and layers
+// ---------------------------------------------------------------------------
+
+/// Picker labels for terrain materials (index = the u8 code stored per block).
+const TERRAIN_NAMES: [&str; 10] = [
+    "Grass", "Podzol", "Sand", "Stone", "Gravel", "Dirt", "Moss", "Mud", "Snow", "Mycelium",
+];
+
+/// Quick-action bar pinned above the editor: resize, cut/crop, smooth/global ops and layers.
+pub fn top_bar_ui(ui: &mut egui::Ui, ed: &mut Editor) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("MAP")
+                .strong()
+                .size(12.0)
+                .color(Color32::from_rgb(150, 178, 225)),
+        );
+        ui.separator();
+        if ui
+            .button("Resize…")
+            .on_hover_text("Change the map size; new rows and columns are stretched, tiled or filled")
+            .clicked()
+        {
+            ed.dlg_resize = Some(ResizeDialog::new(ed));
+            ed.dlg_offset = (0, 0);
+        }
+        if ui
+            .button("Cut / Crop…")
+            .on_hover_text("Remove a rectangle or whole chunks: close the gap, fill it flat, or crop to it")
+            .clicked()
+        {
+            ed.dlg_cut = Some(CutDialog::new(ed));
+        }
+        if ui
+            .button("Smooth…")
+            .on_hover_text("Smooth the terrain or run a global height operation")
+            .clicked()
+        {
+            ed.dlg_smooth = Some(SmoothDialog::new());
+        }
+        ui.menu_button("Global ops", |ui| {
+            for op in [
+                GlobalOp::Sharpen,
+                GlobalOp::Terrace,
+                GlobalOp::Noise,
+                GlobalOp::Erode,
+                GlobalOp::Smooth,
+            ] {
+                if ui.button(op.label()).on_hover_text(op.hint()).clicked() {
+                    let mut d = SmoothDialog::new();
+                    d.op = op;
+                    d.amount = SmoothDialog::default_amount(op);
+                    ed.dlg_smooth = Some(d);
+                    ui.close_menu();
+                }
+            }
+            ui.separator();
+            if ui
+                .button("Resample map…")
+                .on_hover_text("Scale the whole map up or down (heights blend, materials and biomes use nearest)")
+                .clicked()
+            {
+                ed.dlg_scale = Some(ScaleDialog::new(ed));
+                ui.close_menu();
+            }
+        });
+        ui.separator();
+        let layer_count = ed.layers.len();
+        let layer_label = if layer_count > 0 {
+            format!("Layers ({layer_count})")
+        } else {
+            "Layers".to_string()
+        };
+        let open = ed.show_layers;
+        if ui
+            .selectable_label(open, layer_label)
+            .on_hover_text("Show or hide the non-destructive layers panel")
+            .clicked()
+        {
+            ed.show_layers = !open;
+        }
+        ui.menu_button("Layer actions", |ui| {
+            if ui
+                .button("New layer")
+                .on_hover_text("Add a layer above the active one; the base map is kept as it is now")
+                .clicked()
+            {
+                ed.push_undo();
+                ed.add_layer_at_base();
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(layer_count > 0, egui::Button::new("Duplicate active"))
+                .clicked()
+            {
+                ed.layer_act(LayerPanelAct::Duplicate(ed.layers.active));
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(layer_count > 0, egui::Button::new("Merge visible into the map"))
+                .on_hover_text("Bake every visible layer into the base map; hidden layers stay live")
+                .clicked()
+            {
+                ed.layer_act(LayerPanelAct::MergeAll);
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(layer_count > 0, egui::Button::new("Remove all layers"))
+                .on_hover_text("Throw away every layer; the base map stays unchanged")
+                .clicked()
+            {
+                ed.layer_act(LayerPanelAct::RemoveAll);
+                ui.close_menu();
+            }
+        });
+        ui.separator();
+        ui.label(
+            RichText::new(format!("{} × {} blocks", ed.world.width, ed.world.height))
+                .color(MUTED)
+                .small(),
+        );
+        if ed.layers_shown() {
+            ui.label(
+                RichText::new(format!("· previewing {} layer(s)", ed.layers.len()))
+                    .color(Color32::from_rgb(230, 200, 120))
+                    .small(),
+            )
+            .on_hover_text("The viewports show the base map with the visible layers composited on top");
+        }
+    });
+}
+
+impl Editor {
+    /// All global-operation dialogs and the layers panel, drawn as floating windows.
+    pub fn ui_global_ops(&mut self, ctx: &egui::Context) {
+        self.ui_resize_dialog(ctx);
+        self.ui_cut_dialog(ctx);
+        self.ui_smooth_dialog(ctx);
+        self.ui_scale_dialog(ctx);
+        self.ui_layers_panel(ctx);
+    }
+
+    /// Create a new layer above the active one and make it active.
+    pub fn add_layer_at_base(&mut self) {
+        if self.layers.is_empty() && self.base.is_none() {
+            let mut base = self.world.clone();
+            base.layers = None;
+            self.base = Some(Box::new(base));
+        }
+        let at = if self.layers.is_empty() {
+            0
+        } else {
+            (self.layers.active + 1).min(self.layers.len())
+        };
+        self.layers.add_layer(None);
+        // add_layer appends; move it right above the active layer so it paints in view.
+        let last = self.layers.len() - 1;
+        if at < last {
+            self.layers.move_layer(last, at);
+            self.layers.active = at;
+        }
+        self.refresh_layers();
+        self.sync_stack_carried();
+        self.show_layers = true;
+        self.mark_dirty();
+        self.dirty = true;
+    }
+
+    fn ui_resize_dialog(&mut self, ctx: &egui::Context) {
+        let Some(d) = self.dlg_resize.as_ref() else {
+            return;
+        };
+        let (ow, oh) = (self.world.width, self.world.height);
+        let mut dlg = ResizeDialog {
+            width: d.width,
+            height: d.height,
+            fill: d.fill,
+            fill_height: d.fill_height,
+            error: None,
+        };
+        let mut apply = false;
+        let mut cancel = false;
+        let mut make_scale = false;
+        egui::Window::new(RichText::new("Resize map").strong())
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_min_width(440.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Current size: {ow} × {oh} blocks ({} × {} chunks). The old map keeps its top-left corner where the offset puts it. Resize is one undo step and carries layers along.",
+                        ow.div_ceil(16),
+                        oh.div_ceil(16)
+                    ))
+                    .color(MUTED)
+                    .small(),
+                );
+                ui.add_space(6.0);
+                egui::Grid::new("resize_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Width").color(MUTED));
+                        ui.add(
+                            egui::DragValue::new(&mut dlg.width)
+                                .range(1..=ops::MAX_SIDE)
+                                .speed(8)
+                                .suffix(" blocks"),
+                        );
+                        ui.end_row();
+                        ui.label(RichText::new("Height").color(MUTED));
+                        ui.add(
+                            egui::DragValue::new(&mut dlg.height)
+                                .range(1..=ops::MAX_SIDE)
+                                .speed(8)
+                                .suffix(" blocks"),
+                        );
+                        ui.end_row();
+                        ui.label(RichText::new("New area").color(MUTED));
+                        ui.horizontal(|ui| {
+                            for (mode, tip) in [
+                                (FillMode::Clamp, "Stretch the edge column/row into the new area (pads the map)"),
+                                (FillMode::Tile, "Repeat the old map into the new area"),
+                                (FillMode::Constant, "Fill the new area with the chosen height, material and biome"),
+                            ] {
+                                ui.selectable_value(&mut dlg.fill, mode, mode.label())
+                                    .on_hover_text(tip);
+                            }
+                        });
+                        ui.end_row();
+                        ui.label(RichText::new("Old map at").color(MUTED));
+                        ui.horizontal(|ui| {
+                            ui.label("X");
+                            ui.add(egui::DragValue::new(&mut self.dlg_offset.0).speed(1));
+                            ui.label("Z");
+                            ui.add(egui::DragValue::new(&mut self.dlg_offset.1).speed(1));
+                            if ui
+                                .small_button("Centre")
+                                .on_hover_text("Centre the old map in the new canvas")
+                                .clicked()
+                            {
+                                self.dlg_offset = (
+                                    ((dlg.width as f64 - ow as f64) / 2.0).round() as i32,
+                                    ((dlg.height as f64 - oh as f64) / 2.0).round() as i32,
+                                );
+                            }
+                            if ui
+                                .small_button("Corner")
+                                .on_hover_text("Put the old map back in the top-left corner")
+                                .clicked()
+                            {
+                                self.dlg_offset = (0, 0);
+                            }
+                        });
+                        ui.end_row();
+                        if dlg.fill == FillMode::Constant {
+                            ui.label(RichText::new("Fill height").color(MUTED));
+                            ui.add(
+                                egui::DragValue::new(&mut dlg.fill_height)
+                                    .range(self.world.min_y()..=self.world.max_y())
+                                    .speed(1)
+                                    .suffix(" Y"),
+                            );
+                            ui.end_row();
+                            ui.label(RichText::new("Fill material").color(MUTED));
+                            egui::ComboBox::from_id_salt("resize_fill_mat")
+                                .width(200.0)
+                                .selected_text(
+                                    TERRAIN_NAMES[usize::from(self.dlg_fill_material.min(9))],
+                                )
+                                .show_ui(ui, |ui| {
+                                    for (i, name) in TERRAIN_NAMES.iter().enumerate() {
+                                        ui.selectable_value(
+                                            &mut self.dlg_fill_material,
+                                            i as u8,
+                                            *name,
+                                        );
+                                    }
+                                });
+                            ui.end_row();
+                            ui.label(RichText::new("Fill biome").color(MUTED));
+                            egui::ComboBox::from_id_salt("resize_fill_biome")
+                                .width(200.0)
+                                .selected_text(
+                                    self.world
+                                        .biomes
+                                        .get(usize::from(self.dlg_fill_biome))
+                                        .map(|b| b.name.clone())
+                                        .unwrap_or_else(|| "-".into()),
+                                )
+                                .show_ui(ui, |ui| {
+                                    for (i, b) in self.world.biomes.iter().enumerate() {
+                                        ui.selectable_value(
+                                            &mut self.dlg_fill_biome,
+                                            i as u8,
+                                            &b.name,
+                                        );
+                                    }
+                                });
+                            ui.end_row();
+                        }
+                    });
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!(
+                        "New size: {} × {} blocks = {} chunks. Memory: about {:.0} MB.",
+                        dlg.width,
+                        dlg.height,
+                        (dlg.width as u64).div_ceil(16) * (dlg.height as u64).div_ceil(16),
+                        dlg.width as f64 * dlg.height as f64 * 10.0 / 1_048_576.0
+                    ))
+                    .small()
+                    .color(MUTED),
+                );
+                if let Some(err) = &dlg.error {
+                    ui.label(RichText::new(err).color(RED).small());
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let spec = ResizeSpec {
+                        width: dlg.width,
+                        height: dlg.height,
+                        offset_x: self.dlg_offset.0,
+                        offset_z: self.dlg_offset.1,
+                        fill: dlg.fill,
+                        fill_height: dlg.fill_height,
+                        fill_material: self.dlg_fill_material.min(9),
+                        fill_biome: self.dlg_fill_biome,
+                    };
+                    let valid = ops::validate_resize(&spec);
+                    if let Some(err) = valid.as_ref().err() {
+                        ui.label(RichText::new(err.as_str()).color(RED).small());
+                    }
+                    let same =
+                        dlg.width == ow && dlg.height == oh && self.dlg_offset == (0, 0);
+                    if ui
+                        .add_enabled(
+                            valid.is_ok() && !same,
+                            egui::Button::new(RichText::new("Apply resize").strong()),
+                        )
+                        .clicked()
+                    {
+                        apply = true;
+                    }
+                    if ui
+                        .button("Resample instead…")
+                        .on_hover_text("Scale the contents with the canvas instead of copying/filling (bilinear heights, nearest materials)")
+                        .clicked()
+                    {
+                        make_scale = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+                if cancel {
+                    self.dlg_resize = None;
+                }
+            });
+        if make_scale {
+            let mut sd = ScaleDialog::new(self);
+            sd.width = dlg.width;
+            sd.height = dlg.height;
+            self.dlg_scale = Some(sd);
+            self.dlg_resize = None;
+            return;
+        }
+        if apply {
+            let spec = ResizeSpec {
+                width: dlg.width,
+                height: dlg.height,
+                offset_x: self.dlg_offset.0,
+                offset_z: self.dlg_offset.1,
+                fill: dlg.fill,
+                fill_height: dlg.fill_height,
+                fill_material: self.dlg_fill_material.min(9),
+                fill_biome: self.dlg_fill_biome,
+            };
+            match self.op_resize(&spec) {
+                Ok(()) => self.dlg_resize = None,
+                Err(e) => dlg.error = Some(e),
+            }
+        }
+        if self.dlg_resize.is_some() && dlg.error.is_some() {
+            self.dlg_resize = Some(dlg);
+        }
+    }
+
+    fn ui_cut_dialog(&mut self, ctx: &egui::Context) {
+        let Some(d) = self.dlg_cut.as_ref() else {
+            return;
+        };
+        let (ow, oh) = (self.world.width, self.world.height);
+        let mut dlg = CutDialog {
+            x0: d.x0,
+            z0: d.z0,
+            x1: d.x1,
+            z1: d.z1,
+            mode: d.mode,
+            chunk: d.chunk,
+            fill_height: d.fill_height,
+            error: None,
+        };
+        let mut apply = false;
+        let mut cancel = false;
+        egui::Window::new(RichText::new("Cut / crop map").strong())
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_min_width(470.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Map: {ow} × {oh} blocks ({} × {} chunks). Coordinates are blocks from the top-left, x to the right and z down; x1/z1 are exclusive.",
+                        ow.div_ceil(16),
+                        oh.div_ceil(16)
+                    ))
+                    .color(MUTED)
+                    .small(),
+                );
+                ui.add_space(6.0);
+                egui::Grid::new("cut_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("From X / Z").color(MUTED));
+                        ui.horizontal(|ui| {
+                            ui.add(egui::DragValue::new(&mut dlg.x0).range(0..=ow).speed(8));
+                            ui.label("×");
+                            ui.add(egui::DragValue::new(&mut dlg.z0).range(0..=oh).speed(8));
+                        });
+                        ui.end_row();
+                        ui.label(RichText::new("To X / Z").color(MUTED));
+                        ui.horizontal(|ui| {
+                            ui.add(egui::DragValue::new(&mut dlg.x1).range(0..=ow).speed(8));
+                            ui.label("×");
+                            ui.add(egui::DragValue::new(&mut dlg.z1).range(0..=oh).speed(8));
+                        });
+                        ui.end_row();
+                        ui.label(RichText::new("Chunks").color(MUTED));
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut dlg.chunk, "Snap to whole 16 × 16 chunks")
+                                .on_hover_text("Grow the rectangle to full chunk borders (never cuts a chunk in half)");
+                            if ui
+                                .small_button("Whole map")
+                                .on_hover_text("Select the entire map (useful before cropping to custom bounds)")
+                                .clicked()
+                            {
+                                dlg.x0 = 0;
+                                dlg.z0 = 0;
+                                dlg.x1 = ow;
+                                dlg.z1 = oh;
+                            }
+                        });
+                        ui.end_row();
+                        ui.label(RichText::new("Action").color(MUTED));
+                        ui.horizontal(|ui| {
+                            for (mode, tip) in [
+                                (ops::CutMode::Crop, "Keep only the selected rectangle; everything outside is removed and the map shrinks to it"),
+                                (ops::CutMode::CloseGap, "Remove the selection and slide the rest together so no gap remains"),
+                                (ops::CutMode::FillHole, "Keep the map size and flatten the selection to the fill height"),
+                            ] {
+                                ui.selectable_value(&mut dlg.mode, mode, mode.label())
+                                    .on_hover_text(tip);
+                            }
+                        });
+                        ui.end_row();
+                    });
+                ui.label(RichText::new(dlg.mode.hint()).color(MUTED).small());
+                if dlg.mode == ops::CutMode::FillHole {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Fill height").color(MUTED));
+                        ui.add(
+                            egui::DragValue::new(&mut dlg.fill_height)
+                                .range(self.world.min_y()..=self.world.max_y())
+                                .speed(1)
+                                .suffix(" Y"),
+                        );
+                    });
+                }
+                ui.add_space(4.0);
+                // Live selection summary: recomputed with the same clipping and snapping as the op.
+                let mut r = ops::Rect::new(
+                    dlg.x0.min(dlg.x1),
+                    dlg.z0.min(dlg.z1),
+                    dlg.x0.max(dlg.x1),
+                    dlg.z0.max(dlg.z1),
+                );
+                if dlg.chunk {
+                    r = r.chunk_aligned();
+                }
+                r = r.clip(ow, oh);
+                let all = r.width() >= ow && r.height() >= oh;
+                let summary = if r.is_empty() {
+                    "Selection: empty (the end must be after the start).".to_string()
+                } else {
+                    format!(
+                        "Selection: {} × {} blocks, {} chunk(s){}.",
+                        r.width(),
+                        r.height(),
+                        ops::chunks_in(r),
+                        if all { " (the whole map)" } else { "" }
+                    )
+                };
+                ui.label(
+                    RichText::new(summary)
+                        .small()
+                        .color(if r.is_empty() || all { RED } else { GREEN }),
+                );
+                let (rw, rh) = match dlg.mode {
+                    ops::CutMode::FillHole => (ow, oh),
+                    ops::CutMode::Crop => (r.width().max(1), r.height().max(1)),
+                    ops::CutMode::CloseGap => {
+                        let full_w = r.width() >= ow;
+                        let full_h = r.height() >= oh;
+                        let nw = if full_w || full_h {
+                            if full_h && !full_w {
+                                ow.saturating_sub(r.width()).max(1)
+                            } else {
+                                ow
+                            }
+                        } else {
+                            ow.saturating_sub(r.width()).max(1)
+                        };
+                        let nh = if full_h || full_w {
+                            if full_w && !full_h {
+                                oh.saturating_sub(r.height()).max(1)
+                            } else {
+                                oh
+                            }
+                        } else {
+                            oh.saturating_sub(r.height()).max(1)
+                        };
+                        (nw, nh)
+                    }
+                };
+                ui.label(
+                    RichText::new(format!("Resulting map: {rw} × {rh} blocks."))
+                        .small()
+                        .color(MUTED),
+                );
+                if let Some(err) = &dlg.error {
+                    ui.label(RichText::new(err).color(RED).small());
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !r.is_empty() && !all,
+                            egui::Button::new(RichText::new("Apply").strong()),
+                        )
+                        .clicked()
+                    {
+                        apply = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+                if cancel {
+                    self.dlg_cut = None;
+                }
+            });
+        if apply {
+            let rect = ops::Rect::new(
+                dlg.x0.min(dlg.x1),
+                dlg.z0.min(dlg.z1),
+                dlg.x0.max(dlg.x1),
+                dlg.z0.max(dlg.z1),
+            );
+            match self.op_cut(rect, dlg.mode, dlg.chunk, dlg.fill_height) {
+                Ok(()) => self.dlg_cut = None,
+                Err(e) => dlg.error = Some(e),
+            }
+        }
+        if self.dlg_cut.is_some() && dlg.error.is_some() {
+            self.dlg_cut = Some(dlg);
+        }
+    }
+
+    fn ui_smooth_dialog(&mut self, ctx: &egui::Context) {
+        let Some(d) = self.dlg_smooth.as_ref() else {
+            return;
+        };
+        let mut dlg = SmoothDialog {
+            op: d.op,
+            amount: d.amount,
+            seed: d.seed,
+            error: None,
+        };
+        let mut apply = false;
+        let mut cancel = false;
+        egui::Window::new(RichText::new("Smooth / global operations").strong())
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_min_width(440.0);
+                ui.label(
+                    RichText::new("Whole-map height operations, applied in one undo step. With layers, the operation edits the base map under the layers.")
+                        .color(MUTED)
+                        .small(),
+                );
+                ui.add_space(6.0);
+                egui::Grid::new("smooth_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Operation").color(MUTED));
+                        egui::ComboBox::from_id_salt("smooth_op")
+                            .width(250.0)
+                            .selected_text(dlg.op.label())
+                            .show_ui(ui, |ui| {
+                                for op in [
+                                    GlobalOp::Smooth,
+                                    GlobalOp::Sharpen,
+                                    GlobalOp::Terrace,
+                                    GlobalOp::Noise,
+                                    GlobalOp::Erode,
+                                ] {
+                                    if ui
+                                        .selectable_value(&mut dlg.op, op, op.label())
+                                        .on_hover_text(op.hint())
+                                        .changed()
+                                    {
+                                        dlg.amount = SmoothDialog::default_amount(op);
+                                    }
+                                }
+                            });
+                        ui.end_row();
+                        ui.label(RichText::new("Amount").color(MUTED));
+                        match dlg.op {
+                            GlobalOp::Smooth => {
+                                ui.add(
+                                    egui::Slider::new(&mut dlg.amount, 1.0..=16.0)
+                                        .integer()
+                                        .suffix(" passes"),
+                                );
+                            }
+                            GlobalOp::Sharpen => {
+                                ui.add(
+                                    egui::Slider::new(&mut dlg.amount, 0.0..=2.0)
+                                        .suffix(" × high-pass"),
+                                );
+                            }
+                            GlobalOp::Terrace => {
+                                ui.add(
+                                    egui::Slider::new(&mut dlg.amount, 1.0..=32.0)
+                                        .suffix(" blocks/step"),
+                                );
+                            }
+                            GlobalOp::Noise => {
+                                ui.add(
+                                    egui::Slider::new(&mut dlg.amount, 0.1..=32.0)
+                                        .logarithmic(true)
+                                        .suffix(" blocks"),
+                                );
+                            }
+                            GlobalOp::Erode => {
+                                ui.add(
+                                    egui::Slider::new(&mut dlg.amount, -16.0..=16.0)
+                                        .suffix(" blocks"),
+                                );
+                            }
+                        }
+                        ui.end_row();
+                        if dlg.op == GlobalOp::Noise {
+                            ui.label(RichText::new("Seed").color(MUTED));
+                            ui.add(egui::DragValue::new(&mut dlg.seed).speed(1));
+                            ui.end_row();
+                        }
+                    });
+                ui.add_space(4.0);
+                ui.label(RichText::new(dlg.op.hint()).color(MUTED).small());
+                if let Some(err) = &dlg.error {
+                    ui.label(RichText::new(err).color(RED).small());
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let ok = dlg.amount.is_finite()
+                        && dlg.amount != 0.0
+                        && !(dlg.op == GlobalOp::Smooth && dlg.amount < 1.0);
+                    if ui
+                        .add_enabled(ok, egui::Button::new(RichText::new("Apply").strong()))
+                        .clicked()
+                    {
+                        apply = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+                if cancel {
+                    self.dlg_smooth = None;
+                }
+            });
+        if apply {
+            let (op, amount, seed) = (dlg.op, dlg.amount, dlg.seed);
+            match self.op_global(op, amount, seed) {
+                Ok(()) => self.dlg_smooth = None,
+                Err(e) => dlg.error = Some(e),
+            }
+        }
+        if self.dlg_smooth.is_some() && dlg.error.is_some() {
+            self.dlg_smooth = Some(dlg);
+        }
+    }
+
+    fn ui_scale_dialog(&mut self, ctx: &egui::Context) {
+        let Some(d) = self.dlg_scale.as_ref() else {
+            return;
+        };
+        let (ow, oh) = (self.world.width, self.world.height);
+        let mut dlg = ScaleDialog {
+            width: d.width,
+            height: d.height,
+            error: None,
+        };
+        let mut apply = false;
+        let mut cancel = false;
+        egui::Window::new(RichText::new("Resample map").strong())
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.set_min_width(420.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Current size: {ow} × {oh} blocks. Resampling keeps the whole map but changes its resolution: heights are blended (bilinear), materials, biomes and water use the nearest block. Layers are baked into the result because layer paint cannot be resampled.",
+                    ))
+                    .color(MUTED)
+                    .small(),
+                );
+                ui.add_space(6.0);
+                egui::Grid::new("scale_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Width").color(MUTED));
+                        ui.add(
+                            egui::DragValue::new(&mut dlg.width)
+                                .range(1..=ops::MAX_SIDE)
+                                .speed(8)
+                                .suffix(" blocks"),
+                        );
+                        ui.end_row();
+                        ui.label(RichText::new("Height").color(MUTED));
+                        ui.add(
+                            egui::DragValue::new(&mut dlg.height)
+                                .range(1..=ops::MAX_SIDE)
+                                .speed(8)
+                                .suffix(" blocks"),
+                        );
+                        ui.end_row();
+                        ui.label(RichText::new("Quick scale").color(MUTED));
+                        ui.horizontal(|ui| {
+                            for factor in [2.0f64, 4.0] {
+                                let label = format!("×{}", factor as u32);
+                                if ui.button(label).clicked() {
+                                    dlg.width = ((ow as f64 * factor).round() as u32)
+                                        .clamp(1, ops::MAX_SIDE);
+                                    dlg.height = ((oh as f64 * factor).round() as u32)
+                                        .clamp(1, ops::MAX_SIDE);
+                                }
+                            }
+                            if ui
+                                .button("÷2")
+                                .on_hover_text("Halve the map (downscale by 2)")
+                                .clicked()
+                            {
+                                dlg.width = (ow / 2).max(1);
+                                dlg.height = (oh / 2).max(1);
+                            }
+                        });
+                        ui.end_row();
+                    });
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!(
+                        "New size: {} × {} blocks. Memory: about {:.0} MB.{}",
+                        dlg.width,
+                        dlg.height,
+                        dlg.width as f64 * dlg.height as f64 * 10.0 / 1_048_576.0,
+                        if !self.layers.is_empty() {
+                            " Layers will be baked."
+                        } else {
+                            ""
+                        }
+                    ))
+                    .small()
+                    .color(MUTED),
+                );
+                if let Some(err) = ops::validate_size(dlg.width, dlg.height).err() {
+                    ui.label(RichText::new(err).color(RED).small());
+                }
+                if let Some(err) = &dlg.error {
+                    ui.label(RichText::new(err).color(RED).small());
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let same = dlg.width == ow && dlg.height == oh;
+                    let valid = ops::validate_size(dlg.width, dlg.height).is_ok();
+                    if ui
+                        .add_enabled(
+                            valid && !same,
+                            egui::Button::new(RichText::new("Apply resample").strong()),
+                        )
+                        .clicked()
+                    {
+                        apply = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+                if cancel {
+                    self.dlg_scale = None;
+                }
+            });
+        if apply {
+            match self.op_scale(dlg.width, dlg.height) {
+                Ok(()) => self.dlg_scale = None,
+                Err(e) => dlg.error = Some(e),
+            }
+        }
+        if self.dlg_scale.is_some() && dlg.error.is_some() {
+            self.dlg_scale = Some(dlg);
+        }
+    }
+
+    /// Apply one layers-panel action (called after the window closure so `self` is free).
+    pub fn layer_act(&mut self, act: LayerPanelAct) {
+        match act {
+            LayerPanelAct::Add => {
+                self.push_undo();
+                self.add_layer_at_base();
+            }
+            LayerPanelAct::Activate(i) => {
+                if i < self.layers.len() {
+                    self.layers.active = i;
+                }
+            }
+            LayerPanelAct::Duplicate(i) => {
+                self.push_undo();
+                if self.layers.duplicate(i).is_some() {
+                    self.refresh_layers();
+                    self.sync_stack_carried();
+                    self.mark_dirty();
+                } else {
+                    self.undo.pop();
+                }
+            }
+            LayerPanelAct::Remove(i) => {
+                if i < self.layers.len() {
+                    self.push_undo();
+                    self.layers.remove(i);
+                    self.after_stack_edit();
+                }
+            }
+            LayerPanelAct::MoveUp(i) => {
+                if i + 1 < self.layers.len() {
+                    self.layers.move_layer(i, i + 1);
+                    self.layers.active = i + 1;
+                    self.refresh_layers();
+                    self.sync_stack_carried();
+                    self.mark_dirty();
+                }
+            }
+            LayerPanelAct::MoveDown(i) => {
+                if i > 0 {
+                    self.layers.move_layer(i, i - 1);
+                    self.layers.active = i - 1;
+                    self.refresh_layers();
+                    self.sync_stack_carried();
+                    self.mark_dirty();
+                }
+            }
+            LayerPanelAct::SetVisible(i, on) => {
+                self.layers.set_visible(i, on);
+                self.layers.bump();
+                self.refresh_layers();
+                self.mark_dirty();
+            }
+            LayerPanelAct::SetOpacity(i, v, done) => {
+                self.layers.set_opacity(i, v);
+                self.layers.bump();
+                if done {
+                    self.opacity_drag = None;
+                }
+                self.refresh_layers();
+                self.mark_dirty();
+            }
+            LayerPanelAct::Clear(i) => {
+                if i < self.layers.len() {
+                    self.push_undo();
+                    self.layers.clear_layer(i);
+                    self.refresh_layers();
+                    self.sync_stack_carried();
+                    self.mark_dirty();
+                }
+            }
+            LayerPanelAct::MergeDown(i) => {
+                if i >= self.layers.len() || self.layers.is_empty() {
+                    return;
+                }
+                if i == 0 {
+                    self.op_merge_layer(0);
+                } else {
+                    self.push_undo();
+                    let mut base = self.base.as_deref().unwrap_or(&self.world).clone();
+                    self.layers.merge_down(i, &mut base);
+                    self.refresh_layers();
+                    self.sync_stack_carried();
+                    self.mark_dirty();
+                }
+            }
+            LayerPanelAct::MergeAll => {
+                self.op_merge_visible_layers();
+            }
+            LayerPanelAct::RemoveAll => {
+                self.push_undo();
+                self.layers.clear();
+                if let Some(base) = self.base.take() {
+                    self.world = *base;
+                }
+                self.world.layers = None;
+                self.layer_rev = self.layer_rev.wrapping_add(1);
+                self.mark_dirty();
+            }
+            LayerPanelAct::Undo => {
+                if self.layers.can_undo() {
+                    self.op_layer_undo(false);
+                } else if self.undo() {
+                    self.sync_stack_carried();
+                }
+            }
+            LayerPanelAct::Redo => {
+                if self.layers.can_redo() {
+                    self.op_layer_undo(true);
+                } else if self.redo() {
+                    self.sync_stack_carried();
+                }
+            }
+        }
+    }
+
+    /// Floating layers panel: reorder, rename, show/hide, change opacity, duplicate, clear, merge.
+    fn ui_layers_panel(&mut self, ctx: &egui::Context) {
+        if !self.show_layers {
+            return;
+        }
+        let mut open = self.show_layers;
+        let mut pending: Option<LayerPanelAct> = None;
+        let mut opacity_now: Option<(usize, f32, bool)> = None;
+        let mut rename: Option<(usize, String)> = None;
+        egui::Window::new(RichText::new("Layers").strong())
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(380.0)
+            .default_pos([330.0, 96.0])
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button("+ New layer")
+                        .on_hover_text("Paint on a separate, non-destructive layer above the active one")
+                        .clicked()
+                    {
+                        pending = Some(LayerPanelAct::Add);
+                    }
+                    let has = !self.layers.is_empty();
+                    if ui.add_enabled(has, egui::Button::new("Duplicate")).clicked() {
+                        pending = Some(LayerPanelAct::Duplicate(self.layers.active));
+                    }
+                    if ui
+                        .add_enabled(has, egui::Button::new("Merge down"))
+                        .on_hover_text("Bake the active layer into the layer below (or the bottom layer into the base map)")
+                        .clicked()
+                    {
+                        pending = Some(LayerPanelAct::MergeDown(self.layers.active));
+                    }
+                    if ui
+                        .add_enabled(has, egui::Button::new("Merge all"))
+                        .on_hover_text("Bake every visible layer into the base map; hidden layers stay live")
+                        .clicked()
+                    {
+                        pending = Some(LayerPanelAct::MergeAll);
+                    }
+                });
+                ui.separator();
+                if self.layers.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "No layers yet. Add one to paint non-destructively: height, material, biome and water strokes go into the active layer. Layers can be hidden, faded with opacity, reordered, duplicated, merged or deleted, while the base map stays untouched.",
+                        )
+                        .color(MUTED)
+                        .small(),
+                    );
+                    return;
+                }
+                let len = self.layers.len();
+                let mut row_act: Option<LayerPanelAct> = None;
+                let mut vis_toggle: Option<(usize, bool)> = None;
+                let mut op_change: Option<(usize, f32, bool)> = None;
+                let mut rename_edit: Option<(usize, String)> = None;
+                // Top layer first, like an image editor.
+                for i in (0..len).rev() {
+                    let active = self.layers.active == i;
+                    let touching = self.layers.layers[i].touched();
+                    let mut vis = self.layers.is_visible(i);
+                    let mut op = self.layers.opacity(i);
+                    let mut name = self.layers.layers[i].name.clone();
+                    egui::Frame::group(ui.style())
+                        .fill(if active {
+                            Color32::from_rgb(44, 56, 78)
+                        } else {
+                            Color32::from_rgb(30, 34, 42)
+                        })
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .checkbox(&mut vis, "")
+                                    .on_hover_text("Show or hide this layer in the viewports")
+                                    .changed()
+                                {
+                                    vis_toggle = Some((i, vis));
+                                }
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut name)
+                                        .desired_width(150.0)
+                                        .font(egui::TextStyle::Body),
+                                );
+                                if resp.changed() {
+                                    rename_edit = Some((i, name.clone()));
+                                }
+                                if active {
+                                    ui.label(
+                                        RichText::new("editing")
+                                            .small()
+                                            .color(Color32::from_rgb(150, 220, 170)),
+                                    );
+                                } else if ui
+                                    .small_button("Select")
+                                    .on_hover_text("Make this the layer that brush strokes paint into")
+                                    .clicked()
+                                {
+                                    row_act = Some(LayerPanelAct::Activate(i));
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Opacity").color(MUTED).small());
+                                let started = self.opacity_drag == Some(i);
+                                let r = ui.add(
+                                    egui::Slider::new(&mut op, 0.0..=1.0)
+                                        .show_value(true)
+                                        .fixed_decimals(2),
+                                );
+                                if r.drag_started() {
+                                    self.opacity_drag = Some(i);
+                                }
+                                let done = r.drag_stopped() || r.lost_focus();
+                                if r.changed() || (done && self.opacity_drag == Some(i)) {
+                                    op_change = Some((i, op, done));
+                                }
+                                if started && done {
+                                    self.opacity_drag = None;
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("{touching} blocks painted"))
+                                        .small()
+                                        .color(MUTED),
+                                );
+                                if ui
+                                    .add_enabled(i + 1 < len, egui::Button::new("▲").small())
+                                    .on_hover_text("Move layer up (later / on top)")
+                                    .clicked()
+                                {
+                                    row_act = Some(LayerPanelAct::MoveUp(i));
+                                }
+                                if ui
+                                    .add_enabled(i > 0, egui::Button::new("▼").small())
+                                    .on_hover_text("Move layer down (earlier / below)")
+                                    .clicked()
+                                {
+                                    row_act = Some(LayerPanelAct::MoveDown(i));
+                                }
+                                if ui
+                                    .small_button("Clear")
+                                    .on_hover_text("Erase all paint in this layer")
+                                    .clicked()
+                                {
+                                    row_act = Some(LayerPanelAct::Clear(i));
+                                }
+                                if ui
+                                    .small_button("Delete")
+                                    .on_hover_text("Remove this layer")
+                                    .clicked()
+                                {
+                                    row_act = Some(LayerPanelAct::Remove(i));
+                                }
+                            });
+                        });
+                    ui.add_space(2.0);
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Undo").on_hover_text("Undo the last layer edit").clicked() {
+                        pending = Some(LayerPanelAct::Undo);
+                    }
+                    if ui.button("Redo").on_hover_text("Redo the last undone layer edit").clicked() {
+                        pending = Some(LayerPanelAct::Redo);
+                    }
+                });
+                ui.label(
+                    RichText::new("The base map stays untouched until you merge or save. Saving or exporting bakes every layer into the scene.")
+                        .color(MUTED)
+                        .small(),
+                );
+                if pending.is_none() {
+                    pending = row_act;
+                }
+                if let Some((i, on)) = vis_toggle {
+                    pending = Some(LayerPanelAct::SetVisible(i, on));
+                }
+                if let Some(v) = op_change {
+                    opacity_now = Some(v);
+                }
+                if let Some(v) = rename_edit {
+                    rename = Some(v);
+                }
+            });
+        self.show_layers = open;
+        if let Some((i, v, done)) = opacity_now {
+            self.layer_act(LayerPanelAct::SetOpacity(i, v, done));
+        } else if let Some((i, name)) = rename {
+            self.layers.rename(i, &name);
+        } else if let Some(act) = pending {
+            self.layer_act(act);
+        }
+    }
+
+    /// After removing/clearing the last layer, drop back to the base map.
+    pub fn after_stack_edit(&mut self) {
+        if self.layers.is_empty() {
+            if let Some(base) = self.base.take() {
+                self.world = *base;
+            }
+            self.layers = LayerStack::new();
+            self.world.layers = None;
+        } else {
+            self.refresh_layers();
+        }
+        self.sync_stack_carried();
+        self.layer_rev = self.layer_rev.wrapping_add(1);
+        self.mark_dirty();
+    }
+}
+
+/// What the layers panel asked for this frame (applied after the window closure).
+pub enum LayerPanelAct {
+    Add,
+    Activate(usize),
+    Duplicate(usize),
+    Remove(usize),
+    MoveUp(usize),
+    MoveDown(usize),
+    SetVisible(usize, bool),
+    SetOpacity(usize, f32, bool),
+    Clear(usize),
+    MergeDown(usize),
+    MergeAll,
+    RemoveAll,
+    Undo,
+    Redo,
+}
+
 // Side panel widgets
 // ---------------------------------------------------------------------------
 
@@ -5530,5 +7507,239 @@ mod tests {
         assert!(row.style.under.enabled);
         assert_eq!(BiomeTab::Underground, ed.biome_tab);
         assert_eq!(ed.biome, idx);
+    }
+
+    // -- global operations + layers along the editor boundary ---------------
+
+    #[test]
+    fn op_resize_keeps_layers_and_undo_restores_size() {
+        let mut ed = editor(Tool::Height);
+        // Add a layer and paint a height stroke into it.
+        ed.layer_act(LayerPanelAct::Add);
+        assert_eq!(ed.layers.len(), 1);
+        ed.apply_dab(20.0, 20.0, 0.0);
+        let painted = ed.layers.layers[0].height_at(20 * 64 + 20);
+        assert!(painted.abs() > 0.5, "height delta {painted}");
+        let h0 = ed.world.heights[20 * 64 + 20];
+        assert!(
+            (h0 - 70.0).abs() > 0.5,
+            "composite did not show the stroke: {h0}"
+        );
+
+        // Resize bigger: the map carries layers, the old painter column stays at its new index.
+        let spec = ResizeSpec {
+            width: 96,
+            height: 64,
+            offset_x: 0,
+            offset_z: 0,
+            fill: FillMode::Constant,
+            fill_height: 50,
+            fill_material: 3,
+            fill_biome: 1,
+        };
+        ed.op_resize(&spec).unwrap();
+        assert_eq!((ed.world.width, ed.world.height), (96, 64));
+        assert_eq!(ed.layers.len(), 1);
+        let k_new = 20 * 96 + 20;
+        assert!(ed.layers.layers[0].height_at(k_new as u32).abs() > 0.5);
+        assert!((ed.world.heights[k_new] - 70.0).abs() > 0.5);
+        // The grown area (x >= 64) is the constant fill in the base map.
+        assert_eq!(ed.base_world().heights[20 * 96 + 80], 50.0);
+        assert_eq!(ed.world.heights[20 * 96 + 80], 50.0);
+
+        // Undo restores size, base map and the live layer stack.
+        assert!(ed.undo());
+        assert_eq!((ed.world.width, ed.world.height), (64, 64));
+        assert_eq!(ed.layers.len(), 1);
+        assert!(ed.layers.layers[0].height_at(20 * 64 + 20).abs() > 0.5);
+        assert!(ed.undo(), "second undo removes the layer add");
+        assert_eq!(ed.layers.len(), 0);
+        assert!(!ed.layers_shown());
+    }
+
+    #[test]
+    fn layer_water_and_material_strokes_composite_over_the_base() {
+        let mut ed = editor(Tool::Water);
+        ed.layer_act(LayerPanelAct::Add);
+        ed.water_level = 90.0;
+        ed.water_mode = WaterMode::Fill;
+        ed.apply_dab(32.0, 32.0, 0.0);
+        let k = 32 * 64 + 32;
+        assert!(
+            ed.layers.layers[0].water.contains_key(&(k as u32)),
+            "water stroke did not land in the layer"
+        );
+        assert!(
+            ed.world.water[k] > 70.5,
+            "composite water = {}",
+            ed.world.water[k]
+        );
+        // The base stays dry: hiding the layer removes the water.
+        ed.layer_act(LayerPanelAct::SetVisible(0, false));
+        assert!(
+            ed.world.water[k] <= 70.0,
+            "hidden layer still visible: {}",
+            ed.world.water[k]
+        );
+        ed.layer_act(LayerPanelAct::SetVisible(0, true));
+
+        // Material stroke into a second layer over the active one.
+        ed.layer_act(LayerPanelAct::Add);
+        assert_eq!(ed.layers.len(), 2);
+        ed.tool = Tool::Material;
+        ed.material = 3;
+        ed.apply_dab(10.0, 10.0, 0.0);
+        let km = 10 * 64 + 10;
+        assert_eq!(ed.world.mat[km], 3);
+        assert_eq!(ed.layers.layers[1].materials.get(&(km as u32)), Some(&3));
+        // Opacity 0 on the top layer shows the layer below / the base.
+        ed.layer_act(LayerPanelAct::SetOpacity(1, 0.0, true));
+        assert_ne!(ed.world.mat[km], 3);
+        ed.layer_act(LayerPanelAct::SetOpacity(1, 1.0, true));
+        assert_eq!(ed.world.mat[km], 3);
+    }
+
+    #[test]
+    fn op_cut_crop_and_close_gap_preserve_layers() {
+        let mut ed = editor(Tool::Material);
+        ed.layer_act(LayerPanelAct::Add);
+        ed.material = 2;
+        ed.apply_dab(48.0, 30.0, 0.0);
+        let painted = |ed: &Editor, w: u32, x: u32, z: u32| {
+            ed.layers.layers[0].materials.contains_key(&(z * w + x))
+        };
+        assert!(!ed.layers.layers[0].materials.is_empty());
+
+        // Crop to the right half (x 32..64): the paint at x=48 moves to x=16.
+        ed.op_cut(ops::Rect::new(32, 0, 64, 64), ops::CutMode::Crop, false, 70)
+            .unwrap();
+        assert_eq!((ed.world.width, ed.world.height), (32, 64));
+        assert_eq!(ed.world.mat[30 * 32 + 16], 2);
+        assert!(painted(&ed, 32, 16, 30));
+        assert!(ed.undo());
+        assert_eq!((ed.world.width, ed.world.height), (64, 64));
+
+        // CloseGap a 16-wide vertical band at x 24..40: paint right of the band slides left.
+        ed.op_cut(
+            ops::Rect::new(24, 0, 40, 64),
+            ops::CutMode::CloseGap,
+            false,
+            70,
+        )
+        .unwrap();
+        assert_eq!((ed.world.width, ed.world.height), (48, 64));
+        assert_eq!(ed.world.mat[30 * 48 + 32], 2, "paint should slide 16 left");
+        assert!(painted(&ed, 48, 32, 30));
+        // The band itself is gone.
+        let band_col = 30 * 48 + 20;
+        assert_ne!(ed.world.mat[band_col], 2);
+        assert!(!ed.layers.layers[0].materials.values().any(|_| false));
+        assert!(ed.undo());
+        assert_eq!((ed.world.width, ed.world.height), (64, 64));
+        assert!(painted(&ed, 64, 48, 30));
+    }
+
+    #[test]
+    fn op_global_edits_the_base_under_layers_and_undoes() {
+        let mut ed = editor(Tool::Height);
+        // Build a spike in the base map.
+        for z in 30..34 {
+            for x in 30..34 {
+                ed.world.heights[z * 64 + x] = 120.0;
+            }
+        }
+        let before = ed.world.heights.clone();
+        ed.op_global(GlobalOp::Smooth, 4.0, 1).unwrap();
+        let peak = ed.world.heights[31 * 64 + 31];
+        assert!(peak < 115.0, "smooth did not lower the spike: {peak}");
+        assert_ne!(before, ed.world.heights);
+        assert!(ed.undo());
+        assert_eq!(ed.world.heights, before);
+    }
+
+    #[test]
+    fn saving_bakes_layers_and_loading_keeps_the_scene_self_contained() {
+        let mut ed = editor(Tool::Height);
+        ed.layer_act(LayerPanelAct::Add);
+        ed.apply_dab(16.0, 16.0, 0.0);
+        ed.layer_act(LayerPanelAct::Add);
+        ed.tool = Tool::Material;
+        ed.material = 4;
+        ed.apply_dab(48.0, 48.0, 0.0);
+        let shown_peak = ed.world.heights[16 * 64 + 16];
+        let shown_mat = ed.world.mat[48 * 64 + 48];
+        assert_eq!(ed.layers.len(), 2);
+        assert!(shown_peak > 70.5, "height stroke shown: {shown_peak}");
+
+        let dir =
+            std::env::temp_dir().join(format!("merna_layers_bake_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Saving bakes every layer into the rasters: the scene on disk is always
+        // self-contained (the core exporter only reads the PNGs, so layers never live in
+        // meta.json).
+        let merged = ed.bake_layers_for_save();
+        assert_eq!(merged, 2);
+        assert!(!ed.layers_shown());
+        assert!(ed.layers.is_empty());
+        ed.world.save(&dir).unwrap();
+        let back = WorldMap::load(&dir).unwrap();
+        assert!(
+            back.layers.is_none(),
+            "layers must not persist in meta.json"
+        );
+        // 8-bit PNG quantisation rounds heights slightly, so compare with a small tolerance.
+        assert!(
+            (back.heights[16 * 64 + 16] - shown_peak).abs() < 0.1,
+            "baked height {} vs shown {shown_peak}",
+            back.heights[16 * 64 + 16]
+        );
+        assert_eq!(back.mat[48 * 64 + 48], shown_mat);
+
+        // Export stages a baked copy without destroying the editor's live layers.
+        let mut ed2 = editor(Tool::Height);
+        ed2.layer_act(LayerPanelAct::Add);
+        ed2.apply_dab(16.0, 16.0, 0.0);
+        let peak2 = ed2.world.heights[16 * 64 + 16];
+        let (stage, baked) = ed2.baked_save_map();
+        assert_eq!(baked, 1);
+        assert!(stage.layers.is_none());
+        assert!(
+            (stage.heights[16 * 64 + 16] - peak2).abs() < 0.1,
+            "staged height {} vs shown {peak2}",
+            stage.heights[16 * 64 + 16]
+        );
+        // The editor itself still has the layer live and shown.
+        assert_eq!(ed2.layers.len(), 1);
+        assert!(ed2.layers_shown());
+        stage.save(&dir).unwrap();
+        let staged = WorldMap::load(&dir).unwrap();
+        assert!(staged.layers.is_none());
+        assert!(
+            (staged.heights[16 * 64 + 16] - peak2).abs() < 0.1,
+            "staged reload {} vs shown {peak2}",
+            staged.heights[16 * 64 + 16]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn layer_merge_and_duplicate_round_trip() {
+        let mut ed = editor(Tool::Height);
+        ed.layer_act(LayerPanelAct::Add);
+        ed.apply_dab(20.0, 20.0, 0.0);
+        let peak = ed.world.heights[20 * 64 + 20];
+        ed.layer_act(LayerPanelAct::Duplicate(0));
+        assert_eq!(ed.layers.len(), 2);
+        // Two identical layers add up: the composite is taller than one.
+        assert!(ed.world.heights[20 * 64 + 20] > peak + 0.5);
+        // Merging all visible layers bakes both into the base and empties the stack.
+        ed.layer_act(LayerPanelAct::MergeAll);
+        assert_eq!(ed.layers.len(), 0);
+        assert!(!ed.layers_shown());
+        assert!(ed.world.heights[20 * 64 + 20] > peak + 0.5);
+        // The merge was one undo step.
+        assert!(ed.undo());
+        assert_eq!(ed.layers.len(), 2);
     }
 }

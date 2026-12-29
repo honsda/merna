@@ -193,6 +193,9 @@ pub struct WorldMap {
     pub textures: Vec<TextureEntry>,
     /// Deterministic cave carving settings (off by default).
     pub caves: CaveSettings,
+    /// Non-destructive adjustment layers (WorldPainter-style), baked into the base map when
+    /// the scene is saved or exported.
+    pub layers: Option<Box<crate::ops::LayerStack>>,
     /// Directory the scene was loaded from (used to keep schematic files in place on save).
     pub source_dir: Option<PathBuf>,
 }
@@ -255,6 +258,7 @@ impl WorldMap {
             features: builtin_features(),
             textures: Vec::new(),
             caves: CaveSettings::default(),
+            layers: None,
             source_dir: None,
         }
     }
@@ -459,6 +463,7 @@ impl WorldMap {
             },
             textures,
             caves: meta.caves,
+            layers: None,
             source_dir: Some(dir.to_path_buf()),
         })
     }
@@ -853,7 +858,7 @@ fn hash32(x: i32, z: i32, seed: u32) -> u32 {
 }
 
 /// Smooth value noise in `0..65536` with cells `scale` blocks across.
-fn value_noise(x: i32, z: i32, scale: i32, seed: u32) -> u32 {
+pub(crate) fn value_noise(x: i32, z: i32, scale: i32, seed: u32) -> u32 {
     let s = scale.max(1) as f32;
     let fx = x as f32 / s;
     let fz = z as f32 / s;

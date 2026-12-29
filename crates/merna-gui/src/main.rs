@@ -16,6 +16,7 @@ mod editor;
 mod features3d;
 mod icons;
 mod modelview;
+mod ops;
 mod pixel;
 mod scene;
 mod textures;
@@ -1218,9 +1219,15 @@ impl eframe::App for MernaApp {
             }
         }
 
-        // Editor shortcuts (only when no text field has focus).
+        // Editor shortcuts (only when no text field has focus and no dialog is open).
+        let modal_open = self
+            .editor
+            .as_ref()
+            .map(|e| e.ops_dialog_open())
+            .unwrap_or(false);
         if self.mode == Mode::Editor
             && self.new_dialog.is_none()
+            && !modal_open
             && self.editor.is_some()
             && ctx.memory(|m| m.focused().is_none())
         {
@@ -1241,6 +1248,21 @@ impl eframe::App for MernaApp {
                     ed.redo();
                 }
             }
+        }
+
+        // Global operations top bar (editor only): resize, cut/crop, smooth/global ops, layers.
+        if self.mode == Mode::Editor && self.editor.is_some() {
+            egui::TopBottomPanel::top("global_ops")
+                .frame(
+                    egui::Frame::default()
+                        .fill(Color32::from_rgb(26, 30, 38))
+                        .inner_margin(egui::Margin::symmetric(10, 6)),
+                )
+                .show(ctx, |ui| {
+                    if let Some(ed) = self.editor.as_mut() {
+                        crate::editor::top_bar_ui(ui, ed);
+                    }
+                });
         }
 
         let collapsed_panel = egui::SidePanel::left("nav_collapsed")
@@ -1365,6 +1387,9 @@ impl eframe::App for MernaApp {
                         }
                     });
                 self.ui_new_dialog(ctx);
+                if let Some(ed) = self.editor.as_mut() {
+                    ed.ui_global_ops(ctx);
+                }
             }
             Mode::Biome => {
                 egui::CentralPanel::default()

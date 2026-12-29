@@ -16,6 +16,7 @@ eframe = { version = "0.31", default-features = false, features = ["default_font
 egui = "0.31"
 png = "0.17"
 rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 resvg = { version = "0.51", default-features = false, features = ["raster-images"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
