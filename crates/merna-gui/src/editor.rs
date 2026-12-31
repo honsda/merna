@@ -8,6 +8,7 @@
 
 use crate::biomepreview::{BiomePreview, StructurePreview};
 use crate::brush::{self, Builtin, Mask};
+use crate::chunkgrid::{self, ChunkGridState};
 use crate::icons;
 use crate::ops::{self, FillMode, GlobalOp, LayerPaint, LayerStack, ResizeSpec};
 use crate::pixel::PixelEditor;
@@ -256,24 +257,32 @@ pub struct Editor {
     opacity_drag: Option<usize>,
 }
 
-/// Global resize dialog: target size and how new columns are filled.
+/// Global resize dialog: target size, how new columns are filled, and optional chunks of the
+/// current map to cut out before the resize is applied.
 pub struct ResizeDialog {
     width: u32,
     height: u32,
     fill: ops::FillMode,
     fill_height: i32,
+    /// Chunks of the current map to cut out before resizing.
+    sel: ops::ChunkSel,
+    cut_mode: ops::CutMode,
+    cut_fill_height: i32,
+    grid: ChunkGridState,
     error: Option<String>,
 }
 
-/// Cut / crop dialog: rectangle, chunk snapping and what happens to the removed area.
+/// Cut / crop dialog: per-chunk selection (grid + typed bounds), action and fill height.
 pub struct CutDialog {
+    sel: ops::ChunkSel,
+    /// Block bounds of `sel`, snapped outward to whole chunks (kept in sync with the grid).
     x0: u32,
     z0: u32,
     x1: u32,
     z1: u32,
     mode: ops::CutMode,
-    chunk: bool,
     fill_height: i32,
+    grid: ChunkGridState,
     error: Option<String>,
 }
 
@@ -294,11 +303,16 @@ pub struct ScaleDialog {
 
 impl ResizeDialog {
     fn new(ed: &Editor) -> ResizeDialog {
+        let fill_height = ed.world.heights.first().copied().unwrap_or(0.0).round() as i32;
         ResizeDialog {
             width: ed.world.width,
             height: ed.world.height,
             fill: FillMode::Clamp,
-            fill_height: ed.world.heights.first().copied().unwrap_or(0.0).round() as i32,
+            fill_height,
+            sel: ops::ChunkSel::for_map(ed.world.width, ed.world.height),
+            cut_mode: ops::CutMode::FillHole,
+            cut_fill_height: fill_height,
+            grid: ChunkGridState::default(),
             error: None,
         }
     }
@@ -307,17 +321,22 @@ impl ResizeDialog {
 impl CutDialog {
     fn new(ed: &Editor) -> CutDialog {
         let (w, h) = (ed.world.width, ed.world.height);
+        // Start with the central quarter of the map selected, snapped outward to whole chunks.
         let cw = (w / 4).max(16).min(w);
         let ch = (h / 4).max(16).min(h);
         let r = ops::Rect::centered(w, h, cw, ch);
+        let mut sel = ops::ChunkSel::for_map(w, h);
+        sel.set_block_rect(w, h, r);
+        let b = sel.block_bbox(w, h).unwrap_or(ops::Rect::new(0, 0, 0, 0));
         CutDialog {
-            x0: r.x0,
-            z0: r.z0,
-            x1: r.x1,
-            z1: r.z1,
+            sel,
+            x0: b.x0,
+            z0: b.z0,
+            x1: b.x1,
+            z1: b.z1,
             mode: ops::CutMode::Crop,
-            chunk: false,
             fill_height: ed.world.heights.first().copied().unwrap_or(0.0).round() as i32,
+            grid: ChunkGridState::default(),
             error: None,
         }
     }
@@ -1403,7 +1422,10 @@ impl Editor {
         Ok(())
     }
 
-    /// Cut/crop a rectangle of the map (chunk aligned when `chunk` is set).
+    /// Cut/crop a block-exact rectangle of the map (chunk aligned when `chunk` is set).
+    /// The dialogs pick whole chunks through [`Editor::op_cut_chunks`]; this stays for
+    /// block-precise callers and tests.
+    #[allow(dead_code)]
     pub fn op_cut(
         &mut self,
         mut rect: ops::Rect,
@@ -1488,6 +1510,149 @@ impl Editor {
                 nw,
                 nh,
                 ops::chunks_in(rect),
+            ),
+            false,
+        ));
+        Ok(())
+    }
+
+    /// Cut the selected whole chunks out of the map (Fill hole / Crop / Close gap), as one undo
+    /// step. Layers move with the remaining map and paint in removed chunks is dropped.
+    pub fn op_cut_chunks(
+        &mut self,
+        sel: &ops::ChunkSel,
+        mode: ops::CutMode,
+        fill_height: i32,
+    ) -> Result<(), String> {
+        let (ow, oh) = (self.world.width, self.world.height);
+        // Validate before taking an undo snapshot.
+        ops::cut_chunks_size(ow, oh, sel, mode)?;
+        self.push_undo();
+        self.end_stroke();
+        let fill = fill_height.clamp(self.world.min_y(), self.world.max_y()) as f32;
+        let src = self.base.as_deref().unwrap_or(&self.world);
+        // Hand the live layer stack to the cut so it can move layer paint with the map.
+        let mut src = src.clone();
+        src.layers = if self.layers.is_empty() {
+            None
+        } else {
+            Some(Box::new(self.layers.clone()))
+        };
+        let mut out = match ops::cut_chunks(&src, sel, mode, fill) {
+            Ok(o) => o,
+            Err(e) => {
+                // Nothing changed except the snapshot we pushed; drop it.
+                self.undo.pop();
+                return Err(e);
+            }
+        };
+        let stack = out.layers.take().map(|b| *b).unwrap_or_default();
+        self.layers = stack;
+        self.layers.repair();
+        self.layers.prune_empty();
+        out.layers = None;
+        let (nw, nh) = (out.width, out.height);
+        if self.layers.is_empty() {
+            self.layers = LayerStack::new();
+            self.base = None;
+            self.world = out;
+        } else {
+            self.base = Some(Box::new(out));
+            self.refresh_layers();
+        }
+        self.sync_stack_carried();
+        self.layer_rev = self.layer_rev.wrapping_add(1);
+        self.needs_fit = true;
+        self.mark_dirty();
+        self.status = Some((
+            format!(
+                "{} {} x {} blocks ({} chunk(s)).",
+                match mode {
+                    ops::CutMode::CloseGap => "Cut and closed the gap; the map is now",
+                    ops::CutMode::FillHole => "Filled the hole; the map is",
+                    ops::CutMode::Crop => "Cropped the map to",
+                },
+                nw,
+                nh,
+                sel.count(),
+            ),
+            false,
+        ));
+        Ok(())
+    }
+
+    /// Cut the selected chunks out of the current map first (when the selection is not empty),
+    /// then resize the result with `spec`. Both steps are one undo step.
+    pub fn op_cut_and_resize(
+        &mut self,
+        sel: &ops::ChunkSel,
+        mode: ops::CutMode,
+        cut_fill_height: i32,
+        spec: &ResizeSpec,
+    ) -> Result<(), String> {
+        ops::validate_resize(spec)?;
+        if sel.is_empty() {
+            return self.op_resize(spec);
+        }
+        let (ow, oh) = (self.world.width, self.world.height);
+        let (cw, ch) = ops::cut_chunks_size(ow, oh, sel, mode)?;
+        self.push_undo();
+        self.end_stroke();
+        let fill = cut_fill_height.clamp(self.world.min_y(), self.world.max_y()) as f32;
+        let base_src = self.base.as_deref().unwrap_or(&self.world);
+        let mut src = base_src.clone();
+        src.layers = if self.layers.is_empty() {
+            None
+        } else {
+            Some(Box::new(self.layers.clone()))
+        };
+        let mut cut = match ops::cut_chunks(&src, sel, mode, fill) {
+            Ok(c) => c,
+            Err(e) => {
+                self.undo.pop();
+                return Err(e);
+            }
+        };
+        let mut stack = cut.layers.take().map(|b| *b).unwrap_or_default();
+        cut.layers = None;
+        let mut out = match ops::resize(&cut, spec) {
+            Ok(o) => o,
+            Err(e) => {
+                self.undo.pop();
+                return Err(e);
+            }
+        };
+        if !stack.layers.is_empty() {
+            stack.resize_all(
+                cw,
+                ch,
+                spec.width,
+                spec.height,
+                spec.offset_x,
+                spec.offset_z,
+            );
+        }
+        self.layers = stack;
+        self.layers.repair();
+        out.layers = None;
+        if self.layers.is_empty() {
+            self.layers = LayerStack::new();
+            self.base = None;
+            self.world = out;
+        } else {
+            self.base = Some(Box::new(out));
+            self.refresh_layers();
+        }
+        self.sync_stack_carried();
+        self.layer_rev = self.layer_rev.wrapping_add(1);
+        self.needs_fit = true;
+        self.mark_dirty();
+        self.status = Some((
+            format!(
+                "Cut {} chunk(s) and resized the map to {} x {} blocks.",
+                sel.count(),
+                spec.width,
+                spec.height
             ),
             false,
         ));
@@ -3023,6 +3188,10 @@ impl Editor {
             height: d.height,
             fill: d.fill,
             fill_height: d.fill_height,
+            sel: d.sel.clone(),
+            cut_mode: d.cut_mode,
+            cut_fill_height: d.cut_fill_height,
+            grid: d.grid.clone(),
             error: None,
         };
         let mut apply = false;
@@ -3033,158 +3202,261 @@ impl Editor {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                ui.set_min_width(440.0);
-                ui.label(
-                    RichText::new(format!(
-                        "Current size: {ow} × {oh} blocks ({} × {} chunks). The old map keeps its top-left corner where the offset puts it. Resize is one undo step and carries layers along.",
-                        ow.div_ceil(16),
-                        oh.div_ceil(16)
-                    ))
-                    .color(MUTED)
-                    .small(),
-                );
-                ui.add_space(6.0);
-                egui::Grid::new("resize_grid")
-                    .num_columns(2)
-                    .spacing([12.0, 8.0])
+                ui.set_min_width(560.0);
+                let max_h = (ctx.screen_rect().height() - 200.0).max(220.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("resize_dialog_scroll")
+                    .max_height(max_h)
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        ui.label(RichText::new("Width").color(MUTED));
-                        ui.add(
-                            egui::DragValue::new(&mut dlg.width)
-                                .range(1..=ops::MAX_SIDE)
-                                .speed(8)
-                                .suffix(" blocks"),
+                        ui.label(
+                            RichText::new(format!(
+                                "Current size: {ow} × {oh} blocks ({} × {} chunks). The old map keeps its top-left corner where the offset puts it. Resize is one undo step and carries layers along.",
+                                ow.div_ceil(16),
+                                oh.div_ceil(16)
+                            ))
+                            .color(MUTED)
+                            .small(),
                         );
-                        ui.end_row();
-                        ui.label(RichText::new("Height").color(MUTED));
-                        ui.add(
-                            egui::DragValue::new(&mut dlg.height)
-                                .range(1..=ops::MAX_SIDE)
-                                .speed(8)
-                                .suffix(" blocks"),
+                        ui.add_space(6.0);
+                        egui::Grid::new("resize_grid")
+                            .num_columns(2)
+                            .spacing([12.0, 8.0])
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("Width").color(MUTED));
+                                ui.add(
+                                    egui::DragValue::new(&mut dlg.width)
+                                        .range(1..=ops::MAX_SIDE)
+                                        .speed(8)
+                                        .suffix(" blocks"),
+                                );
+                                ui.end_row();
+                                ui.label(RichText::new("Height").color(MUTED));
+                                ui.add(
+                                    egui::DragValue::new(&mut dlg.height)
+                                        .range(1..=ops::MAX_SIDE)
+                                        .speed(8)
+                                        .suffix(" blocks"),
+                                );
+                                ui.end_row();
+                                ui.label(RichText::new("New area").color(MUTED));
+                                ui.horizontal(|ui| {
+                                    for (mode, tip) in [
+                                        (FillMode::Clamp, "Stretch the edge column/row into the new area (pads the map)"),
+                                        (FillMode::Tile, "Repeat the old map into the new area"),
+                                        (FillMode::Constant, "Fill the new area with the chosen height, material and biome"),
+                                    ] {
+                                        ui.selectable_value(&mut dlg.fill, mode, mode.label())
+                                            .on_hover_text(tip);
+                                    }
+                                });
+                                ui.end_row();
+                                ui.label(RichText::new("Old map at").color(MUTED));
+                                ui.horizontal(|ui| {
+                                    ui.label("X");
+                                    ui.add(egui::DragValue::new(&mut self.dlg_offset.0).speed(1));
+                                    ui.label("Z");
+                                    ui.add(egui::DragValue::new(&mut self.dlg_offset.1).speed(1));
+                                    if ui
+                                        .small_button("Centre")
+                                        .on_hover_text("Centre the old map in the new canvas")
+                                        .clicked()
+                                    {
+                                        self.dlg_offset = (
+                                            ((dlg.width as f64 - ow as f64) / 2.0).round() as i32,
+                                            ((dlg.height as f64 - oh as f64) / 2.0).round() as i32,
+                                        );
+                                    }
+                                    if ui
+                                        .small_button("Corner")
+                                        .on_hover_text("Put the old map back in the top-left corner")
+                                        .clicked()
+                                    {
+                                        self.dlg_offset = (0, 0);
+                                    }
+                                });
+                                ui.end_row();
+                                if dlg.fill == FillMode::Constant {
+                                    ui.label(RichText::new("Fill height").color(MUTED));
+                                    ui.add(
+                                        egui::DragValue::new(&mut dlg.fill_height)
+                                            .range(self.world.min_y()..=self.world.max_y())
+                                            .speed(1)
+                                            .suffix(" Y"),
+                                    );
+                                    ui.end_row();
+                                    ui.label(RichText::new("Fill material").color(MUTED));
+                                    egui::ComboBox::from_id_salt("resize_fill_mat")
+                                        .width(200.0)
+                                        .selected_text(
+                                            TERRAIN_NAMES
+                                                [usize::from(self.dlg_fill_material.min(9))],
+                                        )
+                                        .show_ui(ui, |ui| {
+                                            for (i, name) in TERRAIN_NAMES.iter().enumerate() {
+                                                ui.selectable_value(
+                                                    &mut self.dlg_fill_material,
+                                                    i as u8,
+                                                    *name,
+                                                );
+                                            }
+                                        });
+                                    ui.end_row();
+                                    ui.label(RichText::new("Fill biome").color(MUTED));
+                                    egui::ComboBox::from_id_salt("resize_fill_biome")
+                                        .width(200.0)
+                                        .selected_text(
+                                            self.world
+                                                .biomes
+                                                .get(usize::from(self.dlg_fill_biome))
+                                                .map(|b| b.name.clone())
+                                                .unwrap_or_else(|| "-".into()),
+                                        )
+                                        .show_ui(ui, |ui| {
+                                            for (i, b) in self.world.biomes.iter().enumerate() {
+                                                ui.selectable_value(
+                                                    &mut self.dlg_fill_biome,
+                                                    i as u8,
+                                                    &b.name,
+                                                );
+                                            }
+                                        });
+                                    ui.end_row();
+                                }
+                            });
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "New size: {} × {} blocks = {} chunks. Memory: about {:.0} MB.",
+                                dlg.width,
+                                dlg.height,
+                                (dlg.width as u64).div_ceil(16) * (dlg.height as u64).div_ceil(16),
+                                dlg.width as f64 * dlg.height as f64 * 10.0 / 1_048_576.0
+                            ))
+                            .small()
+                            .color(MUTED),
                         );
-                        ui.end_row();
-                        ui.label(RichText::new("New area").color(MUTED));
+
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.label(
+                            RichText::new("Cut chunks before resizing (optional)").strong(),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "Select chunks of the current map to cut out first; the resize above then applies to what remains. Click or drag on the grid to select, click a selected chunk again to deselect.",
+                            )
+                            .color(MUTED)
+                            .small(),
+                        );
+                        ui.add_space(2.0);
+                        if chunkgrid::grid_ui(
+                            ui,
+                            "resize_cut_grid",
+                            &mut dlg.grid,
+                            &mut dlg.sel,
+                            ow,
+                            oh,
+                        ) {
+                            dlg.error = None;
+                        }
+                        ui.add_space(4.0);
                         ui.horizontal(|ui| {
+                            ui.label(RichText::new("Cut action").color(MUTED));
+                            let rect_ok = dlg.sel.as_rect().is_some();
                             for (mode, tip) in [
-                                (FillMode::Clamp, "Stretch the edge column/row into the new area (pads the map)"),
-                                (FillMode::Tile, "Repeat the old map into the new area"),
-                                (FillMode::Constant, "Fill the new area with the chosen height, material and biome"),
+                                (
+                                    ops::CutMode::FillHole,
+                                    "Remove the selected chunks and leave flat ground (cut fill height); the map keeps its size before the resize",
+                                ),
+                                (
+                                    ops::CutMode::CloseGap,
+                                    "Remove the selected chunks and slide the rest together; only for a single rectangle of chunks",
+                                ),
+                                (
+                                    ops::CutMode::Crop,
+                                    "Keep only the chunk bounding box of the selection; unselected chunks inside it are flattened to flat ground",
+                                ),
                             ] {
-                                ui.selectable_value(&mut dlg.fill, mode, mode.label())
-                                    .on_hover_text(tip);
-                            }
-                        });
-                        ui.end_row();
-                        ui.label(RichText::new("Old map at").color(MUTED));
-                        ui.horizontal(|ui| {
-                            ui.label("X");
-                            ui.add(egui::DragValue::new(&mut self.dlg_offset.0).speed(1));
-                            ui.label("Z");
-                            ui.add(egui::DragValue::new(&mut self.dlg_offset.1).speed(1));
-                            if ui
-                                .small_button("Centre")
-                                .on_hover_text("Centre the old map in the new canvas")
-                                .clicked()
-                            {
-                                self.dlg_offset = (
-                                    ((dlg.width as f64 - ow as f64) / 2.0).round() as i32,
-                                    ((dlg.height as f64 - oh as f64) / 2.0).round() as i32,
+                                let enabled = mode != ops::CutMode::CloseGap || rect_ok;
+                                ui.add_enabled_ui(enabled, |ui| {
+                                    ui.selectable_value(&mut dlg.cut_mode, mode, mode.label())
+                                })
+                                .inner
+                                .on_hover_text(tip)
+                                .on_disabled_hover_text(
+                                    "Close gap needs a single rectangular block of chunks — select a rectangle, or pick Fill hole / Crop",
                                 );
                             }
-                            if ui
-                                .small_button("Corner")
-                                .on_hover_text("Put the old map back in the top-left corner")
-                                .clicked()
-                            {
-                                self.dlg_offset = (0, 0);
-                            }
                         });
-                        ui.end_row();
-                        if dlg.fill == FillMode::Constant {
-                            ui.label(RichText::new("Fill height").color(MUTED));
-                            ui.add(
-                                egui::DragValue::new(&mut dlg.fill_height)
-                                    .range(self.world.min_y()..=self.world.max_y())
-                                    .speed(1)
-                                    .suffix(" Y"),
-                            );
-                            ui.end_row();
-                            ui.label(RichText::new("Fill material").color(MUTED));
-                            egui::ComboBox::from_id_salt("resize_fill_mat")
-                                .width(200.0)
-                                .selected_text(
-                                    TERRAIN_NAMES[usize::from(self.dlg_fill_material.min(9))],
-                                )
-                                .show_ui(ui, |ui| {
-                                    for (i, name) in TERRAIN_NAMES.iter().enumerate() {
-                                        ui.selectable_value(
-                                            &mut self.dlg_fill_material,
-                                            i as u8,
-                                            *name,
-                                        );
-                                    }
+                        if !dlg.sel.is_empty() {
+                            ui.label(RichText::new(dlg.cut_mode.hint()).color(MUTED).small());
+                            if dlg.cut_mode != ops::CutMode::CloseGap {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Cut fill height").color(MUTED));
+                                    ui.add(
+                                        egui::DragValue::new(&mut dlg.cut_fill_height)
+                                            .range(self.world.min_y()..=self.world.max_y())
+                                            .speed(1)
+                                            .suffix(" Y"),
+                                    )
+                                    .on_hover_text(
+                                        "Height of the flat ground left where chunks are removed",
+                                    );
                                 });
-                            ui.end_row();
-                            ui.label(RichText::new("Fill biome").color(MUTED));
-                            egui::ComboBox::from_id_salt("resize_fill_biome")
-                                .width(200.0)
-                                .selected_text(
-                                    self.world
-                                        .biomes
-                                        .get(usize::from(self.dlg_fill_biome))
-                                        .map(|b| b.name.clone())
-                                        .unwrap_or_else(|| "-".into()),
-                                )
-                                .show_ui(ui, |ui| {
-                                    for (i, b) in self.world.biomes.iter().enumerate() {
-                                        ui.selectable_value(
-                                            &mut self.dlg_fill_biome,
-                                            i as u8,
-                                            &b.name,
-                                        );
-                                    }
-                                });
-                            ui.end_row();
+                            }
+                            match ops::cut_chunks_size(ow, oh, &dlg.sel, dlg.cut_mode) {
+                                Ok((cw, ch)) => {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Cutting {} chunk(s) leaves {cw} × {ch} blocks; the resize then makes it {} × {} blocks.",
+                                            dlg.sel.count(),
+                                            dlg.width,
+                                            dlg.height
+                                        ))
+                                        .small()
+                                        .color(MUTED),
+                                    );
+                                }
+                                Err(e) => {
+                                    ui.label(RichText::new(e).color(RED).small());
+                                }
+                            }
+                        }
+                        if let Some(err) = &dlg.error {
+                            ui.label(RichText::new(err).color(RED).small());
                         }
                     });
                 ui.add_space(6.0);
-                ui.label(
-                    RichText::new(format!(
-                        "New size: {} × {} blocks = {} chunks. Memory: about {:.0} MB.",
-                        dlg.width,
-                        dlg.height,
-                        (dlg.width as u64).div_ceil(16) * (dlg.height as u64).div_ceil(16),
-                        dlg.width as f64 * dlg.height as f64 * 10.0 / 1_048_576.0
-                    ))
-                    .small()
-                    .color(MUTED),
-                );
-                if let Some(err) = &dlg.error {
-                    ui.label(RichText::new(err).color(RED).small());
+                ui.separator();
+                let spec = ResizeSpec {
+                    width: dlg.width,
+                    height: dlg.height,
+                    offset_x: self.dlg_offset.0,
+                    offset_z: self.dlg_offset.1,
+                    fill: dlg.fill,
+                    fill_height: dlg.fill_height,
+                    fill_material: self.dlg_fill_material.min(9),
+                    fill_biome: self.dlg_fill_biome,
+                };
+                let valid = ops::validate_resize(&spec);
+                if let Some(err) = valid.as_ref().err() {
+                    ui.label(RichText::new(err.as_str()).color(RED).small());
                 }
-                ui.add_space(4.0);
+                let cut_ok = dlg.sel.is_empty()
+                    || ops::cut_chunks_size(ow, oh, &dlg.sel, dlg.cut_mode).is_ok();
+                let same = dlg.width == ow && dlg.height == oh && self.dlg_offset == (0, 0);
+                let can_apply = valid.is_ok() && cut_ok && (!same || !dlg.sel.is_empty());
                 ui.horizontal(|ui| {
-                    let spec = ResizeSpec {
-                        width: dlg.width,
-                        height: dlg.height,
-                        offset_x: self.dlg_offset.0,
-                        offset_z: self.dlg_offset.1,
-                        fill: dlg.fill,
-                        fill_height: dlg.fill_height,
-                        fill_material: self.dlg_fill_material.min(9),
-                        fill_biome: self.dlg_fill_biome,
+                    let label = if dlg.sel.is_empty() {
+                        "Apply resize".to_string()
+                    } else {
+                        format!("Cut {} chunk(s) + resize", dlg.sel.count())
                     };
-                    let valid = ops::validate_resize(&spec);
-                    if let Some(err) = valid.as_ref().err() {
-                        ui.label(RichText::new(err.as_str()).color(RED).small());
-                    }
-                    let same =
-                        dlg.width == ow && dlg.height == oh && self.dlg_offset == (0, 0);
                     if ui
                         .add_enabled(
-                            valid.is_ok() && !same,
-                            egui::Button::new(RichText::new("Apply resize").strong()),
+                            can_apply,
+                            egui::Button::new(RichText::new(label).strong()),
                         )
                         .clicked()
                     {
@@ -3192,7 +3464,7 @@ impl Editor {
                     }
                     if ui
                         .button("Resample instead…")
-                        .on_hover_text("Scale the contents with the canvas instead of copying/filling (bilinear heights, nearest materials)")
+                        .on_hover_text("Scale the contents with the canvas instead of copying/filling (bilinear heights, nearest materials); any selected chunks are ignored")
                         .clicked()
                     {
                         make_scale = true;
@@ -3201,15 +3473,16 @@ impl Editor {
                         cancel = true;
                     }
                 });
-                if cancel {
-                    self.dlg_resize = None;
-                }
             });
         if make_scale {
             let mut sd = ScaleDialog::new(self);
             sd.width = dlg.width;
             sd.height = dlg.height;
             self.dlg_scale = Some(sd);
+            self.dlg_resize = None;
+            return;
+        }
+        if cancel {
             self.dlg_resize = None;
             return;
         }
@@ -3224,12 +3497,19 @@ impl Editor {
                 fill_material: self.dlg_fill_material.min(9),
                 fill_biome: self.dlg_fill_biome,
             };
-            match self.op_resize(&spec) {
+            let res = if dlg.sel.is_empty() {
+                self.op_resize(&spec)
+            } else {
+                self.op_cut_and_resize(&dlg.sel, dlg.cut_mode, dlg.cut_fill_height, &spec)
+            };
+            match res {
                 Ok(()) => self.dlg_resize = None,
-                Err(e) => dlg.error = Some(e),
+                Err(e) => {
+                    dlg.error = Some(e);
+                    self.dlg_resize = Some(dlg);
+                }
             }
-        }
-        if self.dlg_resize.is_some() && dlg.error.is_some() {
+        } else {
             self.dlg_resize = Some(dlg);
         }
     }
@@ -3240,13 +3520,14 @@ impl Editor {
         };
         let (ow, oh) = (self.world.width, self.world.height);
         let mut dlg = CutDialog {
+            sel: d.sel.clone(),
             x0: d.x0,
             z0: d.z0,
             x1: d.x1,
             z1: d.z1,
             mode: d.mode,
-            chunk: d.chunk,
             fill_height: d.fill_height,
+            grid: d.grid.clone(),
             error: None,
         };
         let mut apply = false;
@@ -3256,145 +3537,184 @@ impl Editor {
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                ui.set_min_width(470.0);
-                ui.label(
-                    RichText::new(format!(
-                        "Map: {ow} × {oh} blocks ({} × {} chunks). Coordinates are blocks from the top-left, x to the right and z down; x1/z1 are exclusive.",
-                        ow.div_ceil(16),
-                        oh.div_ceil(16)
-                    ))
-                    .color(MUTED)
-                    .small(),
-                );
-                ui.add_space(6.0);
-                egui::Grid::new("cut_grid")
-                    .num_columns(2)
-                    .spacing([12.0, 8.0])
+                ui.set_min_width(560.0);
+                let max_h = (ctx.screen_rect().height() - 190.0).max(220.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("cut_dialog_scroll")
+                    .max_height(max_h)
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        ui.label(RichText::new("From X / Z").color(MUTED));
-                        ui.horizontal(|ui| {
-                            ui.add(egui::DragValue::new(&mut dlg.x0).range(0..=ow).speed(8));
-                            ui.label("×");
-                            ui.add(egui::DragValue::new(&mut dlg.z0).range(0..=oh).speed(8));
-                        });
-                        ui.end_row();
-                        ui.label(RichText::new("To X / Z").color(MUTED));
-                        ui.horizontal(|ui| {
-                            ui.add(egui::DragValue::new(&mut dlg.x1).range(0..=ow).speed(8));
-                            ui.label("×");
-                            ui.add(egui::DragValue::new(&mut dlg.z1).range(0..=oh).speed(8));
-                        });
-                        ui.end_row();
-                        ui.label(RichText::new("Chunks").color(MUTED));
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut dlg.chunk, "Snap to whole 16 × 16 chunks")
-                                .on_hover_text("Grow the rectangle to full chunk borders (never cuts a chunk in half)");
-                            if ui
-                                .small_button("Whole map")
-                                .on_hover_text("Select the entire map (useful before cropping to custom bounds)")
-                                .clicked()
-                            {
-                                dlg.x0 = 0;
-                                dlg.z0 = 0;
-                                dlg.x1 = ow;
-                                dlg.z1 = oh;
-                            }
-                        });
-                        ui.end_row();
+                        ui.label(
+                            RichText::new(format!(
+                                "Map: {ow} × {oh} blocks ({} × {} chunks). Every selection is whole 16 × 16 chunks; coordinates are blocks from the top-left, x to the right and z down.",
+                                ow.div_ceil(16),
+                                oh.div_ceil(16)
+                            ))
+                            .color(MUTED)
+                            .small(),
+                        );
+                        ui.add_space(6.0);
+                        if chunkgrid::grid_ui(
+                            ui,
+                            "cut_chunk_grid",
+                            &mut dlg.grid,
+                            &mut dlg.sel,
+                            ow,
+                            oh,
+                        ) {
+                            dlg.error = None;
+                            let b = dlg
+                                .sel
+                                .block_bbox(ow, oh)
+                                .unwrap_or(ops::Rect::new(0, 0, 0, 0));
+                            dlg.x0 = b.x0;
+                            dlg.z0 = b.z0;
+                            dlg.x1 = b.x1;
+                            dlg.z1 = b.z1;
+                        }
+                        ui.add_space(4.0);
+                        // Typed bounds: the chunks touched by the block rectangle are selected
+                        // (snapped outward to whole chunks, matching the grid).
+                        let mut bounds_edited = false;
+                        egui::Grid::new("cut_bounds_grid")
+                            .num_columns(2)
+                            .spacing([12.0, 8.0])
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("From X / Z").color(MUTED));
+                                ui.horizontal(|ui| {
+                                    let a = ui.add(
+                                        egui::DragValue::new(&mut dlg.x0).range(0..=ow).speed(8),
+                                    );
+                                    ui.label("×");
+                                    let b = ui.add(
+                                        egui::DragValue::new(&mut dlg.z0).range(0..=oh).speed(8),
+                                    );
+                                    bounds_edited |= a.changed() || b.changed();
+                                });
+                                ui.end_row();
+                                ui.label(RichText::new("To X / Z").color(MUTED));
+                                ui.horizontal(|ui| {
+                                    let a = ui.add(
+                                        egui::DragValue::new(&mut dlg.x1).range(0..=ow).speed(8),
+                                    );
+                                    ui.label("×");
+                                    let b = ui.add(
+                                        egui::DragValue::new(&mut dlg.z1).range(0..=oh).speed(8),
+                                    );
+                                    bounds_edited |= a.changed() || b.changed();
+                                });
+                                ui.end_row();
+                            });
+                        if bounds_edited {
+                            let r = ops::Rect::new(
+                                dlg.x0.min(dlg.x1),
+                                dlg.z0.min(dlg.z1),
+                                dlg.x0.max(dlg.x1),
+                                dlg.z0.max(dlg.z1),
+                            );
+                            dlg.sel.set_block_rect(ow, oh, r);
+                            let b = dlg
+                                .sel
+                                .block_bbox(ow, oh)
+                                .unwrap_or(ops::Rect::new(0, 0, 0, 0));
+                            dlg.x0 = b.x0;
+                            dlg.z0 = b.z0;
+                            dlg.x1 = b.x1;
+                            dlg.z1 = b.z1;
+                            dlg.error = None;
+                        }
+                        ui.add_space(4.0);
                         ui.label(RichText::new("Action").color(MUTED));
                         ui.horizontal(|ui| {
+                            let rect_ok = dlg.sel.as_rect().is_some();
                             for (mode, tip) in [
-                                (ops::CutMode::Crop, "Keep only the selected rectangle; everything outside is removed and the map shrinks to it"),
-                                (ops::CutMode::CloseGap, "Remove the selection and slide the rest together so no gap remains"),
-                                (ops::CutMode::FillHole, "Keep the map size and flatten the selection to the fill height"),
+                                (
+                                    ops::CutMode::Crop,
+                                    "Keep only the chunk box around the selection; unselected chunks inside it are flattened to flat ground",
+                                ),
+                                (
+                                    ops::CutMode::CloseGap,
+                                    "Remove the selection and slide the rest together so no gap remains; only for a single rectangle of chunks",
+                                ),
+                                (
+                                    ops::CutMode::FillHole,
+                                    "Keep the map size and flatten the selection to the fill height",
+                                ),
                             ] {
-                                ui.selectable_value(&mut dlg.mode, mode, mode.label())
-                                    .on_hover_text(tip);
+                                let enabled = mode != ops::CutMode::CloseGap || rect_ok;
+                                ui.add_enabled_ui(enabled, |ui| {
+                                    ui.selectable_value(&mut dlg.mode, mode, mode.label())
+                                })
+                                .inner
+                                .on_hover_text(tip)
+                                .on_disabled_hover_text(
+                                    "Close gap needs a single rectangular block of chunks — select a rectangle, or pick Crop / Fill hole",
+                                );
                             }
                         });
-                        ui.end_row();
-                    });
-                ui.label(RichText::new(dlg.mode.hint()).color(MUTED).small());
-                if dlg.mode == ops::CutMode::FillHole {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Fill height").color(MUTED));
-                        ui.add(
-                            egui::DragValue::new(&mut dlg.fill_height)
-                                .range(self.world.min_y()..=self.world.max_y())
-                                .speed(1)
-                                .suffix(" Y"),
-                        );
-                    });
-                }
-                ui.add_space(4.0);
-                // Live selection summary: recomputed with the same clipping and snapping as the op.
-                let mut r = ops::Rect::new(
-                    dlg.x0.min(dlg.x1),
-                    dlg.z0.min(dlg.z1),
-                    dlg.x0.max(dlg.x1),
-                    dlg.z0.max(dlg.z1),
-                );
-                if dlg.chunk {
-                    r = r.chunk_aligned();
-                }
-                r = r.clip(ow, oh);
-                let all = r.width() >= ow && r.height() >= oh;
-                let summary = if r.is_empty() {
-                    "Selection: empty (the end must be after the start).".to_string()
-                } else {
-                    format!(
-                        "Selection: {} × {} blocks, {} chunk(s){}.",
-                        r.width(),
-                        r.height(),
-                        ops::chunks_in(r),
-                        if all { " (the whole map)" } else { "" }
-                    )
-                };
-                ui.label(
-                    RichText::new(summary)
-                        .small()
-                        .color(if r.is_empty() || all { RED } else { GREEN }),
-                );
-                let (rw, rh) = match dlg.mode {
-                    ops::CutMode::FillHole => (ow, oh),
-                    ops::CutMode::Crop => (r.width().max(1), r.height().max(1)),
-                    ops::CutMode::CloseGap => {
-                        let full_w = r.width() >= ow;
-                        let full_h = r.height() >= oh;
-                        let nw = if full_w || full_h {
-                            if full_h && !full_w {
-                                ow.saturating_sub(r.width()).max(1)
-                            } else {
-                                ow
-                            }
-                        } else {
-                            ow.saturating_sub(r.width()).max(1)
+                        ui.label(RichText::new(dlg.mode.hint()).color(MUTED).small());
+                        if dlg.mode != ops::CutMode::CloseGap {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Fill height").color(MUTED));
+                                ui.add(
+                                    egui::DragValue::new(&mut dlg.fill_height)
+                                        .range(self.world.min_y()..=self.world.max_y())
+                                        .speed(1)
+                                        .suffix(" Y"),
+                                )
+                                .on_hover_text(
+                                    "Height of the flat ground left where chunks are removed",
+                                );
+                            });
+                        }
+                        ui.add_space(4.0);
+                        let summary = match (dlg.sel.chunk_bbox(), dlg.sel.block_bbox(ow, oh)) {
+                            (Some(_), Some(bb)) => format!(
+                                "Selection: {} of {} chunks ({}, {} × {} blocks at x {}..{}, z {}..{}).",
+                                dlg.sel.count(),
+                                dlg.sel.total(),
+                                if dlg.sel.as_rect().is_some() {
+                                    "one rectangle"
+                                } else {
+                                    "free shape"
+                                },
+                                bb.width(),
+                                bb.height(),
+                                bb.x0,
+                                bb.x1,
+                                bb.z0,
+                                bb.z1
+                            ),
+                            _ => "Selection: empty — click or drag on the grid to pick chunks."
+                                .to_string(),
                         };
-                        let nh = if full_h || full_w {
-                            if full_w && !full_h {
-                                oh.saturating_sub(r.height()).max(1)
-                            } else {
-                                oh
+                        ui.label(RichText::new(summary).small().color(MUTED));
+                        match ops::cut_chunks_size(ow, oh, &dlg.sel, dlg.mode) {
+                            Ok((rw, rh)) => {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Resulting map: {rw} × {rh} blocks."
+                                    ))
+                                    .small()
+                                    .color(GREEN),
+                                );
                             }
-                        } else {
-                            oh.saturating_sub(r.height()).max(1)
-                        };
-                        (nw, nh)
-                    }
-                };
-                ui.label(
-                    RichText::new(format!("Resulting map: {rw} × {rh} blocks."))
-                        .small()
-                        .color(MUTED),
-                );
-                if let Some(err) = &dlg.error {
-                    ui.label(RichText::new(err).color(RED).small());
-                }
-                ui.add_space(4.0);
+                            Err(e) => {
+                                ui.label(RichText::new(e).color(RED).small());
+                            }
+                        }
+                        if let Some(err) = &dlg.error {
+                            ui.label(RichText::new(err).color(RED).small());
+                        }
+                    });
+                ui.add_space(6.0);
+                ui.separator();
+                let can_apply =
+                    ops::cut_chunks_size(ow, oh, &dlg.sel, dlg.mode).is_ok();
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(
-                            !r.is_empty() && !all,
+                            can_apply,
                             egui::Button::new(RichText::new("Apply").strong()),
                         )
                         .clicked()
@@ -3405,23 +3725,20 @@ impl Editor {
                         cancel = true;
                     }
                 });
-                if cancel {
-                    self.dlg_cut = None;
-                }
             });
-        if apply {
-            let rect = ops::Rect::new(
-                dlg.x0.min(dlg.x1),
-                dlg.z0.min(dlg.z1),
-                dlg.x0.max(dlg.x1),
-                dlg.z0.max(dlg.z1),
-            );
-            match self.op_cut(rect, dlg.mode, dlg.chunk, dlg.fill_height) {
-                Ok(()) => self.dlg_cut = None,
-                Err(e) => dlg.error = Some(e),
-            }
+        if cancel {
+            self.dlg_cut = None;
+            return;
         }
-        if self.dlg_cut.is_some() && dlg.error.is_some() {
+        if apply {
+            match self.op_cut_chunks(&dlg.sel, dlg.mode, dlg.fill_height) {
+                Ok(()) => self.dlg_cut = None,
+                Err(e) => {
+                    dlg.error = Some(e);
+                    self.dlg_cut = Some(dlg);
+                }
+            }
+        } else {
             self.dlg_cut = Some(dlg);
         }
     }
@@ -3542,14 +3859,20 @@ impl Editor {
                     self.dlg_smooth = None;
                 }
             });
+        if cancel {
+            self.dlg_smooth = None;
+            return;
+        }
         if apply {
             let (op, amount, seed) = (dlg.op, dlg.amount, dlg.seed);
             match self.op_global(op, amount, seed) {
                 Ok(()) => self.dlg_smooth = None,
-                Err(e) => dlg.error = Some(e),
+                Err(e) => {
+                    dlg.error = Some(e);
+                    self.dlg_smooth = Some(dlg);
+                }
             }
-        }
-        if self.dlg_smooth.is_some() && dlg.error.is_some() {
+        } else {
             self.dlg_smooth = Some(dlg);
         }
     }
@@ -3665,13 +3988,19 @@ impl Editor {
                     self.dlg_scale = None;
                 }
             });
+        if cancel {
+            self.dlg_scale = None;
+            return;
+        }
         if apply {
             match self.op_scale(dlg.width, dlg.height) {
                 Ok(()) => self.dlg_scale = None,
-                Err(e) => dlg.error = Some(e),
+                Err(e) => {
+                    dlg.error = Some(e);
+                    self.dlg_scale = Some(dlg);
+                }
             }
-        }
-        if self.dlg_scale.is_some() && dlg.error.is_some() {
+        } else {
             self.dlg_scale = Some(dlg);
         }
     }
@@ -7747,6 +8076,126 @@ mod tests {
         assert!(ed.undo());
         assert_eq!((ed.world.width, ed.world.height), (64, 64));
         assert!(painted(&ed, 64, 48, 30));
+    }
+
+    #[test]
+    fn op_cut_chunks_is_one_undo_step_and_carries_layers() {
+        let mut ed = editor(Tool::Material);
+        ed.layer_act(LayerPanelAct::Add);
+        // Paint in chunk (3,1) and chunk (1,1) on a 64 x 64 map (4 x 4 chunks).
+        ed.layers.layers[0].materials.insert(30 * 64 + 48, 2);
+        ed.layers.layers[0].materials.insert(30 * 64 + 20, 3);
+        ed.refresh_layers();
+        let paints = |ed: &Editor, k: u32| ed.layers.layers[0].materials.contains_key(&k);
+
+        // Fill hole on a free-shape selection: chunks (3,1) and (0,0).
+        let mut sel = ops::ChunkSel::for_map(64, 64);
+        sel.set(3, 1, true);
+        sel.set(0, 0, true);
+        let undos = ed.undo.len();
+        ed.op_cut_chunks(&sel, ops::CutMode::FillHole, 55).unwrap();
+        assert_eq!(ed.undo.len(), undos + 1, "cut must be a single undo step");
+        assert_eq!((ed.world.width, ed.world.height), (64, 64));
+        assert_eq!(ed.base_world().heights[30 * 64 + 48], 55.0);
+        assert_eq!(ed.base_world().heights[30 * 64 + 20], 70.0);
+        assert!(
+            !paints(&ed, 30 * 64 + 48),
+            "paint in a removed chunk is gone"
+        );
+        assert!(paints(&ed, 30 * 64 + 20), "paint outside the cut stays");
+        assert!(ed.undo());
+        assert_eq!(ed.base_world().heights[30 * 64 + 48], 70.0);
+        assert!(paints(&ed, 30 * 64 + 48));
+
+        // Close gap on a chunk band (x 16..32, full height): the map gets 16 blocks narrower
+        // and the paint at x=48 slides left to x=32.
+        let mut band = ops::ChunkSel::for_map(64, 64);
+        band.set_chunk_rect(1, 0, 2, 4);
+        ed.op_cut_chunks(&band, ops::CutMode::CloseGap, 70).unwrap();
+        assert_eq!((ed.world.width, ed.world.height), (48, 64));
+        assert!(paints(&ed, 30 * 48 + 32), "paint should slide 16 left");
+        assert_eq!(ed.world.mat[30 * 48 + 32], 2);
+        assert!(ed.undo());
+        assert_eq!((ed.world.width, ed.world.height), (64, 64));
+        assert!(paints(&ed, 30 * 64 + 48));
+        assert_eq!(ed.world.mat[30 * 64 + 48], 2);
+
+        // Non-rectangular Close gap is refused without leaving an undo step behind.
+        let mut free = ops::ChunkSel::for_map(64, 64);
+        free.set(0, 0, true);
+        free.set(1, 0, true);
+        free.set(0, 1, true);
+        let undos = ed.undo.len();
+        assert!(ed.op_cut_chunks(&free, ops::CutMode::CloseGap, 70).is_err());
+        assert_eq!(ed.undo.len(), undos);
+        // Inverting a single-chunk selection selects the other 15 chunks (still not a rectangle).
+        free.clear();
+        free.set(1, 1, true);
+        free.invert();
+        assert_eq!(free.count(), 15);
+        assert!(free.as_rect().is_none());
+    }
+
+    #[test]
+    fn op_cut_and_resize_cuts_first_then_resizes_as_one_undo_step() {
+        let mut ed = editor(Tool::Material);
+        ed.layer_act(LayerPanelAct::Add);
+        ed.layers.layers[0].materials.insert(5 * 64 + 5, 2); // chunk (0,0) - cut
+        ed.layers.layers[0].materials.insert(20 * 64 + 20, 3); // chunk (1,1) - kept
+        ed.refresh_layers();
+        let paints = |ed: &Editor, k: u32| ed.layers.layers[0].materials.contains_key(&k);
+
+        let mut sel = ops::ChunkSel::for_map(64, 64);
+        sel.set(0, 0, true);
+        let spec = ResizeSpec {
+            width: 32,
+            height: 32,
+            offset_x: 0,
+            offset_z: 0,
+            fill: FillMode::Clamp,
+            fill_height: 70,
+            fill_material: 0,
+            fill_biome: 0,
+        };
+        let undos = ed.undo.len();
+        ed.op_cut_and_resize(&sel, ops::CutMode::FillHole, 55, &spec)
+            .unwrap();
+        assert_eq!(ed.undo.len(), undos + 1, "cut + resize is one undo step");
+        assert_eq!((ed.world.width, ed.world.height), (32, 32));
+        // Chunk (0,0) was flattened to 55 before the resize kept the top-left 32 x 32.
+        assert_eq!(ed.base_world().heights[5 * 32 + 5], 55.0);
+        assert_eq!(ed.base_world().heights[20 * 32 + 20], 70.0);
+        assert!(!paints(&ed, 5 * 32 + 5), "paint in the cut chunk is gone");
+        assert!(paints(&ed, 20 * 32 + 20), "paint in the kept area stays");
+
+        // One undo restores both the cut and the resize (size, height and layer paint).
+        assert!(ed.undo());
+        assert_eq!((ed.world.width, ed.world.height), (64, 64));
+        assert_eq!(ed.base_world().heights[5 * 64 + 5], 70.0);
+        assert!(paints(&ed, 5 * 64 + 5));
+        assert!(paints(&ed, 20 * 64 + 20));
+
+        // With an empty selection the op is a plain resize.
+        let empty = ops::ChunkSel::for_map(64, 64);
+        let spec48 = ResizeSpec {
+            width: 48,
+            height: 48,
+            ..spec.clone()
+        };
+        ed.op_cut_and_resize(&empty, ops::CutMode::FillHole, 55, &spec48)
+            .unwrap();
+        assert_eq!((ed.world.width, ed.world.height), (48, 48));
+        assert_eq!(ed.base_world().heights[5 * 48 + 5], 70.0);
+        assert!(paints(&ed, 5 * 48 + 5));
+
+        // Cutting every chunk is refused before any undo snapshot is taken.
+        let mut all = ops::ChunkSel::for_map(48, 48);
+        all.select_all();
+        let undos = ed.undo.len();
+        assert!(ed
+            .op_cut_and_resize(&all, ops::CutMode::FillHole, 55, &spec48)
+            .is_err());
+        assert_eq!(ed.undo.len(), undos);
     }
 
     #[test]

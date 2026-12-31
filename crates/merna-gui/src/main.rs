@@ -12,6 +12,7 @@
 
 mod biomepreview;
 mod brush;
+mod chunkgrid;
 mod editor;
 mod features3d;
 mod icons;
