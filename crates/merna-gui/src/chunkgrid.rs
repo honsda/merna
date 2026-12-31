@@ -1,52 +1,78 @@
 //! Per-chunk selection grid shared by the map dialogs (Cut / Crop and Resize).
 //!
-//! The grid shows the whole map as 16 x 16-block chunks. Clicking a chunk toggles it; holding
-//! the primary button and dragging paints the same state (select or deselect) over every chunk
-//! the pointer crosses. A row of buttons selects everything, clears the selection or inverts it.
+//! The grid draws the actual top-down terrain preview of the map with a 16 x 16-block chunk
+//! grid on top. Left click toggles a chunk; holding the left button and dragging paints the
+//! same state (select or deselect) over every chunk the pointer crosses. The mouse wheel zooms
+//! around the pointer, right-drag (or middle-drag) pans, and a row of buttons selects
+//! everything, clears the selection or inverts it.
 
 use crate::ops::{ChunkSel, CHUNK};
+use crate::world::WorldMap;
 use crate::MUTED;
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
 
-const BG: Color32 = Color32::from_rgb(22, 26, 33);
+const BG: Color32 = Color32::from_rgb(16, 19, 25);
 const OFF_A: Color32 = Color32::from_rgb(42, 48, 58);
 const OFF_B: Color32 = Color32::from_rgb(50, 57, 69);
-const ON_A: Color32 = Color32::from_rgb(66, 140, 242);
-const ON_B: Color32 = Color32::from_rgb(86, 158, 252);
+const SELECT: Color32 = Color32::from_rgba_premultiplied(36, 96, 190, 120);
+const SELECT_EDGE: Color32 = Color32::from_rgb(120, 190, 255);
 const HOVER: Color32 = Color32::from_rgb(255, 214, 102);
-const PARTIAL: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 96);
+const GRID_LINE: Color32 = Color32::from_rgba_premultiplied(255, 255, 255, 38);
 const BORDER: Color32 = Color32::from_rgb(92, 102, 118);
 
-/// Largest viewport of the grid in the dialog (the rest scrolls when zoomed in).
-const VIEW_MAX_W: f32 = 600.0;
-const VIEW_MAX_H: f32 = 260.0;
-/// Cell size limits in pixels.
-const MIN_CELL: f32 = 2.0;
-const MAX_CELL: f32 = 48.0;
-/// Below this cell size the checkerboard is skipped and selected runs are drawn instead, so a
-/// map with hundreds of chunks stays cheap to draw.
+/// Largest size of the map view in the dialog.
+const VIEW_MAX_W: f32 = 660.0;
+const VIEW_MAX_H: f32 = 380.0;
+const VIEW_MIN_H: f32 = 180.0;
+/// Zoom limits relative to "fit the whole map in the view" (1.0 = fit).
+const ZOOM_MIN: f32 = 0.5;
+const ZOOM_MAX: f32 = 64.0;
+/// Below this chunk cell size the checkerboard fallback is skipped and grid lines hidden.
 const CHECKER_CELL: f32 = 6.0;
+const GRID_LINES_MIN_CELL: f32 = 3.0;
 
-/// Interaction state of one grid widget (zoom and the active drag paint).
+/// Interaction state of one grid widget (zoom, pan and the active drag paint).
 #[derive(Clone, Debug)]
 pub struct ChunkGridState {
-    /// Zoom multiplier on the fitted cell size (1.0 = fit to the viewport).
+    /// Zoom multiplier on the fitted scale (1.0 = the whole map fits in the view).
     pub zoom: f32,
+    /// Pan offset of the map centre from the view centre, in screen pixels.
+    pub pan: Vec2,
     /// Paint value (`true` = select, `false` = deselect) while the primary button is held on
     /// the grid; `None` when no drag is active.
     drag: Option<bool>,
     /// Last cell painted during the current drag (for interpolating fast pointer moves).
     last: Option<(u32, u32)>,
+    /// Right/middle button pan in progress.
+    panning: bool,
 }
 
 impl Default for ChunkGridState {
     fn default() -> Self {
         ChunkGridState {
             zoom: 1.0,
+            pan: Vec2::ZERO,
             drag: None,
             last: None,
+            panning: false,
         }
     }
+}
+
+impl ChunkGridState {
+    /// Reset zoom and pan so the whole map fits the view again.
+    pub fn fit(&mut self) {
+        self.zoom = 1.0;
+        self.pan = Vec2::ZERO;
+    }
+}
+
+/// Render the current map into a texture for the chunk grid background.
+pub fn terrain_texture(ctx: &egui::Context, world: &WorldMap, name: &str) -> egui::TextureHandle {
+    let p = crate::world::render_preview(world, 1536);
+    let img =
+        egui::ColorImage::from_rgba_unmultiplied([p.width.max(1), p.height.max(1)], &p.pixels);
+    ctx.load_texture(name, img, egui::TextureOptions::LINEAR)
 }
 
 /// Cells on the line from `a` to `b` (Bresenham), so a fast drag does not skip chunks.
@@ -77,9 +103,15 @@ fn line_cells(a: (u32, u32), b: (u32, u32)) -> Vec<(u32, u32)> {
     out
 }
 
+fn clamp_zoom(z: f32) -> f32 {
+    z.clamp(ZOOM_MIN, ZOOM_MAX)
+}
+
 /// Draw the chunk grid for a `map_w` x `map_h` block map and let the user edit `sel`.
 ///
-/// Returns `true` when the selection changed this frame (click, drag or a button).
+/// `terrain` is the map preview texture drawn under the grid (when `None`, chunk cells show a
+/// plain checkerboard). Returns `true` when the selection changed this frame (click, drag or a
+/// button).
 pub fn grid_ui(
     ui: &mut egui::Ui,
     id: &str,
@@ -87,18 +119,20 @@ pub fn grid_ui(
     sel: &mut ChunkSel,
     map_w: u32,
     map_h: u32,
+    terrain: Option<&egui::TextureHandle>,
 ) -> bool {
     let cols = sel.cols.max(1);
     let rows = sel.rows.max(1);
+    let (mw, mh) = (map_w.max(1) as f32, map_h.max(1) as f32);
     let mut changed = false;
 
-    // --- header: title + zoom controls ------------------------------------------------
+    // --- header: hint + zoom controls --------------------------------------------------
     let view_w = ui.available_width().clamp(240.0, VIEW_MAX_W);
-    let fit = ((view_w - 2.0) / cols as f32).min((VIEW_MAX_H - 2.0) / rows as f32);
+    let view_h = (view_w * mh / mw).clamp(VIEW_MIN_H, VIEW_MAX_H);
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(format!(
-                "Chunk grid: {cols} × {rows} chunks (16 × 16 blocks). Click a chunk or drag to select."
+                "Chunk grid: {cols} × {rows} chunks (16 × 16 blocks). Click or drag to select; wheel zooms, right-drag pans."
             ))
             .small()
             .color(MUTED),
@@ -106,223 +140,303 @@ pub fn grid_ui(
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if ui
                 .small_button("Fit")
-                .on_hover_text("Fit the whole map in the view")
+                .on_hover_text("Fit the whole map in the view (reset zoom and pan)")
                 .clicked()
             {
-                state.zoom = 1.0;
+                state.fit();
             }
-            if ui
-                .small_button("+")
-                .on_hover_text("Zoom in")
-                .clicked()
-            {
-                state.zoom = (state.zoom * 1.5).min(32.0);
+            if ui.small_button("+").on_hover_text("Zoom in").clicked() {
+                state.zoom = clamp_zoom(state.zoom * 1.5);
             }
-            if ui
-                .small_button("−")
-                .on_hover_text("Zoom out")
-                .clicked()
-            {
-                state.zoom = (state.zoom / 1.5).max(0.5);
+            if ui.small_button("−").on_hover_text("Zoom out").clicked() {
+                state.zoom = clamp_zoom(state.zoom / 1.5);
             }
-            let cell = (fit * state.zoom).clamp(MIN_CELL, MAX_CELL);
             ui.label(
                 RichText::new(format!("{:.0}%", state.zoom * 100.0))
                     .small()
                     .color(MUTED),
             )
-            .on_hover_text(format!("Cell size: {cell:.1} px"));
+            .on_hover_text("Zoom relative to the whole map fitting the view");
         });
     });
 
-    let cell = (fit * state.zoom).clamp(MIN_CELL, MAX_CELL);
-    let grid_w = cols as f32 * cell;
-    let grid_h = rows as f32 * cell;
-    let view_h = (grid_h + 1.0).clamp(48.0, VIEW_MAX_H);
+    let (view_rect, resp) = ui
+        .push_id(id, |ui| {
+            ui.allocate_exact_size(Vec2::new(view_w, view_h), Sense::click_and_drag())
+        })
+        .inner;
+    let painter = ui.painter_at(view_rect);
+    painter.rect_filled(view_rect, 0.0, BG);
 
-    // --- scrollable grid viewport -----------------------------------------------------
-    egui::ScrollArea::both()
-        .id_salt(format!("{id}_scroll"))
-        .max_width(view_w)
-        .max_height(view_h)
-        .auto_shrink([false, false])
-        .drag_to_scroll(false)
-        .show(ui, |ui| {
-            let (rect, resp) =
-                ui.allocate_exact_size(Vec2::new(grid_w, grid_h), Sense::click_and_drag());
-            let painter = ui.painter_at(rect);
-            painter.rect_filled(rect, 0.0, BG);
-
-            // Visible cell range (culled against the scroll viewport clip rect).
-            let clip = ui.clip_rect();
-            let cx0 =
-                (((clip.min.x - rect.min.x) / cell).floor() as i64).clamp(0, cols as i64) as u32;
-            let cx1 =
-                (((clip.max.x - rect.min.x) / cell).ceil() as i64).clamp(0, cols as i64) as u32;
-            let cy0 =
-                (((clip.min.y - rect.min.y) / cell).floor() as i64).clamp(0, rows as i64) as u32;
-            let cy1 =
-                (((clip.max.y - rect.min.y) / cell).ceil() as i64).clamp(0, rows as i64) as u32;
-
-            let cell_rect = |cx: u32, cy: u32| -> Rect {
-                Rect::from_min_size(
-                    rect.min + Vec2::new(cx as f32 * cell, cy as f32 * cell),
-                    Vec2::splat(cell),
-                )
-            };
-
-            if cell >= CHECKER_CELL {
-                let shrink = if cell >= 10.0 { 0.5 } else { 0.25 };
-                for cy in cy0..cy1 {
-                    for cx in cx0..cx1 {
-                        let on = sel.get(cx, cy);
-                        let color = match (on, (cx + cy) % 2 == 0) {
-                            (true, true) => ON_A,
-                            (true, false) => ON_B,
-                            (false, true) => OFF_A,
-                            (false, false) => OFF_B,
-                        };
-                        painter.rect_filled(cell_rect(cx, cy).shrink(shrink), 0.0, color);
-                    }
-                }
+    // --- frame input --------------------------------------------------------------------
+    let (
+        pointer,
+        primary_pressed,
+        primary_down,
+        secondary_pressed,
+        secondary_down,
+        middle_pressed,
+        middle_down,
+        delta,
+        scroll,
+    ) = ui.input(|i| {
+        (
+            i.pointer.latest_pos(),
+            i.pointer.primary_pressed(),
+            i.pointer.primary_down(),
+            i.pointer.secondary_pressed(),
+            i.pointer.secondary_down(),
+            i.pointer.button_pressed(egui::PointerButton::Middle),
+            i.pointer.button_down(egui::PointerButton::Middle),
+            i.pointer.delta(),
+            if i.raw_scroll_delta.y != 0.0 {
+                i.raw_scroll_delta.y
             } else {
-                // Tiny cells: merge each row's selected chunks into runs.
-                for cy in cy0..cy1 {
-                    let mut run: Option<u32> = None;
-                    for cx in cx0..=cx1 {
-                        let on = cx < cx1 && sel.get(cx, cy);
-                        match (run, on) {
-                            (None, true) => run = Some(cx),
-                            (Some(start), false) => {
-                                let r = Rect::from_min_max(
-                                    Pos2::new(
-                                        rect.min.x + start as f32 * cell,
-                                        rect.min.y + cy as f32 * cell,
-                                    ),
-                                    Pos2::new(
-                                        rect.min.x + cx as f32 * cell,
-                                        rect.min.y + (cy + 1) as f32 * cell,
-                                    ),
-                                );
-                                painter.rect_filled(r, 0.0, ON_A);
-                                run = None;
-                            }
-                            _ => {}
-                        }
-                    }
+                i.smooth_scroll_delta.y
+            },
+        )
+    });
+    let over = pointer.map(|p| view_rect.contains(p)).unwrap_or(false);
+
+    let fit = ((view_w - 8.0) / mw).min((view_h - 8.0) / mh).max(0.0001);
+    let center = view_rect.center();
+    let map_c = Vec2::new(mw * 0.5, mh * 0.5);
+    let mut scale = fit * state.zoom;
+    let block_at = |p: Pos2, pan: Vec2, scale: f32| -> (f32, f32) {
+        let q = p - center - pan;
+        (map_c.x + q.x / scale, map_c.y + q.y / scale)
+    };
+
+    // Mouse wheel zooms around the pointer.
+    if over && scroll != 0.0 && !state.panning {
+        if let Some(p) = pointer {
+            let (bx, bz) = block_at(p, state.pan, scale);
+            state.zoom = clamp_zoom(state.zoom * (scroll * 0.0035).exp());
+            scale = fit * state.zoom;
+            // Keep the block under the pointer where it is.
+            state.pan = p - center - Vec2::new((bx - map_c.x) * scale, (bz - map_c.y) * scale);
+        }
+    }
+
+    // Right-drag (or middle-drag) pans the map.
+    if (secondary_pressed || middle_pressed) && over && !primary_down {
+        state.panning = true;
+    }
+    if state.panning {
+        if secondary_down || middle_down {
+            state.pan += delta;
+        } else {
+            state.panning = false;
+        }
+    }
+    // Keep at least a sliver of the map inside the view.
+    let max_pan_x = (mw * scale * 0.5 + view_w * 0.5 - 32.0).max(0.0);
+    let max_pan_y = (mh * scale * 0.5 + view_h * 0.5 - 32.0).max(0.0);
+    state.pan.x = state.pan.x.clamp(-max_pan_x, max_pan_x);
+    state.pan.y = state.pan.y.clamp(-max_pan_y, max_pan_y);
+
+    // --- left-drag selection ------------------------------------------------------------
+    let pan = state.pan;
+    let to_screen = |bx: f32, bz: f32| -> Pos2 {
+        center + pan + Vec2::new((bx - map_c.x) * scale, (bz - map_c.y) * scale)
+    };
+    let chunk_of_block = |bx: f32, bz: f32| -> (u32, u32) {
+        (
+            ((bx / CHUNK as f32).floor() as i64).clamp(0, cols as i64 - 1) as u32,
+            ((bz / CHUNK as f32).floor() as i64).clamp(0, rows as i64 - 1) as u32,
+        )
+    };
+    if !primary_down {
+        state.drag = None;
+        state.last = None;
+    }
+    if primary_pressed && !state.panning {
+        if let Some(p) = pointer {
+            if view_rect.contains(p) {
+                let (bx, bz) = block_at(p, state.pan, scale);
+                if bx >= 0.0 && bz >= 0.0 && bx < mw && bz < mh {
+                    let (cx, cy) = chunk_of_block(bx, bz);
+                    let on = !sel.get(cx, cy);
+                    sel.set(cx, cy, on);
+                    changed = true;
+                    state.drag = Some(on);
+                    state.last = Some((cx, cy));
                 }
             }
-
-            // Shade the part of the last column/row that lies outside the real map (the map
-            // size is not always a multiple of 16 blocks).
-            let rem_x = map_w % CHUNK;
-            if rem_x != 0 && cols > 0 {
-                let x =
-                    rect.min.x + (cols - 1) as f32 * cell + cell * (rem_x as f32 / CHUNK as f32);
-                let shade = Rect::from_min_max(
-                    Pos2::new(x, rect.min.y),
-                    Pos2::new(rect.min.x + grid_w, rect.min.y + grid_h),
-                );
-                painter.rect_filled(shade, 0.0, PARTIAL);
-            }
-            let rem_z = map_h % CHUNK;
-            if rem_z != 0 && rows > 0 {
-                let z =
-                    rect.min.y + (rows - 1) as f32 * cell + cell * (rem_z as f32 / CHUNK as f32);
-                let shade = Rect::from_min_max(
-                    Pos2::new(rect.min.x, z),
-                    Pos2::new(rect.min.x + grid_w, rect.min.y + grid_h),
-                );
-                painter.rect_filled(shade, 0.0, PARTIAL);
-            }
-
-            painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
-
-            // --- pointer interaction ---------------------------------------------------
-            let (pos, pressed, down) = ui.input(|i| {
-                (
-                    i.pointer.latest_pos(),
-                    i.pointer.primary_pressed(),
-                    i.pointer.primary_down(),
-                )
-            });
-            let cell_at = |p: Pos2| -> (u32, u32) {
-                let cx = ((p.x - rect.min.x) / cell)
-                    .floor()
-                    .clamp(0.0, (cols - 1) as f32) as u32;
-                let cy = ((p.y - rect.min.y) / cell)
-                    .floor()
-                    .clamp(0.0, (rows - 1) as f32) as u32;
-                (cx, cy)
-            };
-
-            if !down {
-                state.drag = None;
-                state.last = None;
-            }
-            if pressed {
-                if let Some(p) = pos {
-                    if rect.contains(p) && resp.hovered() {
-                        let (cx, cy) = cell_at(p);
-                        let on = !sel.get(cx, cy);
-                        if sel.get(cx, cy) != on {
+        }
+    } else if primary_down {
+        if let (Some(on), Some(p)) = (state.drag, pointer) {
+            if view_rect.contains(p) {
+                let (bx, bz) = block_at(p, state.pan, scale);
+                let (cx, cy) = chunk_of_block(bx, bz);
+                let cur = (cx, cy);
+                if state.last != Some(cur) {
+                    let from = state.last.unwrap_or(cur);
+                    for (cx, cy) in line_cells(from, cur) {
+                        if cx < cols && cy < rows && sel.get(cx, cy) != on {
                             sel.set(cx, cy, on);
                             changed = true;
                         }
-                        state.drag = Some(on);
-                        state.last = Some((cx, cy));
                     }
+                    state.last = Some(cur);
                 }
-            } else if down {
-                if let (Some(on), Some(p)) = (state.drag, pos) {
-                    let clamped = Pos2::new(
-                        p.x.clamp(rect.min.x, rect.max.x - 0.001),
-                        p.y.clamp(rect.min.y, rect.max.y - 0.001),
-                    );
-                    let cur = cell_at(clamped);
-                    if state.last != Some(cur) {
-                        let from = state.last.unwrap_or(cur);
-                        for (cx, cy) in line_cells(from, cur) {
-                            if cx < cols && cy < rows && sel.get(cx, cy) != on {
-                                sel.set(cx, cy, on);
-                                changed = true;
-                            }
-                        }
-                        state.last = Some(cur);
+            }
+        }
+    }
+
+    // --- drawing ------------------------------------------------------------------------
+    let map_rect = Rect::from_min_max(to_screen(0.0, 0.0), to_screen(mw, mh));
+
+    // Visible chunk range from the corners of the view.
+    let (vx0, vz0) = block_at(view_rect.min, state.pan, scale);
+    let (vx1, vz1) = block_at(view_rect.max, state.pan, scale);
+    let c = CHUNK as f32;
+    let cx0 = (vx0 / c).floor().clamp(0.0, cols as f32) as u32;
+    let cx1 = (vx1 / c).ceil().clamp(0.0, cols as f32) as u32;
+    let cy0 = (vz0 / c).floor().clamp(0.0, rows as f32) as u32;
+    let cy1 = (vz1 / c).ceil().clamp(0.0, rows as f32) as u32;
+    let chunk_rect = |cx: u32, cy: u32| -> Rect {
+        Rect::from_min_max(
+            to_screen(cx as f32 * c, cy as f32 * c),
+            to_screen((cx + 1) as f32 * c, (cy + 1) as f32 * c),
+        )
+    };
+    let cell = scale * c;
+
+    // Terrain preview under the grid.
+    if let Some(tex) = terrain {
+        let uv = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0));
+        painter.image(tex.id(), map_rect, uv, Color32::WHITE);
+    } else {
+        // No preview yet: a plain checkerboard so unselected chunks are still visible.
+        let shrink = if cell >= 10.0 { 0.5 } else { 0.25 };
+        if cell >= CHECKER_CELL {
+            for cy in cy0..cy1 {
+                for cx in cx0..cx1 {
+                    let on = sel.get(cx, cy);
+                    let color = match (on, (cx + cy) % 2 == 0) {
+                        (true, true) => Color32::from_rgb(66, 140, 242),
+                        (true, false) => Color32::from_rgb(86, 158, 252),
+                        (false, true) => OFF_A,
+                        (false, false) => OFF_B,
+                    };
+                    painter.rect_filled(chunk_rect(cx, cy).shrink(shrink), 0.0, color);
+                }
+            }
+        } else {
+            for cy in cy0..cy1 {
+                for cx in cx0..cx1 {
+                    if sel.get(cx, cy) {
+                        painter.rect_filled(
+                            chunk_rect(cx, cy),
+                            0.0,
+                            Color32::from_rgb(66, 140, 242),
+                        );
                     }
                 }
             }
+        }
+    }
 
-            // Hover outline + tooltip for the chunk under the pointer.
-            let mut tip = None;
-            if let Some(p) = pos {
-                if rect.contains(p) && resp.hovered() {
-                    let (cx, cy) = cell_at(p);
-                    let hover = cell_rect(cx, cy);
+    // Selected chunks: translucent blue wash plus a bright outline around the selection.
+    for cy in cy0..cy1 {
+        for cx in cx0..cx1 {
+            if !sel.get(cx, cy) {
+                continue;
+            }
+            let r = chunk_rect(cx, cy).intersect(map_rect).intersect(view_rect);
+            if r.width() > 0.0 && r.height() > 0.0 {
+                painter.rect_filled(r, 0.0, SELECT);
+            }
+            // Outline the outer edges of the selection (where the neighbour is not selected).
+            let line = Stroke::new(1.5_f32, SELECT_EDGE);
+            let edges = [
+                (
+                    cx == 0 || !sel.get(cx - 1, cy),
+                    [r.left_top(), r.left_bottom()],
+                ),
+                (
+                    cx + 1 >= cols || !sel.get(cx + 1, cy),
+                    [r.right_top(), r.right_bottom()],
+                ),
+                (
+                    cy == 0 || !sel.get(cx, cy - 1),
+                    [r.left_top(), r.right_top()],
+                ),
+                (
+                    cy + 1 >= rows || !sel.get(cx, cy + 1),
+                    [r.left_bottom(), r.right_bottom()],
+                ),
+            ];
+            for (on_edge, pts) in edges {
+                if on_edge && r.width() > 0.0 && r.height() > 0.0 {
+                    painter.line_segment(pts, line);
+                }
+            }
+        }
+    }
+
+    // Chunk grid lines over the map.
+    if cell >= GRID_LINES_MIN_CELL {
+        let stroke = Stroke::new(1.0_f32, GRID_LINE);
+        let y0 = map_rect.min.y.max(view_rect.min.y);
+        let y1 = map_rect.max.y.min(view_rect.max.y);
+        for cx in cx0..=cx1 {
+            let x = to_screen(cx as f32 * c, 0.0).x;
+            if x >= view_rect.min.x && x <= view_rect.max.x {
+                painter.line_segment([Pos2::new(x, y0), Pos2::new(x, y1)], stroke);
+            }
+        }
+        let x0 = map_rect.min.x.max(view_rect.min.x);
+        let x1 = map_rect.max.x.min(view_rect.max.x);
+        for cy in cy0..=cy1 {
+            let y = to_screen(0.0, cy as f32 * c).y;
+            if y >= view_rect.min.y && y <= view_rect.max.y {
+                painter.line_segment([Pos2::new(x0, y), Pos2::new(x1, y)], stroke);
+            }
+        }
+    }
+    // Highlight the real map edge (last chunks can be partial).
+    let edge_rect = map_rect.intersect(view_rect);
+    if edge_rect.width() > 0.0 && edge_rect.height() > 0.0 {
+        painter.rect_stroke(
+            edge_rect,
+            0.0,
+            Stroke::new(1.5_f32, BORDER),
+            StrokeKind::Inside,
+        );
+    }
+
+    // Hover outline + tooltip for the chunk under the pointer.
+    if let Some(p) = pointer {
+        if over && !state.panning && state.drag.is_none() {
+            let (bx, bz) = block_at(p, state.pan, scale);
+            if bx >= 0.0 && bz >= 0.0 && bx < mw && bz < mh {
+                let (cx, cy) = chunk_of_block(bx, bz);
+                let hover = chunk_rect(cx, cy).intersect(map_rect).intersect(view_rect);
+                if hover.width() > 0.0 && hover.height() > 0.0 {
                     painter.rect_stroke(
                         hover,
                         0.0,
-                        Stroke::new(1.5_f32, HOVER),
+                        Stroke::new(2.0_f32, HOVER),
                         StrokeKind::Inside,
                     );
-                    let bx0 = cx * CHUNK;
-                    let bz0 = cy * CHUNK;
-                    let bx1 = (bx0 + CHUNK).min(map_w);
-                    let bz1 = (bz0 + CHUNK).min(map_h);
-                    tip = Some(format!(
-                        "Chunk ({cx}, {cy}) · blocks x {bx0}..{bx1}, z {bz0}..{bz1} — {}",
-                        if sel.get(cx, cy) {
-                            "selected (click to deselect)"
-                        } else {
-                            "not selected (click to select)"
-                        }
-                    ));
                 }
+                let bx0 = cx * CHUNK;
+                let bz0 = cy * CHUNK;
+                let bx1 = (bx0 + CHUNK).min(map_w);
+                let bz1 = (bz0 + CHUNK).min(map_h);
+                resp.on_hover_text(format!(
+                    "Chunk ({cx}, {cy}) · blocks x {bx0}..{bx1}, z {bz0}..{bz1} — {}",
+                    if sel.get(cx, cy) {
+                        "selected (click to deselect)"
+                    } else {
+                        "not selected (click to select)"
+                    }
+                ));
             }
-            if let Some(t) = tip {
-                resp.on_hover_text(t);
-            }
-        });
+        }
+    }
 
     // --- selection buttons -------------------------------------------------------------
     ui.horizontal(|ui| {
