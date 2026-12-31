@@ -72,7 +72,7 @@ pub struct MaskFeature {
     pub value: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct PreparedVectors {
     pub channels: Vec<Channel>,
     pub pools: Vec<Pool>,
@@ -129,7 +129,7 @@ pub const MIN_CHANNEL_WIDTH_BLOCKS: f32 = 2.0;
 /// 120 m blocks is 1.67 blocks and the stencil paints one or two cells depending
 /// on where the centre lands. A one-block slot is neither visible nor swimmable,
 /// so creeks get the same two-block floor as big rivers at coarse block sizes.
-fn channel_width_blocks(
+pub fn channel_width_blocks(
     width_m: f64,
     block_m: f64,
     round_width: bool,
@@ -238,6 +238,43 @@ fn smooth(v: &mut [f64], radius: usize) {
     v.copy_from_slice(&out);
 }
 
+/// Vector features read once for a whole area, ready to be prepared again
+/// whenever the channel settings change (the expensive I/O is not repeated).
+pub struct LoadedFeatures {
+    pub descs: Vec<crate::descriptor::VectorDesc>,
+    /// `(layer index, feature)` sorted north to south.
+    pub jobs: Vec<(usize, Feature)>,
+}
+
+/// Open the vector layers and read every feature that intersects `bounds`
+/// (scene CRS). Features are sorted north-to-south so DEM sampling hits the
+/// elevation cache sequentially.
+pub fn load_features(
+    scene_crs: &crate::vector::Crs,
+    descs: &[crate::descriptor::VectorDesc],
+    bounds: [f64; 4],
+) -> Result<LoadedFeatures, String> {
+    let mut layers = Vec::with_capacity(descs.len());
+    for d in descs {
+        layers.push(crate::vector::VectorLayer::open(d, scene_crs)?);
+    }
+    let mut jobs: Vec<(usize, Feature)> = Vec::new();
+    for (li, layer) in layers.iter_mut().enumerate() {
+        for f in layer.features(bounds)? {
+            jobs.push((li, f));
+        }
+    }
+    jobs.sort_by(|a, b| {
+        b.1.bbox[3]
+            .partial_cmp(&a.1.bbox[3])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    Ok(LoadedFeatures {
+        descs: descs.to_vec(),
+        jobs,
+    })
+}
+
 /// Prepare every vector feature into stations/pools/masks for the whole scene.
 ///
 /// Features are sorted north-to-south before sampling so the DEM row cache is
@@ -247,11 +284,10 @@ pub fn prepare(
     layers: &mut [crate::vector::VectorLayer],
     elev: &mut dyn FnMut(f64, f64) -> Option<f64>,
 ) -> Result<PreparedVectors, String> {
-    let [x0, y0, x1, y1] = scene.scene.bounds;
-    let bounds = [x0, y0, x1, y1];
+    let descs: Vec<_> = layers.iter().map(|l| l.desc.clone()).collect();
     let mut jobs: Vec<(usize, Feature)> = Vec::new();
     for (li, layer) in layers.iter_mut().enumerate() {
-        let feats = layer.features(bounds)?;
+        let feats = layer.features(scene.scene.bounds)?;
         for f in feats {
             jobs.push((li, f));
         }
@@ -262,15 +298,25 @@ pub fn prepare(
             .partial_cmp(&a.1.bbox[3])
             .unwrap_or(std::cmp::Ordering::Equal)
     });
+    let loaded = LoadedFeatures { descs, jobs };
+    prepare_features(scene, &loaded, elev)
+}
 
+/// Build channel stations, pools and masks from previously loaded features.
+/// Cheap to call again when only channel geometry settings changed.
+pub fn prepare_features(
+    scene: &SceneFile,
+    loaded: &LoadedFeatures,
+    elev: &mut dyn FnMut(f64, f64) -> Option<f64>,
+) -> Result<PreparedVectors, String> {
     let mut out = PreparedVectors::default();
     let block_m = scene.scene.block_m;
     let vert_m = scene.scene.vert_m;
     // Station spacing along a line. Channels are stamped station by station, so the
     // step must stay well below one block or a diagonal reach leaves gaps.
     let ds = (block_m * 0.4).max(10.0);
-    for (li, feat) in jobs {
-        let desc = layers[li].desc.clone();
+    for (li, feat) in &loaded.jobs {
+        let desc = loaded.descs[*li].clone();
         let mat = desc
             .material
             .as_deref()
@@ -285,7 +331,7 @@ pub fn prepare(
                     .map(|v| v * desc.q_scale.unwrap_or(1.0))
                     .unwrap_or(0.0)
                     .max(0.0);
-                let (width_m, depth_m) = match desc.width_m {
+                let (hydraulic_w, depth_m) = match desc.width_m {
                     Some(w) => {
                         let d = hydraulic(
                             q,
@@ -309,12 +355,30 @@ pub fn prepare(
                         desc.max_depth_m,
                     ),
                 };
+                // A numeric width field on the feature (e.g. OSM `width`, metres)
+                // overrides the hydraulic/fixed width when present and positive.
+                let width_m = desc
+                    .width_field
+                    .as_deref()
+                    .and_then(|f| feat.num(f))
+                    .filter(|w| w.is_finite() && *w > 0.0)
+                    .unwrap_or(hydraulic_w);
                 let width_blocks =
                     channel_width_blocks(width_m, block_m, desc.round_width, desc.min_width_blocks);
                 // Smaller streams: dry carved bed with one source block at the head.
-                // Fixed-width channels without a discharge field keep their water.
+                // A channel with a discharge field is a stream at or below
+                // `stream_q_max`; a `stream_filter` expression marks streams by
+                // attribute (e.g. OSM `waterway IN ('stream', 'brook')`). Channels
+                // with neither keep their water.
+                let stream_by_attr = desc
+                    .stream_filter
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .and_then(|s| crate::expr::Expr::parse(s).ok())
+                    .is_some_and(|e| e.eval(&feat.props).truthy());
                 let stream =
-                    desc.q_field.is_some() && desc.stream_q_max > 0.0 && q <= desc.stream_q_max;
+                    (desc.q_field.is_some() && desc.stream_q_max > 0.0 && q <= desc.stream_q_max)
+                        || stream_by_attr;
                 let depth_blocks = if stream {
                     1.0
                 } else {
@@ -536,7 +600,7 @@ pub fn prepare(
                 let bbox = feat.bbox;
                 out.masks.push(MaskFeature {
                     name,
-                    parts: feat.geom.parts,
+                    parts: feat.geom.parts.clone(),
                     bbox,
                     value: true,
                 });
@@ -846,4 +910,16 @@ datum_y = 10
             2.5
         ));
     }
+}
+
+/// Grade a ramp cell from the channel water surface `w` toward the natural
+/// terrain `t`: a base rise of `slope` (blocks per cell) over `ramp` cells,
+/// with any excess cliff spread over the ramp width by a smoothstep so the
+/// ramp meets the untouched DEM exactly at `d = ramp`.
+pub fn ramp_grade(t: f32, w: f32, d: f32, ramp: f32, slope: f32) -> f32 {
+    let base = w + slope * ramp;
+    let excess = (t - base).max(0.0);
+    let u = (d / ramp).clamp(0.0, 1.0);
+    let s = u * u * (3.0 - 2.0 * u);
+    t.min(w + slope * d + excess * s)
 }

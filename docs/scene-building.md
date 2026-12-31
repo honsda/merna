@@ -162,6 +162,43 @@ column — rivers, lakes, sea and stream heads — so all generated water starts
 chunk is loaded; in particular each stream-head source starts running down its carved dry bed. Set
 `stream_q_max = 0` to keep every channel filled.
 
+#### River conversion in the editor
+
+**Global ops → River conversion…** runs the same hydrology engine (`merna_build::rivers`, shared
+with the builder) directly on the open map. The **Dataset used** dropdown selects a profile whose
+field mappings and wiring defaults fill the mapping boxes; **Auto-detect** inspects the loaded files
+and applies the matching profile once, then leaves every box editable.
+
+| Dataset | Flowlines (discharge → unit, order, filter) | Streams / width | Lakes |
+|---|---|---|---|
+| NHDPlus HR | `QBMA` cfs, `StreamOrde`, `FCode NOT IN (46003, 46007)` | discharge rule (`stream_q_max` 30 m³/s) | `FType IN (390, 436)`, elevation field `Elevation`; flooded areas `FType = 460`; tables `flowlines` / `waterbodies` / `areas` in a multi-table GeoPackage |
+| HydroSHEDS / HydroRIVERS | `DIS_AV_CMS` m³/s, `ORD_STRA`, order ≥ 4 | discharge rule | no default filter; optional lakes file, elevation field `Elevation` |
+| OpenStreetMap | no discharge field; canals excluded (`waterway IS NULL OR waterway NOT IN ('canal')`); streams by `waterway IN ('stream', 'brook', 'ditch', 'drain')`; line width from the `width` tag (fallback 6 m) | attribute rule, order 0 | water polygons, `natural = 'water'` |
+| MERIT Hydro / Basins | `UPLAND_SKM` upstream km² (discharge = runoff 0.03 m/day × area), `ORD_STRA`, order ≥ 4 | discharge rule | — |
+| DEM only (derive) | derived from the terrain: D8 steepest descent, flow accumulation threshold 5 km², discharge from runoff | discharge rule | — |
+| Custom | empty; every slot and field is whatever you type | — | — |
+
+A flowline, lakes and flooded-areas file accepts GeoPackage (`.gpkg`, with a `:table` hint added
+automatically when it holds several feature tables), GeoJSON and Shapefile; a field that the file
+does not have simply disables the setting that needs it (greyed out with a reason, never hidden) —
+more data unlocks more controls. **Streams by attribute** marks channels as dry-bed small streams
+without a discharge field; **Width field (m)** overrides the hydraulic width per feature; filters
+are SQL-like attribute expressions. Presets (Default, Mountain streams, Canyon, Lowland, Dry
+washes) change only the channel shape and classification settings, never files or mappings.
+Settings, presets and classification follow the same rules as `[[vector]]` above (two-block minimum
+width, streams as a dry bed one block below the water surface with one head source block, graded
+bank ramps, optional bed/bank materials and river biome).
+
+The georeference (CRS, block size, vertical scale, X min, Y max, elevation at Y=0) is prefilled
+from the scene's `meta.json` / `meta.js` (datum, sea level, block size, vertical scale and bounds)
+and validated before use. The live preview stamps the whole map downsampled to at most 640 cells
+per side (approximate — full widths, ramps and stream cells are exact only in Apply); **Apply**
+runs at full resolution on the map (the base map under visible layers, like the other global
+operations). Every Apply in one dialog session is a single undo step: later Applies restore the
+cells earlier Applies touched before stamping again, so the undo snapshot taken before the first
+Apply always returns to the pre-session map. The configuration is saved as `rivers.json` next to
+the scene when the dialog closes and restored next time.
+
 ### 2.5 `[[rule]]` — materials and biomes
 
 Rules run in two passes over every cell:
@@ -346,7 +383,10 @@ parametric shapes (stars, leaves, lettering) that stay sharp at any size. Two sa
   dry bed with a single head source block, so their width is a bed width until the game fills them.
 * **Reach-following leak loop.** Channel WSE is capped per band with a halo; a set of features whose
   water surface spans more than `halo` cells could in principle step at a band edge.
-* **GUI import and rule editing.** The editor can paint and export a 40 M-cell scene but cannot
-  yet import a raster/vector pair or edit a rule stack; the descriptor is the data model it needs.
+* **GUI import and rule editing.** The editor can paint and export a 40 M-cell scene and has the
+  **Global ops → River conversion…** tool for hydrology data, but cannot yet import arbitrary
+  rasters/vectors or edit the full rule stack; the descriptor is the data model it needs. River
+  conversion over very large maps at full resolution clones the height map and holds a water grid,
+  so Apply on a 40 M-cell band map needs a lot of memory.
 * **GeoParquet** is refused with an `ogr2ogr` hint; GeoPackage/GeoJSON/Shapefile are read natively.
 * **Graticule / go-to-coordinate** in the GUI, now that `meta.georef` exists.

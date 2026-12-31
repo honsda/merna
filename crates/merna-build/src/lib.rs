@@ -18,6 +18,7 @@ pub mod builder;
 pub mod descriptor;
 pub mod expr;
 pub mod hydro;
+pub mod rivers;
 pub mod rules;
 pub mod tiff;
 pub mod vector;

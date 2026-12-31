@@ -244,6 +244,8 @@ pub struct Editor {
     dlg_cut: Option<CutDialog>,
     dlg_smooth: Option<SmoothDialog>,
     dlg_scale: Option<ScaleDialog>,
+    /// River conversion dialog (Global ops → River conversion…).
+    pub(crate) dlg_river: Option<crate::river::RiverDialog>,
     /// Offset (X, Z) used by the open resize dialog: where the old map's top-left lands.
     dlg_offset: (i32, i32),
     /// Fill material (terrain code) and biome (index) picked in the resize dialog.
@@ -450,6 +452,7 @@ impl Editor {
             dlg_cut: None,
             dlg_smooth: None,
             dlg_scale: None,
+            dlg_river: None,
             dlg_offset: (0, 0),
             dlg_fill_material: 0,
             dlg_fill_biome: 0,
@@ -481,6 +484,7 @@ impl Editor {
             || self.dlg_cut.is_some()
             || self.dlg_smooth.is_some()
             || self.dlg_scale.is_some()
+            || self.dlg_river.is_some()
     }
 
     /// The un-layered map when layers are hidden, otherwise the shown map itself.
@@ -2793,6 +2797,18 @@ pub fn top_bar_ui(ui: &mut egui::Ui, ed: &mut Editor) {
             }
             ui.separator();
             if ui
+                .button("River conversion…")
+                .on_hover_text(
+                    "Carve rivers, streams and lakes from hydrology datasets \
+                     (NHDPlus HR, HydroRIVERS, OpenStreetMap, MERIT Hydro…) or derived from \
+                     the terrain, with a live preview; applied as one undo step",
+                )
+                .clicked()
+            {
+                ed.dlg_river = Some(crate::river::RiverDialog::new(ui.ctx(), &ed.saved_dir));
+                ui.close_menu();
+            }
+            if ui
                 .button("Resample map…")
                 .on_hover_text("Scale the whole map up or down (heights blend, materials and biomes use nearest)")
                 .clicked()
@@ -2874,7 +2890,101 @@ impl Editor {
         self.ui_cut_dialog(ctx);
         self.ui_smooth_dialog(ctx);
         self.ui_scale_dialog(ctx);
+        self.ui_river_dialog(ctx);
         self.ui_layers_panel(ctx);
+    }
+
+    /// River conversion dialog: draw it, feed the worker with the whole-map
+    /// preview or a full-resolution Apply, and hand finished Apply deltas to
+    /// [`Editor::op_river_apply`].
+    pub fn ui_river_dialog(&mut self, ctx: &egui::Context) {
+        let Some(d) = self.dlg_river.as_mut() else {
+            return;
+        };
+        let view = crate::river::RiverView::of(&self.world, &self.saved_dir);
+        let mut pending = None;
+        crate::river::draw(ctx, d, &view, &mut pending);
+        let close = d.close_requested;
+        let need_job = d.need_job;
+        let apply_requested = d.apply_requested;
+        // Send queued jobs with the map the global operations edit (the base map
+        // when layers are shown).
+        {
+            let target: &WorldMap = match &self.base {
+                Some(b) => b.as_ref(),
+                None => &self.world,
+            };
+            if apply_requested {
+                d.apply_requested = false;
+                if !matches!(d.busy, Some((crate::river::BusyKind::Apply, _))) {
+                    d.send_apply(target, &view);
+                }
+            } else if need_job {
+                d.need_job = false;
+                d.send_preview(target, &view);
+            }
+        }
+        if let Some(deltas) = pending {
+            self.op_river_apply(&deltas);
+        }
+        if close {
+            let d = self.dlg_river.take();
+            if let Some(d) = d {
+                d.save_config(&self.saved_dir);
+            }
+        }
+    }
+
+    /// Apply river-conversion deltas to the map (the base map under the visible
+    /// layers, like the other global operations). One undo step per dialog
+    /// session: the first Apply snapshots the map, later Applies restore the
+    /// cells earlier Applies touched before stamping again.
+    pub fn op_river_apply(&mut self, deltas: &merna_build::rivers::RiverDeltas) {
+        let taken = self.dlg_river.as_mut().and_then(|d| d.applied.take());
+        let first = taken.is_none();
+        if first {
+            self.push_undo();
+            self.end_stroke();
+        }
+        let mut session = taken.unwrap_or_else(crate::river::AppliedSession::new);
+        {
+            let target: &mut WorldMap = match self.base.as_deref_mut() {
+                Some(b) => b,
+                None => &mut self.world,
+            };
+            session.apply(target, deltas);
+        }
+        if let Some(d) = self.dlg_river.as_mut() {
+            d.applied = Some(session);
+        }
+        if self.base.is_some() {
+            self.refresh_layers();
+        }
+        self.sync_stack_carried();
+        self.layer_rev = self.layer_rev.wrapping_add(1);
+        self.mark_dirty();
+        let s = &deltas.stats;
+        self.status = Some((
+            format!(
+                "Rivers applied: {} water, {} dry stream bed, {} bank, {} ramp cells \
+                 ({}{} — one undo step).",
+                s.water_cells,
+                s.stream_bed_cells,
+                s.bank_cells,
+                s.ramp_cells,
+                if self.base.is_some() {
+                    "base map under the layers"
+                } else {
+                    "map"
+                },
+                if first {
+                    ", first Apply this session"
+                } else {
+                    ""
+                },
+            ),
+            false,
+        ));
     }
 
     /// Create a new layer above the active one and make it active.
@@ -7655,6 +7765,98 @@ mod tests {
         assert_ne!(before, ed.world.heights);
         assert!(ed.undo());
         assert_eq!(ed.world.heights, before);
+    }
+
+    fn river_deltas_for_test(water: f32, mat: u8) -> merna_build::rivers::RiverDeltas {
+        use merna_build::rivers::{RiverDeltas, RiverStats};
+        let mut d = RiverDeltas::default();
+        // A 10-cell channel on row 5: cells 10..15 carry water, 15..20 are a dry bed.
+        for x in 10..20u32 {
+            let i = 5 * 64 + x;
+            d.heights.push((i, 60.0));
+            d.water.push((i, if x < 15 { water } else { f32::NAN }));
+            d.mat.push((i, mat));
+            d.biome.push((i, 3));
+        }
+        d.stats = RiverStats {
+            water_cells: 5,
+            stream_bed_cells: 5,
+            ..Default::default()
+        };
+        d
+    }
+
+    #[test]
+    fn op_river_apply_is_one_undo_step_per_dialog_session() {
+        let mut ed = editor(Tool::Height);
+        ed.dlg_river = Some(crate::river::RiverDialog::new(
+            &egui::Context::default(),
+            &ed.saved_dir,
+        ));
+        let before = (
+            ed.world.heights.clone(),
+            ed.world.water.clone(),
+            ed.world.mat.clone(),
+            ed.world.biome.clone(),
+        );
+        ed.op_river_apply(&river_deltas_for_test(61.0, 2));
+        assert_eq!(ed.world.heights[5 * 64 + 10], 60.0);
+        assert_eq!(ed.world.water[5 * 64 + 10], 61.0);
+        // Dry stream bed cells are not water: their water level sits at the new ground.
+        assert_eq!(ed.world.water[5 * 64 + 16], 60.0);
+        assert_eq!(ed.world.mat[5 * 64 + 10], 2);
+        assert_eq!(ed.world.biome[5 * 64 + 10], 3);
+        assert_eq!(ed.undo.len(), 1);
+        // A second Apply in the same dialog session rewrites the same cells instead of
+        // stacking on top, and does not push another undo step.
+        ed.op_river_apply(&river_deltas_for_test(62.0, 4));
+        assert_eq!(ed.world.water[5 * 64 + 10], 62.0);
+        assert_eq!(ed.world.mat[5 * 64 + 10], 4);
+        assert_eq!(ed.undo.len(), 1);
+        // The single undo step restores the map as it was before the first Apply.
+        assert!(ed.undo());
+        assert_eq!(ed.world.heights, before.0);
+        assert_eq!(ed.world.water, before.1);
+        assert_eq!(ed.world.mat, before.2);
+        assert_eq!(ed.world.biome, before.3);
+    }
+
+    #[test]
+    fn op_river_apply_edits_the_base_under_layers() {
+        let mut ed = editor(Tool::Height);
+        ed.dlg_river = Some(crate::river::RiverDialog::new(
+            &egui::Context::default(),
+            &ed.saved_dir,
+        ));
+        ed.layer_act(LayerPanelAct::Add);
+        assert!(ed.base.is_some());
+        let base_row_before: Vec<f32> = (10..20)
+            .map(|x| ed.base.as_ref().unwrap().heights[5 * 64 + x])
+            .collect();
+        let rev = ed.layer_rev;
+        ed.op_river_apply(&river_deltas_for_test(61.0, 2));
+        let base = ed.base.as_ref().unwrap();
+        for x in 10..20usize {
+            assert_eq!(base.heights[5 * 64 + x], 60.0);
+            assert_eq!(base.mat[5 * 64 + x], 2);
+        }
+        assert_ne!(
+            (10..20)
+                .map(|x| base.heights[5 * 64 + x])
+                .collect::<Vec<f32>>(),
+            base_row_before
+        );
+        // The composite was refreshed and the views were told to redraw.
+        assert!(rev != ed.layer_rev);
+        assert_eq!(ed.world.heights[5 * 64 + 10], 60.0);
+        assert!(ed.undo());
+        assert_eq!(ed.layers.len(), 1);
+        assert_eq!(
+            (10..20)
+                .map(|x| ed.base.as_ref().unwrap().heights[5 * 64 + x])
+                .collect::<Vec<f32>>(),
+            base_row_before
+        );
     }
 
     #[test]

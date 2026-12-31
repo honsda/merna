@@ -29,8 +29,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
     about = "Streaming map -> Minecraft Java (Anvil) exporter",
     long_about = "merna turns four per-block raster maps (height, water, materials, biomes) plus a small \
                   scene descriptor into a playable Minecraft Java Edition world (level.dat + region/*.mca).\n\n\
-                  Run `merna` with no arguments to open the desktop world editor (merna-gui), or `merna gui`.\n\
-                  `merna --maps DIR --out DIR` is shorthand for `merna export --maps DIR --out DIR`.",
+                  Run `merna` with no arguments to print this command list; `merna gui` opens the desktop \
+                  world editor. `merna --maps DIR --out DIR` is shorthand for `merna export --maps DIR --out DIR`.",
     propagate_version = true,
     arg_required_else_help = true
 )]
@@ -430,16 +430,15 @@ impl ExportArgs {
 
 fn main() {
     let mut argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    // No arguments: `merna` (or double-clicking merna.exe) opens the desktop app when merna-gui
-    // is installed, so the console window does not just flash and vanish.
+    // No arguments: print the CLI command list. Never launch the GUI implicitly — the desktop
+    // app is `merna gui`, so a terminal `merna` always behaves like a normal command-line tool.
     if argv.len() == 1 {
-        if cmd_gui(GuiArgs::default()).is_ok() {
-            return;
-        }
         let mut cmd = Cli::command();
         let _ = cmd.print_help();
         println!(
-            "\n\nTip: `merna install` copies the CLI and desktop app into %LOCALAPPDATA%\\Programs\\merna\n     and adds it to your user PATH; `merna gui` opens the desktop app."
+            "\nRun `merna <command> --help` for a command's options; `merna gui` opens the desktop \
+             world editor.\nTip: `merna install` copies the CLI and desktop app into \
+             %LOCALAPPDATA%\\Programs\\merna and adds it to your user PATH."
         );
         pause_if_double_clicked();
         return;
@@ -495,7 +494,8 @@ fn launched_from_explorer() -> bool {
 
 /// Keep a double-clicked console open so an error message can be read.
 fn pause_if_double_clicked() {
-    if launched_from_explorer() {
+    // Never pause when stdin is redirected or piped: only a real double-clicked console waits.
+    if launched_from_explorer() && std::io::stdin().is_terminal() {
         println!();
         println!("Press Enter to close this window...");
         let mut line = String::new();

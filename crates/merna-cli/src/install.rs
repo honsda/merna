@@ -151,7 +151,10 @@ pub fn cmd_install(a: InstallArgs) -> Result<(), String> {
         merna_core::VERSION,
         dest.display()
     );
-    println!("Open a new terminal and run `merna --version`, or `merna` to open the editor.");
+    println!(
+        "Open a new terminal and run `merna --version`; `merna` lists the CLI commands, \
+         `merna gui` opens the desktop editor."
+    );
     Ok(())
 }
 
