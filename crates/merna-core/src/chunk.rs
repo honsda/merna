@@ -6,8 +6,9 @@
 //!   `block_states` (paletted, non-straddling longs, no `data` for single-entry palettes);
 //! * no light arrays, `isLightOn = 0` (singleplayer relights on load);
 //! * `Heightmaps` with MOTION_BLOCKING / OCEAN_FLOOR / WORLD_SURFACE (9 bits, 37 longs each);
-//! * `block_entities` empty; `fluid_ticks` holds the water source cells that sit directly
-//!   above a dry carved stream bed, so the game starts the stream flowing on load.
+//! * `block_entities` empty; `fluid_ticks` holds a water tick for the surface block of every
+//!   water column (rivers, streams, lakes and sea), so the game starts all generated water
+//!   flowing as soon as the chunk is loaded.
 
 use crate::meta::CaveSettings;
 use crate::nbt::*;
@@ -45,8 +46,8 @@ pub struct ChunkColumns {
     pub sub: [u16; 256 * SUB_DY],
     /// Lowest world Y written by the sunk overlay (`i32::MAX` when empty).
     pub sub_bottom: i32,
-    /// Column is a stream-head water source directly above a dry carved bed:
-    /// the exporter schedules a fluid tick there so the stream starts flowing.
+    /// Column is water (`w > h`): the exporter schedules a water fluid tick on its
+    /// surface block so the game starts every generated water column flowing on load.
     pub fluid_tick: [bool; 256],
 }
 
@@ -576,9 +577,9 @@ pub fn build_chunk_nbt(
     out.push(TAG_END);
     w_i32(out, 0);
 
-    // Scheduled fluid ticks for stream-head sources. A lone source block in a
-    // dry carved bed stays static on chunk load unless it has a pending tick;
-    // one water tick starts the game's own flow down the channel.
+    // Scheduled fluid ticks for every water column's surface block: the game
+    // normally leaves generated water static until a block update reaches it, so
+    // each column gets a pending water tick that starts its flow on chunk load.
     let n_ticks = cols.fluid_tick.iter().filter(|&&t| t).count();
     w_tag(out, TAG_LIST, "fluid_ticks");
     out.push(TAG_COMPOUND);

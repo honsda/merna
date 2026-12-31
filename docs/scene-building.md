@@ -131,7 +131,7 @@ biomes, and masks are OR-ed. A raster's CRS must equal the scene CRS (reprojecti
 | `source` | required | `path.gpkg:table`, `path.geojson`, `path.shp` |
 | `filter` | — | SQL-like filter on attributes (`StreamOrde >= 4 AND FCode NOT IN (46003, 46007)`) |
 | `q_field`, `q_scale` | —, `1` | discharge attribute and multiplier (m³/s after scaling); without `q_field` the discharge is 0 |
-| `stream_q_max` | `30` | channels with discharge `<= stream_q_max` m³/s are small streams: carved as a dry bed one block below the water surface, with one water source block at the upstream head of each branch so the game fills the stream itself; `0` fills every channel with water |
+| `stream_q_max` | `30` | channels with a `q_field` whose discharge (mean annual flow) is `<= stream_q_max` m³/s are small streams — the rule is by discharge, not Strahler order: carved as a dry bed one block below the water surface, with one water source block at the upstream head of each branch so the game fills the stream itself; `0` fills every channel with water |
 | `elev_field` | — | pool elevation (m); without it the DEM median inside the polygon is used |
 | `width_coeff`, `depth_coeff`, `depth_exp` | `8`, `0.4`, `0.4` | hydraulic geometry: `w = c·√Q`, `d = c·Q^e` |
 | `width_m` | — | fixed width instead of the hydraulic model |
@@ -157,8 +157,10 @@ a bowl; a pool that would flood more than a quarter of its own area is lowered o
 A channel whose `q_field` discharge is `<= stream_q_max` is a **small stream**: its whole footprint
 is carved as a dry bed one block below the water surface and only the upstream head of each branch
 gets a water source block (dry stream beds still get the `bank` variable and the `river` biome).
-The exporter schedules a water fluid tick on stream-head source columns so the game starts the
-stream flowing on load. Set `stream_q_max = 0` to keep every channel filled.
+The exporter schedules a water fluid tick (trigger tick 2) on the surface block of every water
+column — rivers, lakes, sea and stream heads — so all generated water starts flowing as soon as the
+chunk is loaded; in particular each stream-head source starts running down its carved dry bed. Set
+`stream_q_max = 0` to keep every channel filled.
 
 ### 2.5 `[[rule]]` — materials and biomes
 
@@ -280,7 +282,8 @@ merna build examples/synthetic/scene.toml --out maps/synthetic --world saves/syn
 | bands / build time | 2 / < 0.5 s |
 | height range | world Y 1–33 (`hoff` 16) |
 | water cells | 5,204 (985 channel, 154 lake, 4,065 sea) |
-| small streams | the Q=18 and Q=25 tributaries become dry carved beds with one source block each at the head (2 scheduled water fluid ticks in the exported world) |
+| small streams | the Q=18 and Q=25 tributaries become dry carved beds with one source block each at the head |
+| fluid ticks | one scheduled water fluid tick on the surface block of every water column, so all generated water flows as soon as its chunk loads |
 | dry bank / shore ring | 1,737 / 240 cells |
 | export / verification | 180 chunks, 0.71 MB, 0 mismatches over 17.7 M blocks and 69,120 biome cells |
 
