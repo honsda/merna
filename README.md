@@ -160,11 +160,14 @@ each one has `--help`.
   handling (WGS84, Web Mercator, UTM), hydrology, two-pass material and biome rules, and custom
   palettes. GeoTIFF to Minecraft terrain from a heightmap, driven by a descriptor instead of a
   one-off script.
-- River flowline rules: every channel is at least two blocks wide; small streams (discharge at or
-  below `stream_q_max`, default 30 m³/s) are carved as a dry bed one block deep with a single water
-  source block at the upstream head of each branch, so the game fills the stream on load; and a
-  graded bank ramp (`bank_ramp` cells at `bank_slope` blocks per cell) blends the river surface up
-  into steep valley sides and canyon walls instead of leaving a vertical cut.
+- River flowline rules: every channel is at least two blocks wide; small streams (channels with a
+  `q_field` at or below `stream_q_max`, default 30 m³/s of mean annual flow — classified by
+  discharge, not by Strahler order) are carved as a dry bed one block deep with a single water source
+  block at the upstream head of each branch, so the game fills the stream on load; and a graded bank
+  ramp (`bank_ramp` cells at `bank_slope` blocks per cell) blends the river surface up into steep
+  valley sides and canyon walls instead of leaving a vertical cut. The exporter schedules a water
+  fluid tick on the surface block of every water column, so all generated water starts flowing as
+  soon as its chunk is loaded.
 - `examples/synthetic` is a complete self-contained example (generated DEM, three river reaches and
   a lake; the main stem is water, the two small tributaries become head-sourced streams).
 
