@@ -41,6 +41,13 @@ q_field = "Q"
 width_coeff = 8.0                       # w = 8 * sqrt(Q) metres
 depth_coeff = 0.4
 depth_exp = 0.4
+# Defaults for every channel layer: at least 2 blocks wide; channels with Q <= stream_q_max
+# (30 m3/s here) become small streams (dry carved bed + one source block at the upstream head);
+# outside the bank shelf the valley side is graded up to the DEM over bank_ramp cells at
+# bank_slope blocks per cell.
+# stream_q_max = 30.0
+# bank_ramp = 12
+# bank_slope = 1.0
 
 # Pools: a flat water surface; without elev_field the DEM median inside the ring is used.
 [[vector]]

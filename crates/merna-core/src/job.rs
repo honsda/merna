@@ -227,6 +227,26 @@ impl Worker {
     }
 }
 
+/// A one-block-deep water column whose horizontal neighbour is dry ground at or
+/// below its bed is a stream-head source above a carved dry channel: the game
+/// has to be given a fluid tick there or the lone source never starts flowing.
+fn leaks_into_dry_ground(band: &Band, wx: usize, wz: i32, h: i32, hoff: i32) -> bool {
+    let width = band.width as usize;
+    let height = band.height as i32;
+    let row0 = band.row0 as i32;
+    let check = |nx: i32, nz: i32| -> bool {
+        if nx < 0 || nz < 0 || nx >= width as i32 || nz >= height {
+            return false;
+        }
+        let i = ((nz - row0) as usize) * width + nx as usize;
+        let nh = band.h[i] as i32 - hoff;
+        let nw = band.w[i] as i32 - hoff;
+        nw <= nh && nh <= h
+    };
+    let wx = wx as i32;
+    check(wx - 1, wz) || check(wx + 1, wz) || check(wx, wz - 1) || check(wx, wz + 1)
+}
+
 #[inline]
 fn fill_columns(
     cols: &mut ChunkColumns,
@@ -257,6 +277,8 @@ fn fill_columns(
             let mat = band.m[i];
             cols.h[ci] = h;
             cols.w[ci] = band.w[i] as i32 - hoff;
+            cols.fluid_tick[ci] =
+                cols.w[ci] == h + 1 && leaks_into_dry_ground(band, wx, wz, h, hoff);
             cols.mat[ci] = mat;
             // Per-column terrain profile, computed from the *clamped* world coordinates so
             // padding columns in a partial edge chunk exactly replicate the edge pixel.

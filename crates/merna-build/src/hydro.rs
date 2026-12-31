@@ -1,8 +1,12 @@
 //! Hydrology: metric hydraulic geometry, channel stations and pool surfaces.
 //!
 //! Width and depth are physical (metres) and only quantised to blocks at the
-//! end, so the same river is 1 block wide at 120 m and 4 blocks at 30 m instead
-//! of "everything is two blocks".
+//! end, with a two-block floor: a river is never narrower than two blocks, and
+//! wide rivers stay wider on finer grids (for example 4 blocks at 30 m).
+//!
+//! Small streams (`stream_q_max`) are carved as a dry bed one block below the
+//! water surface, with a single water source block at the upstream head of
+//! each branch; in game the flowing water turns the carved bed into the stream.
 //!
 //! ```text
 //! w = a * Q^0.5      (bankfull width, a = 8 by default)
@@ -26,6 +30,9 @@ pub struct Station {
     pub bed_y: f32,
     pub width_blocks: f32,
     pub depth_blocks: f32,
+    /// Upstream head of a stream branch: this station's own cell carries the
+    /// branch's single water source block.
+    pub source: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -39,6 +46,9 @@ pub struct Channel {
     pub priority: i32,
     pub material: Option<u8>,
     pub biome: Option<u8>,
+    /// Small stream: the channel is carved as a dry bed one block below the
+    /// water surface and only the upstream head gets a water source block.
+    pub stream: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -108,11 +118,17 @@ pub fn hydraulic(
     (w, d)
 }
 
-/// Width in blocks: metres / block, optionally snapped to whole blocks and floored.
+/// Every channel is at least this many blocks wide, whatever the block size.
+pub const MIN_CHANNEL_WIDTH_BLOCKS: f32 = 2.0;
+
+/// Width in blocks: metres / block, optionally snapped to whole blocks, and
+/// never narrower than [`MIN_CHANNEL_WIDTH_BLOCKS`] (two blocks).
 ///
-/// `round_width` snaps to whole blocks (`max(1, round(w_m / block))`); without it a
-/// 200 m river is 1.67 blocks, which the stencil still paints as one or two cells depending on
-/// where the centre lands.
+/// `round_width` snaps to whole blocks (`round(w_m / block)` clamped from below
+/// to two blocks); without it a fractional width is kept, so a 200 m river at
+/// 120 m blocks is 1.67 blocks and the stencil paints one or two cells depending
+/// on where the centre lands. A one-block slot is neither visible nor swimmable,
+/// so creeks get the same two-block floor as big rivers at coarse block sizes.
 fn channel_width_blocks(
     width_m: f64,
     block_m: f64,
@@ -126,7 +142,7 @@ fn channel_width_blocks(
     if let Some(m) = min_blocks {
         blocks = blocks.max(m);
     }
-    blocks.max(1.0) as f32
+    blocks.max(MIN_CHANNEL_WIDTH_BLOCKS as f64) as f32
 }
 
 /// Area of a polygon part in square CRS units (holes subtract).
@@ -295,7 +311,15 @@ pub fn prepare(
                 };
                 let width_blocks =
                     channel_width_blocks(width_m, block_m, desc.round_width, desc.min_width_blocks);
-                let depth_blocks = (depth_m / vert_m).clamp(0.35, 24.0) as f32;
+                // Smaller streams: dry carved bed with one source block at the head.
+                // Fixed-width channels without a discharge field keep their water.
+                let stream =
+                    desc.q_field.is_some() && desc.stream_q_max > 0.0 && q <= desc.stream_q_max;
+                let depth_blocks = if stream {
+                    1.0
+                } else {
+                    (depth_m / vert_m).clamp(0.35, 24.0) as f32
+                };
                 let mut stations = Vec::new();
                 for part in &feat.geom.parts {
                     let Part::Line(pts) = part else { continue };
@@ -364,6 +388,9 @@ pub fn prepare(
                         // wse was filled in downstream order; it is indexed by station already.
                     }
                     for (i, (x, z, _, _, _)) in walked.iter().enumerate() {
+                        // The upstream head is the first station walked when the
+                        // line already runs downhill, the last when it was reversed.
+                        let head = if reverse { i + 1 == n } else { i == 0 };
                         stations.push(Station {
                             x: *x,
                             z: *z,
@@ -371,6 +398,7 @@ pub fn prepare(
                             bed_y: wse[i] - depth_blocks,
                             width_blocks,
                             depth_blocks,
+                            source: stream && head,
                         });
                     }
                 }
@@ -388,6 +416,7 @@ pub fn prepare(
                     priority: desc.priority,
                     material: mat,
                     biome: bio,
+                    stream,
                 });
             }
             crate::descriptor::VectorKind::Pool => {
@@ -521,11 +550,14 @@ pub fn prepare(
 ///
 /// `grid` covers rows `band[1]..band[3]` (scene y decreasing) and the full map
 /// width; `x0`/`y0` are the scene bounds. Later stations overwrite earlier ones
-/// at the same priority: later stations overwrite earlier ones.
+/// at the same priority. A regular channel fills its whole footprint with water
+/// (`wse` set); a stream (`Channel::stream`) only sets `bed` (a dry carved
+/// channel) except for the single source cell at its upstream head.
 pub fn stamp_channel(ch: &Channel, grid: &mut WaterGrid, scene: &SceneFile) {
     let block = scene.scene.block_m;
     let sx0 = scene.scene.bounds[0];
     let sy1 = scene.scene.bounds[3];
+    let ramp_f = scene.scene.bank_ramp as f32;
     let radius_m = |w: f32| (w as f64 * 0.5).max(0.5) * block;
     for st in &ch.stations {
         let col_f = (st.x - sx0) / block;
@@ -537,7 +569,9 @@ pub fn stamp_channel(ch: &Channel, grid: &mut WaterGrid, scene: &SceneFile) {
         let half_f = st.width_blocks * 0.5;
         // Walkable bank shelf: one to four blocks of dry terrace outside the water.
         let bw = (half_f * 0.35 + 1.5).floor().clamp(1.0, 4.0);
-        let outer = (half_f + bw).floor() as i32;
+        let shelf_f = half_f + bw;
+        // One extra cell around the nominal reach so boundary cells are not missed.
+        let outer = (shelf_f + ramp_f).ceil() as i32 + 1;
         let r0 = row_f.floor() as i32;
         let c0 = col_f.floor() as i32;
         let own_r = r0;
@@ -551,7 +585,7 @@ pub fn stamp_channel(ch: &Channel, grid: &mut WaterGrid, scene: &SceneFile) {
         }
         let reach = radius_m(st.width_blocks);
         let reach2 = reach * reach;
-        let bank_reach = (half_f + bw).max(0.5) as f64 * block;
+        let bank_reach = shelf_f.max(0.5) as f64 * block;
         let bank_reach2 = bank_reach * bank_reach;
         for r in r_lo..=r_hi {
             let cz = sy1 - (grid.row0 as f64 + r as f64 + 0.5) * block;
@@ -565,14 +599,53 @@ pub fn stamp_channel(ch: &Channel, grid: &mut WaterGrid, scene: &SceneFile) {
                 if !own && d2 > reach2 {
                     // Outside the water but inside the bank shelf: mark it dry and
                     // remember the level so the builder can cut it flush.
-                    if d2 <= bank_reach2
-                        && (ch.priority > grid.bank_pri[i]
-                            || (ch.priority == grid.bank_pri[i] && st.wse_y > grid.bank_wse[i]))
-                    {
-                        grid.bank_pri[i] = ch.priority;
-                        grid.bank[i] = 1;
-                        grid.bank_wse[i] = st.wse_y;
+                    if d2 <= bank_reach2 {
+                        if ch.priority > grid.bank_pri[i]
+                            || (ch.priority == grid.bank_pri[i] && st.wse_y > grid.bank_wse[i])
+                        {
+                            grid.bank_pri[i] = ch.priority;
+                            grid.bank[i] = 1;
+                            grid.bank_wse[i] = st.wse_y;
+                        }
+                    } else if ramp_f > 0.0 {
+                        // Outside the shelf: record the distance beyond the shelf
+                        // so the builder can grade the valley side up to the DEM.
+                        let d_ramp = (d2.sqrt() / block) as f32 - shelf_f;
+                        if d_ramp <= ramp_f {
+                            let better = ch.priority > grid.ramp_pri[i]
+                                || (ch.priority == grid.ramp_pri[i]
+                                    && (d_ramp < grid.ramp_d[i] - 1e-4
+                                        || ((d_ramp - grid.ramp_d[i]).abs() <= 1e-4
+                                            && st.wse_y > grid.ramp_wse[i])));
+                            if better {
+                                grid.ramp_pri[i] = ch.priority;
+                                grid.ramp_d[i] = d_ramp;
+                                grid.ramp_wse[i] = st.wse_y;
+                            }
+                        }
                     }
+                    continue;
+                }
+                // A stream is carved dry: only the source station's own cell
+                // carries water (one source block at the upstream head). The
+                // carved bed descends with the water profile, so the game's
+                // flowing water turns it into the stream.
+                let water_cell = !ch.stream || (own && st.source);
+                if ch.stream && !water_cell {
+                    if ch.priority < grid.priority[i] {
+                        continue;
+                    }
+                    // Never dry out water already placed at the same or higher
+                    // priority (this stream's own source, or a bigger channel).
+                    if grid.wse[i].is_some() && grid.priority[i] >= ch.priority {
+                        continue;
+                    }
+                    grid.priority[i] = ch.priority;
+                    grid.bed[i] = Some(st.bed_y);
+                    grid.wse[i] = None;
+                    grid.kind[i] = 0;
+                    grid.material[i] = ch.material;
+                    grid.biome[i] = ch.biome;
                     continue;
                 }
                 let p = &mut grid.priority[i];
@@ -603,11 +676,16 @@ pub struct WaterGrid {
     pub kind: Vec<u8>,
     pub material: Vec<Option<u8>>,
     pub biome: Vec<Option<u8>>,
-    /// Dry bank shelf around a channel (one cell outside the water).
+    /// Dry bank shelf around a channel (one to four cells outside the water).
     pub bank: Vec<u8>,
     /// Channel water surface for a bank cell, encoded grid Y.
     pub bank_wse: Vec<f32>,
     bank_pri: Vec<i32>,
+    /// Graded transition outside the bank shelf: distance beyond the shelf in
+    /// cells, channel WSE there, and the winning channel priority.
+    pub ramp_d: Vec<f32>,
+    pub ramp_wse: Vec<f32>,
+    pub ramp_pri: Vec<i32>,
 }
 
 impl WaterGrid {
@@ -625,6 +703,9 @@ impl WaterGrid {
             bank: vec![0; width * height],
             bank_wse: vec![0.0; width * height],
             bank_pri: vec![i32::MIN; width * height],
+            ramp_d: vec![f32::INFINITY; width * height],
+            ramp_wse: vec![0.0; width * height],
+            ramp_pri: vec![i32::MIN; width * height],
         }
     }
 }
@@ -644,13 +725,110 @@ mod tests {
 
     #[test]
     fn channel_width_snaps_to_blocks() {
-        // A 27 m creek and a 200 m river at 120 m blocks.
-        assert_eq!(channel_width_blocks(27.0, 120.0, false, None), 1.0);
-        assert!((channel_width_blocks(200.0, 120.0, false, None) - 1.666_666_6).abs() < 1e-4);
-        assert_eq!(channel_width_blocks(27.0, 120.0, true, None), 1.0);
+        // Every river is at least two blocks wide, even a 27 m creek at 120 m blocks.
+        assert_eq!(channel_width_blocks(27.0, 120.0, false, None), 2.0);
+        assert_eq!(channel_width_blocks(200.0, 120.0, false, None), 2.0);
+        assert_eq!(channel_width_blocks(27.0, 120.0, true, None), 2.0);
         assert_eq!(channel_width_blocks(200.0, 120.0, true, None), 2.0);
+        assert_eq!(channel_width_blocks(360.0, 120.0, true, None), 3.0);
         assert_eq!(channel_width_blocks(10.0, 30.0, true, Some(2.0)), 2.0);
-        assert_eq!(channel_width_blocks(1.0, 120.0, true, None), 1.0);
+        assert_eq!(channel_width_blocks(90.0, 30.0, true, Some(1.0)), 3.0);
+        assert_eq!(channel_width_blocks(1.0, 120.0, true, None), 2.0);
+        assert_eq!(MIN_CHANNEL_WIDTH_BLOCKS, 2.0);
+    }
+
+    fn stamp_test_scene() -> SceneFile {
+        toml::from_str(
+            r#"
+[scene]
+id = "stamp"
+bounds = [0.0, 0.0, 1200.0, 1200.0]
+block_m = 120.0
+vert_m = 20.0
+datum_m = 0.0
+datum_y = 10
+"#,
+        )
+        .unwrap()
+    }
+
+    fn test_channel(stream: bool) -> Channel {
+        // Stations sit between two columns so a two-block-wide channel paints the
+        // two cells (col 3 and col 4) the same way the min-width floor intends.
+        let stations = (0..5)
+            .map(|k| {
+                let r = 2 + k;
+                let wse = 30.0 - k as f32;
+                Station {
+                    x: 480.0,
+                    z: 1200.0 - (r as f64 + 0.5) * 120.0,
+                    wse_y: wse,
+                    bed_y: wse - 1.0,
+                    width_blocks: 2.0,
+                    depth_blocks: 1.0,
+                    source: stream && k == 0,
+                }
+            })
+            .collect();
+        Channel {
+            name: None,
+            stations,
+            bbox: [0.0, 0.0, 1200.0, 1200.0],
+            q_m3s: 10.0,
+            width_m: 40.0,
+            depth_m: 4.0,
+            priority: 0,
+            material: None,
+            biome: None,
+            stream,
+        }
+    }
+
+    #[test]
+    fn stream_stamps_a_dry_bed_and_one_source_at_the_head() {
+        let scene = stamp_test_scene();
+        let mut grid = WaterGrid::new(10, 10, 0);
+        stamp_channel(&test_channel(true), &mut grid, &scene);
+        let water: Vec<(usize, usize)> = (0..100)
+            .filter(|&i| grid.wse[i].is_some())
+            .map(|i| (i / 10, i % 10))
+            .collect();
+        assert_eq!(
+            water,
+            vec![(2, 4)],
+            "exactly the upstream source cell holds water"
+        );
+        assert_eq!(grid.wse[2 * 10 + 4], Some(30.0));
+        assert_eq!(grid.bed[2 * 10 + 4], Some(29.0));
+        // Downstream stations are dry carved bed, two blocks wide (cols 3 and 4).
+        for r in 4..=6usize {
+            for c in [3usize, 4usize] {
+                let i = r * 10 + c;
+                assert_eq!(grid.wse[i], None, "cell ({r},{c}) must be dry");
+                assert!(grid.bed[i].is_some(), "cell ({r},{c}) must be carved");
+            }
+            assert!(grid.wse[r * 10 + 2].is_none());
+            assert!(grid.wse[r * 10 + 5].is_none());
+        }
+        // Bank shelf and graded ramp cells around the channel.
+        assert!(grid.bank[4 * 10 + 2] != 0 || grid.bank[4 * 10 + 5] != 0);
+        assert!(grid.ramp_pri[4 * 10 + 1] != i32::MIN);
+        assert!(grid.ramp_d[4 * 10 + 1] > 0.4 && grid.ramp_d[4 * 10 + 1] < 0.6);
+    }
+
+    #[test]
+    fn regular_channel_fills_its_whole_footprint() {
+        let scene = stamp_test_scene();
+        let mut grid = WaterGrid::new(10, 10, 0);
+        stamp_channel(&test_channel(false), &mut grid, &scene);
+        for r in 2..=6usize {
+            for c in [3usize, 4usize] {
+                let i = r * 10 + c;
+                assert!(grid.wse[i].is_some(), "cell ({r},{c}) must be water");
+            }
+        }
+        assert!(grid.wse[2 * 10 + 2].is_none());
+        assert!(grid.wse[2 * 10 + 5].is_none());
     }
 
     #[test]
