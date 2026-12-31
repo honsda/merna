@@ -31,18 +31,37 @@ const ZOOM_MAX: f32 = 64.0;
 const CHECKER_CELL: f32 = 6.0;
 const GRID_LINES_MIN_CELL: f32 = 3.0;
 
-/// Interaction state of one grid widget (zoom, pan and the active drag paint).
+/// How a drag updates the selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragMode {
+    /// Replace the selection with the dragged box (plain drag).
+    Replace,
+    /// Keep the existing selection and add the dragged box (Shift).
+    Add,
+    /// Keep the existing selection and remove the dragged box (Ctrl).
+    Remove,
+}
+
+/// One left-button marquee drag in progress: started on `anchor`, currently over `cur`, with
+/// `base` holding the selection from before the drag.
+#[derive(Clone, Debug)]
+struct BoxDrag {
+    anchor: (u32, u32),
+    cur: (u32, u32),
+    mode: DragMode,
+    base: ChunkSel,
+    moved: bool,
+}
+
+/// Interaction state of one grid widget (zoom, pan and the active box drag).
 #[derive(Clone, Debug)]
 pub struct ChunkGridState {
     /// Zoom multiplier on the fitted scale (1.0 = the whole map fits in the view).
     pub zoom: f32,
     /// Pan offset of the map centre from the view centre, in screen pixels.
     pub pan: Vec2,
-    /// Paint value (`true` = select, `false` = deselect) while the primary button is held on
-    /// the grid; `None` when no drag is active.
-    drag: Option<bool>,
-    /// Last cell painted during the current drag (for interpolating fast pointer moves).
-    last: Option<(u32, u32)>,
+    /// Bounding-box drag in progress, if any.
+    drag: Option<BoxDrag>,
     /// Right/middle button pan in progress.
     panning: bool,
 }
@@ -53,7 +72,6 @@ impl Default for ChunkGridState {
             zoom: 1.0,
             pan: Vec2::ZERO,
             drag: None,
-            last: None,
             panning: false,
         }
     }
@@ -75,29 +93,21 @@ pub fn terrain_texture(ctx: &egui::Context, world: &WorldMap, name: &str) -> egu
     ctx.load_texture(name, img, egui::TextureOptions::LINEAR)
 }
 
-/// Cells on the line from `a` to `b` (Bresenham), so a fast drag does not skip chunks.
-fn line_cells(a: (u32, u32), b: (u32, u32)) -> Vec<(u32, u32)> {
-    let (mut x0, mut y0) = (a.0 as i32, a.1 as i32);
-    let (x1, y1) = (b.0 as i32, b.1 as i32);
-    let dx = (x1 - x0).abs();
-    let sx = if x0 < x1 { 1 } else { -1 };
-    let dy = -(y1 - y0).abs();
-    let sy = if y0 < y1 { 1 } else { -1 };
-    let mut err = dx + dy;
-    let mut out = Vec::new();
-    loop {
-        out.push((x0 as u32, y0 as u32));
-        if x0 == x1 && y0 == y1 {
-            break;
-        }
-        let e2 = 2 * err;
-        if e2 >= dy {
-            err += dy;
-            x0 += sx;
-        }
-        if e2 <= dx {
-            err += dx;
-            y0 += sy;
+/// Selection after dragging a box from `anchor` to `cur` (both inclusive) in `mode`, starting
+/// from `base`.
+fn apply_box(base: &ChunkSel, anchor: (u32, u32), cur: (u32, u32), mode: DragMode) -> ChunkSel {
+    let mut out = base.clone();
+    if mode == DragMode::Replace {
+        out.clear();
+    }
+    let x0 = anchor.0.min(cur.0);
+    let x1 = anchor.0.max(cur.0);
+    let z0 = anchor.1.min(cur.1);
+    let z1 = anchor.1.max(cur.1);
+    let on = mode != DragMode::Remove;
+    for cz in z0..=z1 {
+        for cx in x0..=x1 {
+            out.set(cx, cz, on);
         }
     }
     out
@@ -132,7 +142,7 @@ pub fn grid_ui(
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(format!(
-                "Chunk grid: {cols} × {rows} chunks (16 × 16 blocks). Click or drag to select; wheel zooms, right-drag pans."
+                "Chunk grid: {cols} × {rows} chunks (16 × 16 blocks). Click toggles a chunk; drag selects a box (Shift adds, Ctrl removes); wheel zooms, right-drag pans."
             ))
             .small()
             .color(MUTED),
@@ -179,6 +189,8 @@ pub fn grid_ui(
         middle_down,
         delta,
         scroll,
+        shift_held,
+        ctrl_held,
     ) = ui.input(|i| {
         (
             i.pointer.latest_pos(),
@@ -194,6 +206,8 @@ pub fn grid_ui(
             } else {
                 i.smooth_scroll_delta.y
             },
+            i.modifiers.shift,
+            i.modifiers.ctrl || i.modifiers.command,
         )
     });
     let over = pointer.map(|p| view_rect.contains(p)).unwrap_or(false);
@@ -246,40 +260,68 @@ pub fn grid_ui(
             ((bz / CHUNK as f32).floor() as i64).clamp(0, rows as i64 - 1) as u32,
         )
     };
-    if !primary_down {
-        state.drag = None;
-        state.last = None;
-    }
+    let cell_of_pointer = |p: Pos2| -> Option<(u32, u32)> {
+        let (bx, bz) = block_at(p, state.pan, scale);
+        if bx >= 0.0 && bz >= 0.0 && bx < mw && bz < mh {
+            Some(chunk_of_block(bx, bz))
+        } else {
+            None
+        }
+    };
     if primary_pressed && !state.panning {
         if let Some(p) = pointer {
             if view_rect.contains(p) {
-                let (bx, bz) = block_at(p, state.pan, scale);
-                if bx >= 0.0 && bz >= 0.0 && bx < mw && bz < mh {
-                    let (cx, cy) = chunk_of_block(bx, bz);
-                    let on = !sel.get(cx, cy);
-                    sel.set(cx, cy, on);
-                    changed = true;
-                    state.drag = Some(on);
-                    state.last = Some((cx, cy));
+                if let Some((cx, cy)) = cell_of_pointer(p) {
+                    let mode = if shift_held {
+                        DragMode::Add
+                    } else if ctrl_held {
+                        DragMode::Remove
+                    } else {
+                        DragMode::Replace
+                    };
+                    state.drag = Some(BoxDrag {
+                        anchor: (cx, cy),
+                        cur: (cx, cy),
+                        mode,
+                        base: sel.clone(),
+                        moved: false,
+                    });
                 }
             }
         }
-    } else if primary_down {
-        if let (Some(on), Some(p)) = (state.drag, pointer) {
+    }
+    if primary_down {
+        let mut update: Option<(ChunkSel, bool)> = None;
+        if let (Some(drag), Some(p)) = (state.drag.as_mut(), pointer) {
             if view_rect.contains(p) {
-                let (bx, bz) = block_at(p, state.pan, scale);
-                let (cx, cy) = chunk_of_block(bx, bz);
-                let cur = (cx, cy);
-                if state.last != Some(cur) {
-                    let from = state.last.unwrap_or(cur);
-                    for (cx, cy) in line_cells(from, cur) {
-                        if cx < cols && cy < rows && sel.get(cx, cy) != on {
-                            sel.set(cx, cy, on);
-                            changed = true;
-                        }
+                if let Some(cur) = cell_of_pointer(p) {
+                    if cur != drag.cur || drag.moved {
+                        drag.cur = cur;
+                        drag.moved |= cur != drag.anchor;
                     }
-                    state.last = Some(cur);
+                    if drag.moved || drag.mode != DragMode::Replace {
+                        update = Some((
+                            apply_box(&drag.base, drag.anchor, drag.cur, drag.mode),
+                            drag.moved || drag.mode != DragMode::Replace,
+                        ));
+                    }
                 }
+            }
+        }
+        if let Some((next, apply)) = update {
+            if apply && next != *sel {
+                *sel = next;
+                changed = true;
+            }
+        }
+    } else if let Some(drag) = state.drag.take() {
+        // Released: a plain click (no movement) toggles the single chunk under the cursor.
+        if !drag.moved && drag.mode == DragMode::Replace {
+            let mut next = drag.base.clone();
+            next.toggle(drag.anchor.0, drag.anchor.1);
+            if next != *sel {
+                *sel = next;
+                changed = true;
             }
         }
     }
@@ -396,6 +438,25 @@ pub fn grid_ui(
             }
         }
     }
+    // Marquee outline of the bounding box being dragged.
+    if let Some(drag) = state.drag.as_ref() {
+        if drag.moved || drag.mode != DragMode::Replace {
+            let (x0, x1) = (drag.anchor.0.min(drag.cur.0), drag.anchor.0.max(drag.cur.0));
+            let (z0, z1) = (drag.anchor.1.min(drag.cur.1), drag.anchor.1.max(drag.cur.1));
+            let box_rect = Rect::from_min_max(chunk_rect(x0, z0).min, chunk_rect(x1, z1).max)
+                .intersect(map_rect)
+                .intersect(view_rect);
+            if box_rect.width() > 0.0 && box_rect.height() > 0.0 {
+                painter.rect_stroke(
+                    box_rect,
+                    0.0,
+                    Stroke::new(2.5_f32, HOVER),
+                    StrokeKind::Inside,
+                );
+            }
+        }
+    }
+
     // Highlight the real map edge (last chunks can be partial).
     let edge_rect = map_rect.intersect(view_rect);
     if edge_rect.width() > 0.0 && edge_rect.height() > 0.0 {
@@ -480,13 +541,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn line_cells_walks_horizontally_vertically_and_diagonally() {
-        assert_eq!(
-            line_cells((2, 1), (5, 1)),
-            vec![(2, 1), (3, 1), (4, 1), (5, 1)]
-        );
-        assert_eq!(line_cells((1, 3), (1, 1)), vec![(1, 3), (1, 2), (1, 1)]);
-        let diag = line_cells((0, 0), (3, 3));
-        assert_eq!(diag, vec![(0, 0), (1, 1), (2, 2), (3, 3)]);
+    fn apply_box_replaces_adds_and_removes_a_rect_of_chunks() {
+        let mut base = ChunkSel::new(5, 4);
+        base.set(0, 0, true);
+        base.set(4, 3, true);
+        // Plain drag: replace the selection with the box (anchor may be below/right of cur).
+        let r = apply_box(&base, (3, 3), (1, 2), DragMode::Replace);
+        assert_eq!(r.count(), 3 * 2);
+        assert!(r.get(1, 2) && r.get(3, 3) && !r.get(0, 0) && !r.get(4, 3));
+        assert_eq!(r.as_rect(), Some(crate::ops::Rect::new(1, 2, 4, 4)));
+        // Shift-drag adds to the existing selection.
+        let a = apply_box(&base, (1, 1), (2, 1), DragMode::Add);
+        assert_eq!(a.count(), 4);
+        assert!(a.get(0, 0) && a.get(4, 3) && a.get(1, 1) && a.get(2, 1));
+        // Ctrl-drag removes the box from the existing selection.
+        let mut sel = ChunkSel::new(5, 4);
+        sel.set_chunk_rect(1, 1, 4, 3);
+        let d = apply_box(&sel, (2, 1), (2, 2), DragMode::Remove);
+        assert_eq!(d.count(), 4);
+        assert!(!d.get(2, 1) && !d.get(2, 2) && d.get(1, 1) && d.get(3, 2));
+        // A box is clamped to the grid, never out of bounds.
+        let edge = apply_box(&ChunkSel::new(5, 4), (4, 3), (4, 3), DragMode::Replace);
+        assert_eq!(edge.count(), 1);
+        assert!(edge.get(4, 3));
     }
 }

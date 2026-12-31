@@ -3274,7 +3274,7 @@ impl Editor {
         ui.label(RichText::new("Cut chunks before resizing (optional)").strong());
         ui.label(
             RichText::new(
-                "Pick whole 16 × 16 chunks of the current map to cut out first; the resize below then applies to what remains. Click or drag on the grid to select; wheel zooms, right-drag pans.",
+                "Pick whole 16 × 16 chunks of the current map to cut out first; the resize below then applies to what remains. Click toggles a chunk, drag selects a bounding box (Shift adds, Ctrl removes); wheel zooms, right-drag pans.",
             )
             .color(MUTED)
             .small(),
