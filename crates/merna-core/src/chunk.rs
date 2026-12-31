@@ -6,7 +6,8 @@
 //!   `block_states` (paletted, non-straddling longs, no `data` for single-entry palettes);
 //! * no light arrays, `isLightOn = 0` (singleplayer relights on load);
 //! * `Heightmaps` with MOTION_BLOCKING / OCEAN_FLOOR / WORLD_SURFACE (9 bits, 37 longs each);
-//! * `block_entities` empty, no `fluid_ticks`.
+//! * `block_entities` empty; `fluid_ticks` holds the water source cells that sit directly
+//!   above a dry carved stream bed, so the game starts the stream flowing on load.
 
 use crate::meta::CaveSettings;
 use crate::nbt::*;
@@ -44,6 +45,9 @@ pub struct ChunkColumns {
     pub sub: [u16; 256 * SUB_DY],
     /// Lowest world Y written by the sunk overlay (`i32::MAX` when empty).
     pub sub_bottom: i32,
+    /// Column is a stream-head water source directly above a dry carved bed:
+    /// the exporter schedules a fluid tick there so the stream starts flowing.
+    pub fluid_tick: [bool; 256],
 }
 
 impl Default for ChunkColumns {
@@ -60,6 +64,7 @@ impl Default for ChunkColumns {
             under_cov: [0; 16],
             deco: [0; 256 * DECO_DY],
             deco_top: i32::MIN,
+            fluid_tick: [false; 256],
             sub: [0; 256 * SUB_DY],
             sub_bottom: i32::MAX,
         }
@@ -571,6 +576,33 @@ pub fn build_chunk_nbt(
     out.push(TAG_END);
     w_i32(out, 0);
 
+    // Scheduled fluid ticks for stream-head sources. A lone source block in a
+    // dry carved bed stays static on chunk load unless it has a pending tick;
+    // one water tick starts the game's own flow down the channel.
+    let n_ticks = cols.fluid_tick.iter().filter(|&&t| t).count();
+    w_tag(out, TAG_LIST, "fluid_ticks");
+    out.push(TAG_COMPOUND);
+    w_i32(out, n_ticks as i32);
+    for ci in 0..256usize {
+        if !cols.fluid_tick[ci] {
+            continue;
+        }
+        let (lx, lz) = ((ci % 16) as i32, (ci / 16) as i32);
+        w_tag(out, TAG_STRING, "i");
+        w_str(out, "minecraft:water");
+        w_tag(out, TAG_INT, "p");
+        w_i32(out, 0);
+        w_tag(out, TAG_INT, "t");
+        w_i32(out, 2);
+        w_tag(out, TAG_INT, "x");
+        w_i32(out, cx * 16 + lx);
+        w_tag(out, TAG_INT, "y");
+        w_i32(out, cols.w[ci]);
+        w_tag(out, TAG_INT, "z");
+        w_i32(out, cz * 16 + lz);
+        out.push(TAG_END);
+    }
+
     w_tag(out, TAG_COMPOUND, "Heightmaps");
     write_heightmap(out, "MOTION_BLOCKING", cols, true);
     write_heightmap(out, "OCEAN_FLOOR", cols, false);
@@ -584,6 +616,47 @@ pub fn build_chunk_nbt(
 mod tests {
     use super::*;
     use crate::meta::SceneMeta;
+
+    #[test]
+    fn stream_source_writes_a_fluid_tick() {
+        let meta = SceneMeta::parse(r#"{"id":"t","width":16,"height":16,"hoff":64}"#).unwrap();
+        let pal = Palette::builtin();
+        let biomes = BiomeTable::from_meta(&meta);
+        let mut cols = ChunkColumns::default();
+        cols.h = [64; 256];
+        cols.w = [64; 256];
+        cols.depth = [4; 256];
+        let ci = 2 * 16 + 5;
+        cols.h[ci] = 63;
+        cols.w[ci] = 64;
+        cols.fluid_tick[ci] = true;
+        let mut sc = ChunkScratch::new();
+        let mut out = Vec::new();
+        build_chunk_nbt(
+            2,
+            -3,
+            &cols,
+            &biomes,
+            &pal,
+            &mut sc,
+            &CaveSettings::default(),
+            0,
+            &mut out,
+        );
+        let root = crate::nbt::read_compound(&out).unwrap();
+        let ticks = root
+            .get("fluid_ticks")
+            .and_then(|v| v.as_list())
+            .expect("fluid_ticks list");
+        assert_eq!(ticks.len(), 1);
+        let t = &ticks[0];
+        assert_eq!(t.get("i").and_then(|v| v.as_str()), Some("minecraft:water"));
+        assert_eq!(t.get("p").and_then(|v| v.as_i32()), Some(0));
+        assert!(t.get("t").and_then(|v| v.as_i32()).unwrap() >= 1);
+        assert_eq!(t.get("x").and_then(|v| v.as_i32()), Some(2 * 16 + 5));
+        assert_eq!(t.get("y").and_then(|v| v.as_i32()), Some(64));
+        assert_eq!(t.get("z").and_then(|v| v.as_i32()), Some(-3 * 16 + 2));
+    }
 
     #[test]
     fn tree_overlay_is_encoded_above_the_surface() {

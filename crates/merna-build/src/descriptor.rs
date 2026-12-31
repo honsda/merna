@@ -83,6 +83,18 @@ fn default_tile_rows() -> u32 {
     256
 }
 
+fn default_bank_ramp() -> u32 {
+    12
+}
+
+fn default_bank_slope() -> f64 {
+    1.0
+}
+
+fn default_stream_q_max() -> f64 {
+    30.0
+}
+
 fn default_sea_m() -> f64 {
     0.0
 }
@@ -161,9 +173,20 @@ pub struct SceneDesc {
     #[serde(default = "default_tile_rows")]
     pub tile_rows: u32,
     /// Extra rows materialised above and below a band for neighbourhood
-    /// operations (shelf distance, cleanup, banks).
+    /// operations (shelf distance, cleanup, banks). The builder raises it when
+    /// `bank_ramp` needs more rows.
     #[serde(default)]
     pub halo: Option<u32>,
+    /// Width in cells of the graded transition from the river bank shelf up to
+    /// the surrounding terrain (default 12). Cuts steep valley sides into a
+    /// ramp instead of a vertical wall; `0` disables the ramp.
+    #[serde(default = "default_bank_ramp")]
+    pub bank_ramp: u32,
+    /// Base gradient of the bank ramp in blocks per cell (default 1.0). Ground
+    /// close to the water is graded at this slope; steeper valley sides are
+    /// spread smoothly over the full `bank_ramp` width.
+    #[serde(default = "default_bank_slope")]
+    pub bank_slope: f64,
     /// Optional explicit map size, overriding `bounds / block_m` (rare).
     #[serde(default)]
     pub size: Option<[u32; 2]>,
@@ -372,14 +395,23 @@ pub struct VectorDesc {
     pub max_width_m: Option<f64>,
     #[serde(default)]
     pub max_depth_m: Option<f64>,
-    /// Snap the width to whole blocks: `max(1, round(width_m / block_m))`. At
-    /// coarse blocks a 27 m creek and a 200 m river are otherwise both one block;
-    /// rounding keeps a main stem visibly wider than a creek.
+    /// Snap the width to whole blocks: `round(width_m / block_m)`, floored at
+    /// two blocks. At coarse blocks a 27 m creek and a 200 m river would
+    /// otherwise both be only one block; rounding keeps a main stem visibly
+    /// wider than a creek. Every channel is at least two blocks wide.
     #[serde(default)]
     pub round_width: bool,
-    /// Minimum width in blocks (default 1), applied after `round_width`.
+    /// Extra minimum width in blocks, applied after `round_width`. The two-block
+    /// river floor applies regardless.
     #[serde(default)]
     pub min_width_blocks: Option<f64>,
+    /// Discharge at or below which a channel (`q_field` present) is a small
+    /// stream (m³/s, default 30). A stream is carved as a dry bed one block
+    /// below the water surface, with a single water source block at the
+    /// upstream head of each branch so the game's flowing water fills it.
+    /// Set to `0` to keep every channel filled with water.
+    #[serde(default = "default_stream_q_max")]
+    pub stream_q_max: f64,
     /// Rasterise every touched cell (`all_touched`), default false.
     #[serde(default)]
     pub all_touched: bool,
@@ -537,6 +569,12 @@ impl SceneFile {
         if !(s.vert_m.is_finite() && s.vert_m > 0.0) {
             return Err("scene: vert_m must be > 0".into());
         }
+        if s.bank_ramp > 128 {
+            return Err("scene: bank_ramp must be <= 128 cells".into());
+        }
+        if !(s.bank_slope.is_finite() && s.bank_slope > 0.0) {
+            return Err("scene: bank_slope must be > 0".into());
+        }
         let [x0, y0, x1, y1] = s.bounds;
         if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
             return Err("scene: bounds must be finite".into());
@@ -580,6 +618,9 @@ impl SceneFile {
                 if !(w.is_finite() && w > 0.0) {
                     return Err("vector: width_m must be > 0".into());
                 }
+            }
+            if !(v.stream_q_max.is_finite() && v.stream_q_max >= 0.0) {
+                return Err("vector: stream_q_max must be a finite value >= 0".into());
             }
             if let Some(name) = &v.material {
                 if self.material_index(name).is_none() {

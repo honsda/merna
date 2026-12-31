@@ -76,7 +76,9 @@ biome    = "beach"
 | `sea_m` | `0.0` | sea level in metres; cells encoded below it become ocean |
 | `hoff` | auto | PNG offset (`worldY = png - hoff`); auto = `max(16, 2 - hmin)` |
 | `tile_rows` | `256` | rows per build band (memory is `O(width × tile_rows)`) |
-| `halo` | `24` | extra rows materialised around a band for neighbourhood work |
+| `halo` | `24` | extra rows materialised around a band for neighbourhood work (raised automatically to cover `bank_ramp`) |
+| `bank_ramp` | `12` | width in cells of the graded transition from each river's bank shelf up to the surrounding terrain; `0` disables it |
+| `bank_slope` | `1.0` | base gradient of that ramp in blocks per cell; steeper valley sides are spread smoothly over the full ramp width |
 | `blanket_material` | `GRASS` | material for cells no rule matches |
 | `blanket_biome` | `plains` | biome for cells no rule matches |
 | `root` | descriptor dir | where relative `source` paths resolve |
@@ -128,12 +130,13 @@ biomes, and masks are OR-ed. A raster's CRS must equal the scene CRS (reprojecti
 | `kind` | required | `channel` (line, carved), `pool` (polygon, flat WSE), `mask` (sets a rule variable), `boundary` (clip mask) |
 | `source` | required | `path.gpkg:table`, `path.geojson`, `path.shp` |
 | `filter` | — | SQL-like filter on attributes (`StreamOrde >= 4 AND FCode NOT IN (46003, 46007)`) |
-| `q_field`, `q_scale` | `QBMA`, `1` | discharge (m³/s after scaling) |
+| `q_field`, `q_scale` | —, `1` | discharge attribute and multiplier (m³/s after scaling); without `q_field` the discharge is 0 |
+| `stream_q_max` | `30` | channels with discharge `<= stream_q_max` m³/s are small streams: carved as a dry bed one block below the water surface, with one water source block at the upstream head of each branch so the game fills the stream itself; `0` fills every channel with water |
 | `elev_field` | — | pool elevation (m); without it the DEM median inside the polygon is used |
 | `width_coeff`, `depth_coeff`, `depth_exp` | `8`, `0.4`, `0.4` | hydraulic geometry: `w = c·√Q`, `d = c·Q^e` |
 | `width_m` | — | fixed width instead of the hydraulic model |
 | `min_width_m`, `max_width_m`, `max_depth_m` | `60`, —, — | clamps on the hydraulic model |
-| `round_width`, `min_width_blocks` | `false`, — | snap the width to whole blocks (`max(1, round(w / block_m))`) and floor it — at coarse blocks a creek and a main stem are otherwise both 1 block wide |
+| `round_width`, `min_width_blocks` | `false`, — | snap the width to whole blocks (`round(w / block_m)`) and floor it; every channel is at least **2 blocks** wide either way |
 | `water` | `terrain` | `sea` pins a pool to the sea level |
 | `mask` | layer name | mask variable for `kind = "mask"` |
 | `buffer_m` | — | mask buffer |
@@ -142,10 +145,20 @@ biomes, and masks are OR-ed. A raster's CRS must equal the scene CRS (reprojecti
 
 Vector work happens **once, globally** (`hydro::prepare`) before the tiled build: every feature is
 read, filtered, reprojected and turned into stations/pools/masks, so bands only rasterise what
-overlaps them. Channels are carved with a parabolic bed, a cumulative-minimum water surface
-downstream, a cap at the surrounding bank terrain, and a dry bank shelf (`bw = clip(floor(half ×
-0.35 + 1.5), 1, 4)` cells) whose biome is `river`. Pools set a flat WSE and a bowl; a pool that
-would flood more than a quarter of its own area is lowered one block at a time (the flood guard).
+overlaps them. Every channel is at least 2 blocks wide. Channels are carved with a parabolic bed,
+a cumulative-minimum water surface downstream, a cap at the surrounding bank terrain, and a dry
+bank shelf (`bw = clip(floor(half × 0.35 + 1.5), 1, 4)` cells) whose biome is `river`. Outside the
+shelf the valley side is graded up to the DEM over `bank_ramp` cells at `bank_slope` blocks per
+cell, with any taller cliff spread smoothly over the ramp, so a river through steep terrain (a
+canyon, a mountain gorge) gets a walkable ramp instead of a vertical cut. Pools set a flat WSE and
+a bowl; a pool that would flood more than a quarter of its own area is lowered one block at a time
+(the flood guard).
+
+A channel whose `q_field` discharge is `<= stream_q_max` is a **small stream**: its whole footprint
+is carved as a dry bed one block below the water surface and only the upstream head of each branch
+gets a water source block (dry stream beds still get the `bank` variable and the `river` biome).
+The exporter schedules a water fluid tick on stream-head source columns so the game starts the
+stream flowing on load. Set `stream_q_max = 0` to keep every channel filled.
 
 ### 2.5 `[[rule]]` — materials and biomes
 
@@ -245,9 +258,11 @@ clock on 16 threads — instead of whole-map memory. Two stages are global by de
 (so a reach is never cut by a tile edge) and the DEM scan that derives `hoff`.
 
 Neighbourhood operations inside a band are bounded by `halo`: the sea shelf saturates at 17 blocks,
-the shore ring is one cell, the bank shelf is at most `half + 4` cells, and rules see slope (1),
-relief (3) and water distance (`wwi`, 24). A `halo` smaller than the widest of those would show
-seams — `merna build` warns rather than silently cutting.
+the shore ring is one cell, the bank shelf is at most `half + 4` cells, the graded bank ramp reaches
+`bank_ramp` cells beyond that shelf (`halo` is raised to at least `bank_ramp + 8` so the whole ramp
+is visible in every band), and rules see slope (1), relief (3) and water distance (`wwi`, 24). A
+`halo` smaller than the widest of those would show seams — `merna build` warns rather than silently
+cutting.
 
 ## 5. Worked example: `examples/synthetic`
 
@@ -262,11 +277,17 @@ merna build examples/synthetic/scene.toml --out maps/synthetic --world saves/syn
 
 | result | value |
 |---|---|
-| bands / build time | 2 / < 0.1 s |
+| bands / build time | 2 / < 0.5 s |
 | height range | world Y 1–33 (`hoff` 16) |
-| water cells | 5,541 (1,322 channel, 154 lake, 4,065 sea) |
-| dry bank / shore ring | 1,382 / 240 cells |
+| water cells | 5,204 (985 channel, 154 lake, 4,065 sea) |
+| small streams | the Q=18 and Q=25 tributaries become dry carved beds with one source block each at the head (2 scheduled water fluid ticks in the exported world) |
+| dry bank / shore ring | 1,737 / 240 cells |
 | export / verification | 180 chunks, 0.71 MB, 0 mismatches over 17.7 M blocks and 69,120 biome cells |
+
+The main stem (Q=200) is a normal 4-block-wide water-filled river; the two smaller tributaries are
+below the default `stream_q_max = 30`, so each is carved as a dry bed one block below its water
+surface with a single water source block at the branch head. `make_data.py` documents the discharge of
+each reach.
 
 It exercises the whole descriptor surface: one height raster, channel and pool vectors, an appended
 `MOSS` material (index 10 in `materials.png`, resolved through `meta.terrain` / `meta.palette`), eight
@@ -315,10 +336,11 @@ parametric shapes (stars, leaves, lettering) that stay sharp at any size. Two sa
 
 ## 7. What is still missing
 
-* **Hydraulic detail at coarse blocks.** Widths are metres-in-blocks (`w/block_m`), so at very coarse
-  blocks a creek and a large river can both round to one block. `round_width = true` snaps to whole
-  blocks (`max(1, round(w_m/block_m))`) and only helps where a river clears 1.5 blocks; genuinely wide
-  rivers at that scale need a real floodplain width model (or finer blocks).
+* **Hydraulic detail at coarse blocks.** Widths are metres-in-blocks (`w/block_m`) with a two-block
+  floor, so at very coarse blocks a creek and a large river can both be two blocks wide.
+  `round_width = true` snaps to whole blocks (`round(w_m/block_m)`, at least 2); genuinely wide rivers
+  at that scale need a real floodplain width model (or finer blocks). Small streams are carved as a
+  dry bed with a single head source block, so their width is a bed width until the game fills them.
 * **Reach-following leak loop.** Channel WSE is capped per band with a halo; a set of features whose
   water surface spans more than `halo` cells could in principle step at a band edge.
 * **GUI import and rule editing.** The editor can paint and export a 40 M-cell scene but cannot

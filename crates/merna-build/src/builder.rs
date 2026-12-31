@@ -110,7 +110,12 @@ pub fn build_scene(scene: &SceneFile, opts: &BuildOptions) -> Result<BuildReport
     }
 
     let band_rows = (scene.scene.tile_rows as usize).max(16);
-    let halo = (scene.scene.halo.map(|v| v as usize).unwrap_or(MIN_HALO)).max(4);
+    // The graded river bank ramp reaches `bank_ramp` cells beyond the shelf, so
+    // the halo must cover it for every band to see the complete transition.
+    let ramp = scene.scene.bank_ramp as usize;
+    let halo = (scene.scene.halo.map(|v| v as usize).unwrap_or(MIN_HALO))
+        .max(4)
+        .max(if ramp > 0 { ramp + 8 } else { 0 });
 
     let hoff = match scene.scene.hoff {
         Some(v) => v,
@@ -1136,6 +1141,21 @@ fn new_stats() -> Stats {
     }
 }
 
+/// Graded river-bank ramp: height of a valley-side cell `d` cells beyond the
+/// walkable shelf (0..=ramp) given its natural terrain height `t` and the
+/// channel water surface `w`. A linear base rises at `slope` blocks per cell
+/// from the water; any height above `w + slope * ramp` is spread over the
+/// whole ramp with a smoothstep, so the ramp meets the untouched DEM exactly
+/// at `d = ramp` (and joins it with the gentle `slope` gradient). The natural
+/// terrain is never raised.
+fn ramp_grade(t: f32, w: f32, d: f32, ramp: f32, slope: f32) -> f32 {
+    let base = w + slope * ramp;
+    let excess = (t - base).max(0.0);
+    let u = (d / ramp).clamp(0.0, 1.0);
+    let s = u * u * (3.0 - 2.0 * u);
+    t.min(w + slope * d + excess * s)
+}
+
 fn build_band(
     scene: &SceneFile,
     inputs: &mut Inputs,
@@ -1263,6 +1283,9 @@ fn build_band(
     for m in prepared.query_masks(win) {
         stamp_mask(m, &mut masks, scene, w, wh, wr0);
     }
+    // Small streams are carved as a dry bed (no water surface); every other
+    // channel/pool cell fills its footprint with water.
+    let mut stream_bed = vec![0u8; n];
     for i in 0..n {
         if let Some(ws) = grid.wse[i] {
             water[i] = 1;
@@ -1282,17 +1305,53 @@ fn build_band(
                 biome[i] = bb;
                 biome_set[i] = 1;
             }
+        } else if let Some(bd) = grid.bed[i] {
+            // Dry carved stream bed; only the source cell at the branch head
+            // has a water surface (one block above the bed).
+            stream_bed[i] = 1;
+            bed[i] = bd;
+            y[i] = y[i].min(bd);
+            if let Some(m) = grid.material[i] {
+                mat[i] = m;
+                mat_set[i] = 1;
+            }
+            if let Some(bb) = grid.biome[i] {
+                biome[i] = bb;
+                biome_set[i] = 1;
+            }
         }
     }
 
     // --- river bank shelves ------------------------------------------------
     // A dry terrace of half+bw blocks around each channel is cut flush with the
     // water surface so the river is walkable (and defaults to the river biome).
+    // A dry stream bed is part of the channel and gets the river biome too, but
+    // is never cut up to the water surface: it stays one block below the source.
     let mut bank = vec![0u8; n];
     for i in 0..n {
-        if water[i] == 0 && grid.bank[i] != 0 {
+        if water[i] == 0 && stream_bed[i] != 0 {
+            bank[i] = 1;
+        } else if water[i] == 0 && grid.bank[i] != 0 {
             bank[i] = 1;
             y[i] = y[i].min(grid.bank_wse[i]);
+        }
+    }
+
+    // --- graded river bank ramp --------------------------------------------
+    // Outside the walkable shelf the valley side is graded from the river WSE
+    // up to the natural terrain instead of meeting it in a vertical wall. A
+    // linear base rises at `bank_slope` blocks per cell; any taller cliff adds
+    // its excess spread over the `bank_ramp` width with a smoothstep, meeting
+    // the untouched DEM exactly at the outer edge of the ramp.
+    if scene.scene.bank_ramp > 0 {
+        let ramp = scene.scene.bank_ramp as f32;
+        let slope = scene.scene.bank_slope as f32;
+        for i in 0..n {
+            if water[i] != 0 || bank[i] != 0 || grid.ramp_pri[i] == i32::MIN {
+                continue;
+            }
+            let d = grid.ramp_d[i].clamp(0.0, ramp);
+            y[i] = ramp_grade(y[i], grid.ramp_wse[i], d, ramp, slope);
         }
     }
 
@@ -1347,7 +1406,7 @@ fn build_band(
         for r in 0..wh {
             for c in 0..w {
                 let i = r * w + c;
-                if src_water[i] != 0 {
+                if src_water[i] != 0 || stream_bed[i] != 0 {
                     continue;
                 }
                 let mut adj = f32::NEG_INFINITY;
@@ -1534,7 +1593,7 @@ fn build_band(
             // even where a forest rule matched, and the one-block shore ring is
             // `beach`. Explicit raster biome layers still win.
             if biome_set[i] == 0 && wet as u8 == 0 {
-                if bank[i] != 0 {
+                if bank[i] != 0 || stream_bed[i] != 0 {
                     biome[i] = ids.river;
                 } else if shore[i] != 0 {
                     biome[i] = ids.beach;
@@ -1779,6 +1838,46 @@ mod tests {
         assert!((y[2] - 9.0).abs() < 1e-6);
         assert!(y[4] < y[2]);
         assert!((y[8] - 6.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bank_ramp_grades_smoothly_to_the_dem() {
+        // A 30-block canyon wall above a river at Y 10 with a 12-cell, 1 block/cell ramp.
+        let (t, w, ramp, slope) = (40.0f32, 10.0f32, 12.0f32, 1.0f32);
+        assert_eq!(ramp_grade(t, w, 0.0, ramp, slope), 10.0);
+        assert_eq!(
+            ramp_grade(t, w, ramp, ramp, slope),
+            t,
+            "meets the DEM at d = ramp"
+        );
+        assert_eq!(ramp_grade(t, w, ramp + 5.0, ramp, slope), t);
+        // The base rises linearly, the wall's excess is spread over the whole ramp with
+        // the smoothstep s(u) = u^2 (3 - 2u).
+        assert!((ramp_grade(t, w, 1.0, ramp, slope) - (11.0 + 18.0 * 0.019_676)).abs() < 1e-3);
+        assert!((ramp_grade(t, w, 4.0, ramp, slope) - (14.0 + 18.0 * 0.259_259)).abs() < 1e-3);
+        let mid = ramp_grade(t, w, ramp * 0.5, ramp, slope);
+        assert!(
+            (mid - (10.0 + 6.0 + (t - 22.0) * 0.5)).abs() < 1e-4,
+            "{mid}"
+        );
+        // Steepest point of the smoothstep is the middle of the excess spread:
+        // slope + 1.5 * excess / ramp blocks per cell.
+        let steepest = slope + 1.5 * (t - (w + slope * ramp)) / ramp;
+        let mut prev = ramp_grade(t, w, 0.0, ramp, slope);
+        for k in 1..=24 {
+            let cur = ramp_grade(t, w, k as f32 * 0.5, ramp, slope);
+            assert!(cur >= prev - 1e-5, "ramp must never go downhill");
+            assert!(
+                cur - prev <= 0.5 * steepest + 1e-4,
+                "ramp is steeper than its bound"
+            );
+            prev = cur;
+        }
+        // A lower bank (no excess) rises linearly until it meets the natural ground, and
+        // ground already below the ramp line is never raised.
+        assert_eq!(ramp_grade(15.0, w, 2.0, ramp, slope), 12.0);
+        assert_eq!(ramp_grade(15.0, w, 5.0, ramp, slope), 15.0);
+        assert_eq!(ramp_grade(12.0, w, 6.0, ramp, slope), 12.0);
     }
 
     #[test]
