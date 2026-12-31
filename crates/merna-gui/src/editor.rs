@@ -2945,6 +2945,30 @@ pub fn top_bar_ui(ui: &mut egui::Ui, ed: &mut Editor) {
             ed.dlg_smooth = Some(SmoothDialog::new());
         }
         ui.menu_button("Global ops", |ui| {
+            if ui
+                .button("Resize…")
+                .on_hover_text(
+                    "Change the map size (new rows and columns are stretched, tiled or \
+                     filled), optionally cutting whole chunks first; one undo step",
+                )
+                .clicked()
+            {
+                ed.dlg_resize = Some(ResizeDialog::new(ed));
+                ed.dlg_offset = (0, 0);
+                ui.close_menu();
+            }
+            if ui
+                .button("Cut / Crop…")
+                .on_hover_text(
+                    "Pick whole 16 × 16 chunks on the grid (click or drag, invert) and close \
+                     the gap, fill them flat or crop the map to them",
+                )
+                .clicked()
+            {
+                ed.dlg_cut = Some(CutDialog::new(ed));
+                ui.close_menu();
+            }
+            ui.separator();
             for op in [
                 GlobalOp::Sharpen,
                 GlobalOp::Terrace,

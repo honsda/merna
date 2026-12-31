@@ -249,8 +249,9 @@ World or Biome editor) and the logo or **>>** brings it back:
   **Cut / Crop…** (pick whole 16 × 16 chunks on a grid — click or drag to select, with Select all,
   Clear and Invert selection — then close the gap, fill the selected chunks flat, or crop the map
   down to their bounding box; unselected chunks inside a crop box are flattened), **Smooth…** and
-  the **Global ops** menu (smooth, sharpen, terrace, noise, erode, **River conversion…** and
-  **Resample map…** to scale the whole map up or down — bilinear heights, nearest materials), and
+  **Global ops** menu (resize, cut/crop on a chunk grid, smooth, sharpen, terrace, noise, erode,
+  **River conversion…** and **Resample map…** to scale the whole map up or down — bilinear
+  heights, nearest materials), and
   the **Layers** toggle with a **Layer actions** menu. Every operation is a single undo step and
   moves painted layers along.
   **Layers** work like an image editor's: brush strokes for height, water, material and biome go
