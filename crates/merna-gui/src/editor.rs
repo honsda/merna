@@ -4351,29 +4351,32 @@ impl Editor {
             |ui, _ctx| {
                 ui.set_min_width(360.0);
                 ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .button("+ New layer")
-                        .on_hover_text("Paint on a separate, non-destructive layer above the active one")
-                        .clicked()
-                    {
+                    if icon_button(
+                        ui,
+                        &icons::LAYER_ADD,
+                        "New layer: paint on a separate, non-destructive layer above the active one",
+                        true,
+                    ) {
                         pending = Some(LayerPanelAct::Add);
                     }
                     let has = !self.layers.is_empty();
-                    if ui.add_enabled(has, egui::Button::new("Duplicate")).clicked() {
+                    if icon_button(ui, &icons::DUPLICATE, "Duplicate the active layer", has) {
                         pending = Some(LayerPanelAct::Duplicate(self.layers.active));
                     }
-                    if ui
-                        .add_enabled(has, egui::Button::new("Merge down"))
-                        .on_hover_text("Bake the active layer into the layer below (or the bottom layer into the base map)")
-                        .clicked()
-                    {
+                    if icon_button(
+                        ui,
+                        &icons::MERGE_DOWN,
+                        "Merge down: bake the active layer into the layer below (or the bottom layer into the base map)",
+                        has,
+                    ) {
                         pending = Some(LayerPanelAct::MergeDown(self.layers.active));
                     }
-                    if ui
-                        .add_enabled(has, egui::Button::new("Merge all"))
-                        .on_hover_text("Bake every visible layer into the base map; hidden layers stay live")
-                        .clicked()
-                    {
+                    if icon_button(
+                        ui,
+                        &icons::MERGE_ALL,
+                        "Merge all: bake every visible layer into the base map; hidden layers stay live",
+                        has,
+                    ) {
                         pending = Some(LayerPanelAct::MergeAll);
                     }
                 });
@@ -4397,7 +4400,7 @@ impl Editor {
                 for i in (0..len).rev() {
                     let active = self.layers.active == i;
                     let touching = self.layers.layers[i].touched();
-                    let mut vis = self.layers.is_visible(i);
+                    let vis = self.layers.is_visible(i);
                     let mut op = self.layers.opacity(i);
                     let mut name = self.layers.layers[i].name.clone();
                     egui::Frame::group(ui.style())
@@ -4408,12 +4411,13 @@ impl Editor {
                         })
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                if ui
-                                    .checkbox(&mut vis, "")
-                                    .on_hover_text("Show or hide this layer in the viewports")
-                                    .changed()
-                                {
-                                    vis_toggle = Some((i, vis));
+                                let (eye, eye_alt) = if vis {
+                                    (&icons::EYE, "Hide this layer in the viewports")
+                                } else {
+                                    (&icons::EYE_OFF, "Show this layer in the viewports")
+                                };
+                                if icon_button(ui, eye, eye_alt, true) {
+                                    vis_toggle = Some((i, !vis));
                                 }
                                 let resp = ui.add(
                                     egui::TextEdit::singleline(&mut name)
@@ -4429,13 +4433,12 @@ impl Editor {
                                             .small()
                                             .color(Color32::from_rgb(150, 220, 170)),
                                     );
-                                } else if ui
-                                    .small_button("Select")
-                                    .on_hover_text(
-                                        "Make this the layer that brush strokes paint into",
-                                    )
-                                    .clicked()
-                                {
+                                } else if icon_button(
+                                    ui,
+                                    &icons::CHECK,
+                                    "Make this the layer that brush strokes paint into",
+                                    true,
+                                ) {
                                     row_act = Some(LayerPanelAct::Activate(i));
                                 }
                             });
@@ -4464,31 +4467,31 @@ impl Editor {
                                         .small()
                                         .color(MUTED),
                                 );
-                                if ui
-                                    .add_enabled(i + 1 < len, egui::Button::new("▲").small())
-                                    .on_hover_text("Move layer up (later / on top)")
-                                    .clicked()
-                                {
+                                if icon_button(
+                                    ui,
+                                    &icons::ARROW_UP,
+                                    "Move layer up (later / on top)",
+                                    i + 1 < len,
+                                ) {
                                     row_act = Some(LayerPanelAct::MoveUp(i));
                                 }
-                                if ui
-                                    .add_enabled(i > 0, egui::Button::new("▼").small())
-                                    .on_hover_text("Move layer down (earlier / below)")
-                                    .clicked()
-                                {
+                                if icon_button(
+                                    ui,
+                                    &icons::ARROW_DOWN,
+                                    "Move layer down (earlier / below)",
+                                    i > 0,
+                                ) {
                                     row_act = Some(LayerPanelAct::MoveDown(i));
                                 }
-                                if ui
-                                    .small_button("Clear")
-                                    .on_hover_text("Erase all paint in this layer")
-                                    .clicked()
-                                {
+                                if icon_button(
+                                    ui,
+                                    &icons::BROOM,
+                                    "Clear: erase all paint in this layer",
+                                    true,
+                                ) {
                                     row_act = Some(LayerPanelAct::Clear(i));
                                 }
-                                if ui
-                                    .small_button("Delete")
-                                    .on_hover_text("Remove this layer")
-                                    .clicked()
+                                if icon_button(ui, &icons::TRASH, "Delete: remove this layer", true)
                                 {
                                     row_act = Some(LayerPanelAct::Remove(i));
                                 }
@@ -4498,18 +4501,15 @@ impl Editor {
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui
-                        .button("Undo")
-                        .on_hover_text("Undo the last layer edit")
-                        .clicked()
-                    {
+                    if icon_button(ui, &icons::LEFT_ARROW, "Undo the last layer edit", true) {
                         pending = Some(LayerPanelAct::Undo);
                     }
-                    if ui
-                        .button("Redo")
-                        .on_hover_text("Redo the last undone layer edit")
-                        .clicked()
-                    {
+                    if icon_button(
+                        ui,
+                        &icons::RIGHT_ARROW,
+                        "Redo the last undone layer edit",
+                        true,
+                    ) {
                         pending = Some(LayerPanelAct::Redo);
                     }
                 });
@@ -5359,6 +5359,51 @@ const PIXELATED: egui::TextureOptions = egui::TextureOptions {
     wrap_mode: egui::TextureWrapMode::ClampToEdge,
     mipmap_mode: None,
 };
+
+/// Small square icon button drawn from a pixel-art bitmap (`crate::icons`). `alt` is the hover
+/// tooltip and the accessible alt text announced for the button.
+fn icon_button(
+    ui: &mut egui::Ui,
+    bmp: &'static [&'static str; 16],
+    alt: &str,
+    enabled: bool,
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(26.0, 26.0),
+        if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    let (bg, border) = if !enabled {
+        (Color32::from_rgb(32, 35, 40), Color32::from_rgb(48, 52, 58))
+    } else if resp.hovered() {
+        (Color32::from_rgb(52, 64, 86), ACCENT)
+    } else {
+        (Color32::from_rgb(42, 46, 55), Color32::from_rgb(64, 70, 80))
+    };
+    let p = ui.painter();
+    p.rect_filled(rect, 4.0, bg);
+    p.rect_stroke(
+        rect,
+        4.0,
+        egui::Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    icons::draw(p, rect.shrink(4.0), bmp);
+    if !enabled {
+        // Fade the bitmap on a disabled button.
+        p.rect_filled(
+            rect.shrink(1.0),
+            3.0,
+            Color32::from_rgba_unmultiplied(32, 35, 40, 150),
+        );
+    }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, alt));
+    let resp = resp.on_hover_text(alt);
+    enabled && resp.clicked()
+}
 
 fn tool_button(ui: &mut egui::Ui, ed: &mut Editor, tool: Tool) {
     let selected = ed.tool == tool;
