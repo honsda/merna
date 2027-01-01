@@ -29,8 +29,9 @@ bench_*.txt
 *.log
 *.tmp
 
-# Local notes (never committed)
+# Local notes/scratch (never committed)
 HANDOFF.md
+/.tmp/
 
 # Editor / OS
 .idea/
