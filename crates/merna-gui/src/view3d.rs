@@ -1,10 +1,6 @@
 //! Read-only 3D preview of the edited world.
 //!
-//! Blocks are drawn at 1:1:1 proportions unless a vertical exaggeration is set. Wide, low maps
-//! look like flat slabs at true scale, so by default the height axis is scaled by
-//! [`auto_height_scale`] (relief at about a fifth of the map's longer side, capped at
-//! [`MAX_HEIGHT_SCALE`]); `View settings` has an **Auto height scale** switch and a manual slider,
-//! and the overlay shows the scale in use.
+//! Blocks are always drawn at true 1:1:1 cube proportions; the height axis is never exaggerated.
 //!
 //! The whole map is always addressable, however large: the camera can dive in to block scale and
 //! pan across e.g. an 11,596 x 3,420-block band map. To stay responsive, the rasters are cut into
@@ -61,13 +57,6 @@ const MAX_QUADS: usize = 400_000;
 const MAX_DECO_BLOCKS: usize = 80_000;
 /// Vertical field of view of the perspective projection.
 const FOV: f32 = 52.0 * std::f32::consts::PI / 180.0;
-/// Height scale value that lets [`auto_height_scale`] pick the vertical exaggeration.
-pub const HEIGHT_SCALE_AUTO: f32 = 0.0;
-/// Largest vertical exaggeration the 3D preview applies.
-pub const MAX_HEIGHT_SCALE: f32 = 8.0;
-/// Relief, as a fraction of the map's longer side, that the automatic height scale aims for.
-const AUTO_RELIEF_FRACTION: f32 = 0.22;
-
 /// Orbit camera for the 3D view (angles in radians).
 #[derive(Clone, Copy)]
 pub struct Camera3d {
@@ -426,9 +415,6 @@ pub struct RenderOpts {
     pub textured: bool,
     /// Apply the directional face shading; off gives flat, evenly lit colours.
     pub lighting: bool,
-    /// Vertical exaggeration for the height axis. [`HEIGHT_SCALE_AUTO`] picks it from the
-    /// world's relief with [`auto_height_scale`]; `1.0` is true 1:1:1 proportions.
-    pub height_scale: f32,
 }
 
 impl Default for RenderOpts {
@@ -436,27 +422,19 @@ impl Default for RenderOpts {
         RenderOpts {
             textured: false,
             lighting: true,
-            height_scale: HEIGHT_SCALE_AUTO,
         }
     }
 }
 
-/// Vertical exaggeration picked for `w` when the height scale is on auto.
+/// Reusable depth-sorted mesh of the last 3D preview ([`ui_viewport`]).
 ///
-/// Wide, low maps look like flat slabs at true scale, so the relief is drawn at about
-/// [`AUTO_RELIEF_FRACTION`] of the map's longer side, clamped to `1.0..=MAX_HEIGHT_SCALE`. A flat
-/// map, or one whose relief already fills that budget, stays at true 1:1:1 proportions.
-pub fn auto_height_scale(w: &WorldMap) -> f32 {
-    let extent = w.width.max(w.height) as f32;
-    let (lo, hi) = world_relief(w);
-    if extent <= 0.0 || lo == f32::MAX {
-        return 1.0;
-    }
-    let relief = hi - lo;
-    if !relief.is_finite() || relief < 1.0 {
-        return 1.0;
-    }
-    (extent * AUTO_RELIEF_FRACTION / relief).clamp(1.0, MAX_HEIGHT_SCALE)
+/// Rebuilding the mesh walks the whole visible world, so it is kept between frames and only
+/// rebuilt when the camera, viewport size, world content or render options change. `origin` is the
+/// viewport position the mesh was built at, so moving the window just translates the cached mesh.
+pub(crate) struct View3dCache {
+    key: u64,
+    origin: egui::Pos2,
+    mesh: std::sync::Arc<Mesh>,
 }
 
 /// Lowest and highest surface elevation over the whole world, sampled on a grid of at most
@@ -494,16 +472,6 @@ fn world_relief(w: &WorldMap) -> (f32, f32) {
         iz += 1;
     }
     (lo, hi)
-}
-
-/// The height scale a viewport actually uses: `requested` when it is a positive scale, else the
-/// automatic one for `w`.
-pub fn resolve_height_scale(w: &WorldMap, requested: f32) -> f32 {
-    if requested > 0.0 && requested.is_finite() {
-        requested.clamp(0.05, MAX_HEIGHT_SCALE)
-    } else {
-        auto_height_scale(w)
-    }
 }
 
 impl RenderOpts {
@@ -805,26 +773,23 @@ fn build_quads_pack_ext(
     let ext = (width.max(height) as f32 * 0.5).max(1.0);
     let inv = 1.0 / ext;
     let (cx, cz) = (width as f32 * 0.5, height as f32 * 0.5);
-    let y_scale = resolve_height_scale(w, opts.height_scale);
     let (g_low, g_high) = world_relief(w);
     if g_low == f32::MAX {
         return Vec::new();
     }
     // Centre the model on the relief (or the caller's centre, for biome plots) so the camera does
-    // not shift as tiles enter and leave the view. The vertical axis takes the height scale: 1.0
-    // draws true 1:1:1 blocks, anything else is a vertical exaggeration so wide, low maps read as
-    // terrain instead of flat slabs.
+    // not shift as tiles enter and leave the view. All three axes share `inv`, so blocks render at
+    // true 1:1:1 cube proportions.
     let cy = extras
         .and_then(|e| e.center_y)
         .unwrap_or((g_low + g_high) * 0.5);
-    let nrm =
-        |x: f32, y: f32, z: f32| V3::new((x - cx) * inv, (y - cy) * inv * y_scale, (z - cz) * inv);
+    let nrm = |x: f32, y: f32, z: f32| V3::new((x - cx) * inv, (y - cy) * inv, (z - cz) * inv);
     let ground_low = g_low.round();
 
     // Coarse world-wide box (whole relief plus generous decoration head-room) for the first
     // reject; tiles that survive are re-tested against their own tight bounds below.
-    let g_y0 = (g_low - 2.0 - cy) * inv * y_scale;
-    let g_y1 = (g_high + 2.0 + TILE_DECO_MARGIN - cy) * inv * y_scale;
+    let g_y0 = (g_low - 2.0 - cy) * inv;
+    let g_y1 = (g_high + 2.0 + TILE_DECO_MARGIN - cy) * inv;
     let g_cy = (g_y0 + g_y1) * 0.5;
     let g_hy = (g_y1 - g_y0) * 0.5;
     let frustum = Frustum::new(&basis, rect);
@@ -868,8 +833,8 @@ fn build_quads_pack_ext(
                 let Some((lo, hi)) = tile_bounds(w, bx0, bx1, bz0, bz1, step) else {
                     continue;
                 };
-                let y0n = (lo - cy) * inv * y_scale;
-                let y1n = (hi - cy) * inv * y_scale;
+                let y0n = (lo - cy) * inv;
+                let y1n = (hi - cy) * inv;
                 if frustum.culls(tcx, (y0n + y1n) * 0.5, tcz, thx, (y1n - y0n) * 0.5, thz) {
                     continue;
                 }
@@ -1394,9 +1359,23 @@ fn build_draw_mesh(
     Some(mesh_from(quads, id))
 }
 
-/// Draw built quads as one depth-sorted mesh. Textured faces sample the atlas; flat-coloured
-/// faces (decorations, fallbacks) sample the atlas's reserved white tile, so trees, voxels and
-/// terrain sort against each other in the same pass and a tree behind a hill stays hidden.
+/// Pack built quads into the one depth-sorted mesh a viewport draws. Textured faces sample the
+/// atlas; flat-coloured faces (decorations, fallbacks) sample the atlas's reserved white tile, so
+/// trees, voxels and terrain sort against each other in the same pass and a tree behind a hill
+/// stays hidden.
+fn quads_mesh(
+    quads: &mut Vec<Quad>,
+    opts: RenderOpts,
+    atlas: Option<egui::TextureId>,
+    pack: Option<&crate::textures::TexturePack>,
+) -> Mesh {
+    match build_draw_mesh(quads, opts, atlas, pack) {
+        Some(mesh) => mesh,
+        None => quads_to_mesh(quads),
+    }
+}
+
+/// Draw built quads as one depth-sorted mesh (see [`quads_mesh`]).
 fn draw_quads(
     painter: &egui::Painter,
     quads: &mut Vec<Quad>,
@@ -1407,14 +1386,46 @@ fn draw_quads(
     if quads.is_empty() {
         return;
     }
-    match build_draw_mesh(quads, opts, atlas, pack) {
-        Some(mesh) => {
-            painter.add(Shape::mesh(mesh));
-        }
-        None => {
-            painter.add(Shape::mesh(quads_to_mesh(quads)));
-        }
+    painter.add(Shape::mesh(quads_mesh(quads, opts, atlas, pack)));
+}
+
+/// Key for the cached 3D mesh: everything that changes the built geometry or its screen layout,
+/// except the viewport position (a move only translates the cached mesh).
+fn view3d_cache_key(
+    ed: &Editor,
+    rect: Rect,
+    opts: RenderOpts,
+    atlas: Option<egui::TextureId>,
+    feature_key: u64,
+) -> u64 {
+    fn mix(h: &mut u64, v: u64) {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    mix(&mut h, ed.content_rev);
+    mix(&mut h, ed.cam3d.yaw.to_bits() as u64);
+    mix(&mut h, ed.cam3d.pitch.to_bits() as u64);
+    mix(&mut h, ed.cam3d.dist.to_bits() as u64);
+    mix(&mut h, ed.cam3d.target.x.to_bits() as u64);
+    mix(&mut h, ed.cam3d.target.y.to_bits() as u64);
+    mix(&mut h, ed.cam3d.target.z.to_bits() as u64);
+    mix(&mut h, rect.width().to_bits() as u64);
+    mix(&mut h, rect.height().to_bits() as u64);
+    mix(&mut h, opts.textured as u64);
+    mix(&mut h, opts.lighting as u64);
+    mix(&mut h, ed.pack_gen);
+    match atlas {
+        Some(egui::TextureId::User(n)) => mix(&mut h, n),
+        _ => mix(&mut h, u64::MAX),
+    }
+    // Rebuild when the feature voxels finish (re)building, even without a content change.
+    mix(
+        &mut h,
+        ed.feature_cache.as_ref().map_or(u64::MAX, |(k, _)| *k),
+    );
+    mix(&mut h, feature_key);
+    h
 }
 
 /// Draw the 3D preview into the whole available viewport area.
@@ -1465,15 +1476,37 @@ pub fn ui_viewport(ui: &mut egui::Ui, ctx: &egui::Context, ed: &mut Editor) {
         tint: None,
         center_y: None,
     };
-    let mut quads = build_quads_pack_ext(
-        &ed.world,
-        &ed.cam3d,
-        rect,
-        ed.pack.as_ref(),
-        Some(&extras),
-        opts,
-    );
-    draw_quads(&painter, &mut quads, opts, atlas, ed.pack.as_ref());
+    // Reuse the mesh unless something that shapes it changed. Moving the window keeps the key and
+    // only shifts the cached mesh, so dragging a window around does not rebuild the whole world.
+    let cache_key = view3d_cache_key(ed, rect, opts, atlas, key);
+    let mesh = match ed.view3d_cache.as_mut() {
+        Some(c) if c.key == cache_key => {
+            let delta = rect.min - c.origin;
+            if delta != Vec2::ZERO {
+                std::sync::Arc::make_mut(&mut c.mesh).translate(delta);
+                c.origin = rect.min;
+            }
+            c.mesh.clone()
+        }
+        _ => {
+            let mut quads = build_quads_pack_ext(
+                &ed.world,
+                &ed.cam3d,
+                rect,
+                ed.pack.as_ref(),
+                Some(&extras),
+                opts,
+            );
+            let mesh = std::sync::Arc::new(quads_mesh(&mut quads, opts, atlas, ed.pack.as_ref()));
+            ed.view3d_cache = Some(View3dCache {
+                key: cache_key,
+                origin: rect.min,
+                mesh: mesh.clone(),
+            });
+            mesh
+        }
+    };
+    painter.add(Shape::mesh(mesh));
 
     // -- overlay ------------------------------------------------------------
     painter.text(
@@ -1483,20 +1516,12 @@ pub fn ui_viewport(ui: &mut egui::Ui, ctx: &egui::Context, ed: &mut Editor) {
         FontId::proportional(13.0),
         Color32::from_rgb(212, 218, 230),
     );
-    let scale = resolve_height_scale(&ed.world, ed.height_scale);
-    let scale_label = if (scale - 1.0).abs() < 0.05 {
-        "1:1:1".to_string()
-    } else if ed.height_scale > 0.0 {
-        format!("height x{scale:.1} (manual)")
-    } else {
-        format!("height x{scale:.1} (auto)")
-    };
     painter.text(
         rect.left_top() + Vec2::new(10.0, 26.0),
         Align2::LEFT_TOP,
         format!(
-            "{} x {} blocks - {} - drag to orbit - right-drag to pan - wheel zooms - double-click or R resets",
-            ed.world.width, ed.world.height, scale_label
+            "{} x {} blocks - 1:1:1 - drag to orbit - right-drag to pan - wheel zooms - double-click or R resets",
+            ed.world.width, ed.world.height
         ),
         FontId::proportional(11.0),
         Color32::from_rgb(150, 158, 172),
@@ -1767,7 +1792,6 @@ mod tests {
         let opts = RenderOpts {
             textured: true,
             lighting: true,
-            height_scale: HEIGHT_SCALE_AUTO,
         };
         let mut quads = build_quads_pack_ext(&w, &test_cam(), view_rect(), Some(&pack), None, opts);
         let mesh = mesh_from(&mut quads, egui::TextureId::default());
@@ -1856,7 +1880,9 @@ mod tests {
         for (i, h) in w.heights.iter_mut().enumerate() {
             let x = (i as u32) % width;
             let z = (i as u32) / width;
-            *h = 64.0 + ((x / 7 + z / 5) % 23) as f32;
+            // Relief tall enough to read at true 1:1:1 across a map this wide (a band map with
+            // only a few blocks of relief projects to slivers at grazing angles).
+            *h = 64.0 + ((x / 7 + z / 5) % 400) as f32;
         }
         let rect = view_rect();
         // At the default fit distance the terrain fills the viewport at LOD ~ one cell per pixel.
@@ -2127,35 +2153,6 @@ mod tests {
     }
 
     #[test]
-    fn auto_height_scale_exaggerates_flat_maps_only() {
-        // A flat 512-block map stays at true 1:1:1 proportions.
-        let mut w = WorldMap::new_flat("t", "Test", 512, 512, 64, 0, 0);
-        assert_eq!(auto_height_scale(&w), 1.0);
-
-        // 44 blocks of relief across 512 blocks looks like a slab at true scale: auto lifts it.
-        for (i, h) in w.heights.iter_mut().enumerate() {
-            *h = 64.0 + (i % 45) as f32;
-        }
-        let auto = auto_height_scale(&w);
-        assert!(auto > 2.0 && auto <= MAX_HEIGHT_SCALE, "{auto}");
-        assert!((auto - 512.0 * AUTO_RELIEF_FRACTION / 44.0).abs() < 0.05);
-
-        // Tall relief on a small map is already readable and stays 1:1:1.
-        let mut tall = WorldMap::new_flat("t", "Test", 128, 128, 64, 0, 0);
-        for (i, h) in tall.heights.iter_mut().enumerate() {
-            *h = if i % 2 == 0 { 56.0 } else { 240.0 };
-        }
-        assert_eq!(auto_height_scale(&tall), 1.0);
-
-        // A manual scale wins; auto is used only for the sentinel or an invalid value.
-        assert_eq!(resolve_height_scale(&w, 1.0), 1.0);
-        assert_eq!(resolve_height_scale(&w, 3.5), 3.5);
-        assert_eq!(resolve_height_scale(&w, HEIGHT_SCALE_AUTO), auto);
-        assert_eq!(resolve_height_scale(&w, f32::NAN), auto);
-        assert_eq!(resolve_height_scale(&w, 99.0), MAX_HEIGHT_SCALE);
-    }
-
-    #[test]
     fn trees_behind_a_pillar_sort_behind_it_with_textures_on() {
         // Textured terrain and flat-coloured trees must share one depth-sorted mesh: drawing the
         // flat quads as a second pass paints every tree on top of the terrain, even behind a
@@ -2190,7 +2187,6 @@ mod tests {
         let opts = RenderOpts {
             textured: true,
             lighting: true,
-            height_scale: 1.0,
         };
         let mut quads = build_quads_pack_ext(&w, &cam, view_rect(), Some(&pack), None, opts);
         let mesh = build_draw_mesh(

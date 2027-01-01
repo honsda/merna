@@ -313,6 +313,7 @@ impl MernaApp {
             s.visuals.window_corner_radius = z;
             s.visuals.menu_corner_radius = z;
         });
+        request_square_windows();
         let mut app = MernaApp {
             maps: args
                 .maps
@@ -1189,6 +1190,7 @@ impl MernaApp {
 
 impl eframe::App for MernaApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        flush_square_windows();
         let mode_before = self.mode;
         self.poll_scene(ctx);
         self.poll_job();
@@ -1716,6 +1718,85 @@ fn minecraft_saves_dir() -> Option<PathBuf> {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".minecraft").join("saves"))
+    }
+}
+
+/// Set when a new top-level window may have appeared; handled on the next root frame.
+static SQUARE_WINDOWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Queue a square-corner pass for the process's windows, done on the next root frame (after a
+/// new dialog's OS window actually exists).
+pub(crate) fn request_square_windows() {
+    SQUARE_WINDOWS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Handle a queued square-corner pass. Called once per root frame.
+pub(crate) fn flush_square_windows() {
+    if SQUARE_WINDOWS.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        make_windows_square();
+    }
+}
+
+/// Ask Windows not to round the corners of this process's top-level windows (Windows 11 rounds
+/// them by default). Enumerates our own windows and sets `DWMWA_WINDOW_CORNER_PREFERENCE` to
+/// `DWMWCP_DONOTROUND`; a harmless no-op on Windows 10 and earlier. Called at startup and whenever
+/// a dialog window first appears.
+pub(crate) fn make_windows_square() {
+    #[cfg(target_os = "windows")]
+    square_windows::apply();
+}
+
+#[cfg(target_os = "windows")]
+mod square_windows {
+    use std::ffi::c_void;
+
+    /// `DWMWA_WINDOW_CORNER_PREFERENCE` (dwmapi.h).
+    const WINDOW_CORNER_PREFERENCE: u32 = 33;
+    /// `DWMWCP_DONOTROUND` (dwmapi.h).
+    const DO_NOT_ROUND: i32 = 1;
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: *mut c_void,
+            attr: u32,
+            value: *const c_void,
+            size: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(cb: extern "system" fn(*mut c_void, isize) -> i32, lparam: isize) -> i32;
+        fn GetWindowThreadProcessId(hwnd: *mut c_void, pid: *mut u32) -> u32;
+        fn GetCurrentProcessId() -> u32;
+    }
+
+    extern "system" fn visit(hwnd: *mut c_void, lparam: isize) -> i32 {
+        let mut pid = 0u32;
+        // SAFETY: `hwnd` comes from `EnumWindows`; `pid` is a valid out-pointer.
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if pid == lparam as u32 {
+            let pref = DO_NOT_ROUND;
+            // SAFETY: `hwnd` is a live window and the attribute reads one `i32` of the given size.
+            unsafe {
+                DwmSetWindowAttribute(
+                    hwnd,
+                    WINDOW_CORNER_PREFERENCE,
+                    &pref as *const i32 as *const c_void,
+                    std::mem::size_of::<i32>() as u32,
+                );
+            }
+        }
+        1 // keep enumerating
+    }
+
+    pub(super) fn apply() {
+        // SAFETY: `EnumWindows` walks top-level windows and calls `visit` with valid handles.
+        unsafe {
+            let pid = GetCurrentProcessId();
+            EnumWindows(visit, pid as isize);
+        }
     }
 }
 

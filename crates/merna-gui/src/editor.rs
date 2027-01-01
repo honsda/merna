@@ -214,6 +214,12 @@ pub struct Editor {
     pub pack_error: Option<String>,
     /// Bumped whenever terrain/biome rasters change, to invalidate the 3D feature cache.
     pub(crate) feature_rev: u64,
+    /// Bumped whenever the world content changes; keys the cached 3D preview mesh so a repaint
+    /// (e.g. moving or resizing the window) reuses the mesh instead of rebuilding it.
+    pub(crate) content_rev: u64,
+    /// Depth-sorted mesh of the last 3D preview, reused while the camera, viewport size, world
+    /// content and render options are unchanged. Moving the window only translates it.
+    pub(crate) view3d_cache: Option<crate::view3d::View3dCache>,
     /// Cached baked-feature voxels for the main 3D view: `(cache key, voxels)`.
     pub(crate) feature_cache: Option<(u64, crate::features3d::FeatureVoxels)>,
     /// Last time the feature cache was rebuilt (throttles rebuilds while sliders move).
@@ -222,15 +228,12 @@ pub struct Editor {
     pub view_textures: bool,
     /// Apply directional face shading; off gives flat, evenly lit colours.
     pub view_lighting: bool,
-    /// Vertical exaggeration for the 3D views. [`crate::view3d::HEIGHT_SCALE_AUTO`] picks it from
-    /// the world's relief so wide, low maps read as terrain; `1.0` is true 1:1:1.
-    pub height_scale: f32,
     /// Atlas of raw (untinted) textures uploaded for runtime biome tinting in the viewport.
     atlas: Option<egui::TextureHandle>,
     /// Pack generation the atlas was uploaded from.
     atlas_gen: u64,
     /// Bumped whenever a resource pack finishes loading or unloads.
-    pack_gen: u64,
+    pub(crate) pack_gen: u64,
     /// The vanilla pack was loaded automatically (failures stay quiet).
     auto_vanilla: bool,
 
@@ -465,11 +468,12 @@ impl Editor {
             pack_source: None,
             pack_error: None,
             feature_rev: 0,
+            content_rev: 0,
+            view3d_cache: None,
             feature_cache: None,
             last_feature_build: None,
             view_textures: true,
             view_lighting: true,
-            height_scale: crate::view3d::HEIGHT_SCALE_AUTO,
             atlas: None,
             atlas_gen: 0,
             pack_gen: 0,
@@ -609,6 +613,7 @@ impl Editor {
         self.preview_dirty = true;
         self.preview_key = None;
         self.preview_rect = (0, 0, 0, 0);
+        self.view3d_cache = None;
     }
 
     /// One-line status of the 2D preview renderer (GPU compute shader or CPU).
@@ -703,7 +708,6 @@ impl Editor {
         crate::view3d::RenderOpts {
             textured: self.view_textures && self.pack.is_some(),
             lighting: self.view_lighting,
-            height_scale: self.height_scale,
         }
     }
 
@@ -2025,6 +2029,10 @@ fn sync_preview(ed: &mut Editor, ctx: &egui::Context, rect: egui::Rect, frame: &
         }
     }
     let content_changed = ed.preview_dirty;
+    if content_changed {
+        // A content change also invalidates the cached 3D preview mesh.
+        ed.content_rev = ed.content_rev.wrapping_add(1);
+    }
 
     // --- GPU path: compute shader on a discrete GPU, texture stays on the GPU ------------------
     if !matches!(ed.gpu, crate::gpu::Gpu::Off(_)) {
@@ -3082,6 +3090,8 @@ pub fn dialog_viewport(
                 // Handled after the frame is painted and swapped, so the window never shows
                 // an unpainted surface.
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                // The OS window exists by the next root frame; square its corners then.
+                crate::request_square_windows();
             }
         },
     );
@@ -5783,33 +5793,6 @@ fn view_settings_menu(ui: &mut egui::Ui, ed: &mut Editor) {
             );
         ui.checkbox(&mut ed.view_lighting, "Lighting")
             .on_hover_text("Shade faces by direction; off draws flat, evenly lit colours");
-        ui.separator();
-        // Wide, low maps look like flat slabs at true 1:1:1 scale, so auto picks a vertical
-        // exaggeration from the relief; the slider takes over when auto is off.
-        let auto = ed.height_scale <= 0.0;
-        let auto_value = crate::view3d::auto_height_scale(&ed.world);
-        let mut auto_checked = auto;
-        if ui
-            .checkbox(&mut auto_checked, "Auto height scale")
-            .on_hover_text(
-                "Scale the height axis so the relief reads: about a fifth of the map's longer side, up to 8x",
-            )
-            .changed()
-        {
-            ed.height_scale = if auto_checked { 0.0 } else { auto_value };
-        }
-        let mut shown = if auto { auto_value } else { ed.height_scale };
-        ui.add_enabled(
-            !auto,
-            egui::Slider::new(&mut shown, 1.0..=crate::view3d::MAX_HEIGHT_SCALE)
-                .text("Height scale")
-                .fixed_decimals(1)
-                .suffix("x"),
-        )
-        .on_hover_text("Vertical exaggeration of the 3D views; 1.0 is true 1:1:1 proportions");
-        if !auto {
-            ed.height_scale = shown;
-        }
         ui.separator();
         ui.label(
             RichText::new(if ed.pack.is_some() {
