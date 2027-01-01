@@ -2720,133 +2720,136 @@ impl MernaApp {
         }
         let mut create = false;
         let mut cancel = false;
-        {
-            let form = self.new_dialog.as_mut().unwrap();
-            egui::Window::new(RichText::new("New world").strong())
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.set_min_width(430.0);
-                    egui::Grid::new("new_world_grid")
-                        .num_columns(2)
-                        .spacing([12.0, 8.0])
-                        .show(ui, |ui| {
-                            ui.label(RichText::new("Name").color(MUTED));
+        let closed = dialog_viewport(
+            ctx,
+            "merna_new_world_dialog",
+            "New world",
+            [500.0, 440.0],
+            [440.0, 380.0],
+            |ui, _ctx| {
+                let form = self.new_dialog.as_mut().unwrap();
+                ui.set_min_width(430.0);
+                egui::Grid::new("new_world_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Name").color(MUTED));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut form.name)
+                                .desired_width(300.0)
+                                .hint_text("my_world"),
+                        );
+                        ui.end_row();
+
+                        ui.label(RichText::new("Title").color(MUTED));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut form.title)
+                                .desired_width(300.0)
+                                .hint_text("optional display title"),
+                        );
+                        ui.end_row();
+
+                        ui.label(RichText::new("Size").color(MUTED));
+                        ui.horizontal(|ui| {
                             ui.add(
-                                egui::TextEdit::singleline(&mut form.name)
-                                    .desired_width(300.0)
-                                    .hint_text("my_world"),
+                                egui::DragValue::new(&mut form.width)
+                                    .range(16..=4096)
+                                    .speed(8)
+                                    .suffix(" ×"),
                             );
-                            ui.end_row();
-
-                            ui.label(RichText::new("Title").color(MUTED));
                             ui.add(
-                                egui::TextEdit::singleline(&mut form.title)
-                                    .desired_width(300.0)
-                                    .hint_text("optional display title"),
+                                egui::DragValue::new(&mut form.height)
+                                    .range(16..=4096)
+                                    .speed(8)
+                                    .suffix(" blocks"),
                             );
-                            ui.end_row();
+                        });
+                        ui.end_row();
 
-                            ui.label(RichText::new("Size").color(MUTED));
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::DragValue::new(&mut form.width)
-                                        .range(16..=4096)
-                                        .speed(8)
-                                        .suffix(" ×"),
-                                );
-                                ui.add(
-                                    egui::DragValue::new(&mut form.height)
-                                        .range(16..=4096)
-                                        .speed(8)
-                                        .suffix(" blocks"),
-                                );
-                            });
-                            ui.end_row();
+                        ui.label("");
+                        ui.horizontal(|ui| {
+                            for s in [256u32, 512, 1024, 2048] {
+                                if ui
+                                    .selectable_label(
+                                        form.width == s && form.height == s,
+                                        format!("{s}×{s}"),
+                                    )
+                                    .clicked()
+                                {
+                                    form.width = s;
+                                    form.height = s;
+                                }
+                            }
+                        });
+                        ui.end_row();
 
-                            ui.label("");
-                            ui.horizontal(|ui| {
-                                for s in [256u32, 512, 1024, 2048] {
-                                    if ui
-                                        .selectable_label(
-                                            form.width == s && form.height == s,
-                                            format!("{s}×{s}"),
-                                        )
-                                        .clicked()
-                                    {
-                                        form.width = s;
-                                        form.height = s;
-                                    }
+                        ui.label(RichText::new("Ground level").color(MUTED));
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut form.base)
+                                    .range(1..=250)
+                                    .speed(1)
+                                    .suffix(" Y"),
+                            );
+                            ui.label(
+                                RichText::new("sea level is one block lower")
+                                    .small()
+                                    .color(MUTED),
+                            );
+                        });
+                        ui.end_row();
+
+                        ui.label(RichText::new("Surface").color(MUTED));
+                        egui::ComboBox::from_id_salt("new_world_mat")
+                            .width(230.0)
+                            .selected_text(world::TERRAIN_LABELS[form.material.min(9)])
+                            .show_ui(ui, |ui| {
+                                for (i, label) in world::TERRAIN_LABELS.iter().enumerate() {
+                                    ui.selectable_value(&mut form.material, i, *label);
                                 }
                             });
-                            ui.end_row();
+                        ui.end_row();
 
-                            ui.label(RichText::new("Ground level").color(MUTED));
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::DragValue::new(&mut form.base)
-                                        .range(1..=250)
-                                        .speed(1)
-                                        .suffix(" Y"),
-                                );
-                                ui.label(
-                                    RichText::new("sea level is one block lower")
-                                        .small()
-                                        .color(MUTED),
-                                );
+                        ui.label(RichText::new("Biome").color(MUTED));
+                        egui::ComboBox::from_id_salt("new_world_biome")
+                            .width(230.0)
+                            .selected_text(
+                                world::DEFAULT_BIOMES
+                                    [form.biome.min(world::DEFAULT_BIOMES.len() - 1)]
+                                .2,
+                            )
+                            .show_ui(ui, |ui| {
+                                for (i, &(_, id, name)) in world::DEFAULT_BIOMES.iter().enumerate()
+                                {
+                                    ui.selectable_value(
+                                        &mut form.biome,
+                                        i,
+                                        format!("{name} ({id})"),
+                                    );
+                                }
                             });
-                            ui.end_row();
-
-                            ui.label(RichText::new("Surface").color(MUTED));
-                            egui::ComboBox::from_id_salt("new_world_mat")
-                                .width(230.0)
-                                .selected_text(world::TERRAIN_LABELS[form.material.min(9)])
-                                .show_ui(ui, |ui| {
-                                    for (i, label) in world::TERRAIN_LABELS.iter().enumerate() {
-                                        ui.selectable_value(&mut form.material, i, *label);
-                                    }
-                                });
-                            ui.end_row();
-
-                            ui.label(RichText::new("Biome").color(MUTED));
-                            egui::ComboBox::from_id_salt("new_world_biome")
-                                .width(230.0)
-                                .selected_text(
-                                    world::DEFAULT_BIOMES
-                                        [form.biome.min(world::DEFAULT_BIOMES.len() - 1)]
-                                    .2,
-                                )
-                                .show_ui(ui, |ui| {
-                                    for (i, &(_, id, name)) in
-                                        world::DEFAULT_BIOMES.iter().enumerate()
-                                    {
-                                        ui.selectable_value(
-                                            &mut form.biome,
-                                            i,
-                                            format!("{name} ({id})"),
-                                        );
-                                    }
-                                });
-                            ui.end_row();
-                        });
-                    if let Some(e) = &form.error {
-                        ui.add_space(4.0);
-                        ui.label(RichText::new(e).color(RED));
-                    }
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add(egui::Button::new(RichText::new("Create world").strong()))
-                            .clicked()
-                        {
-                            create = true;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            cancel = true;
-                        }
+                        ui.end_row();
                     });
+                if let Some(e) = &form.error {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(e).color(RED));
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(egui::Button::new(RichText::new("Create world").strong()))
+                        .clicked()
+                    {
+                        create = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
                 });
+            },
+        );
+        if closed {
+            cancel = true;
         }
         if cancel {
             self.new_dialog = None;
@@ -2916,6 +2919,41 @@ impl MernaApp {
 const TERRAIN_NAMES: [&str; 10] = [
     "Grass", "Podzol", "Sand", "Stone", "Gravel", "Dirt", "Moss", "Mud", "Snow", "Mycelium",
 ];
+
+/// Draw a dialog in its own OS window (an immediate egui viewport) so it can be moved and
+/// resized freely next to the main editor. Returns `true` when the window's close button was
+/// pressed this frame.
+pub fn dialog_viewport(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    size: [f32; 2],
+    min_size: [f32; 2],
+    body: impl FnOnce(&mut egui::Ui, &egui::Context),
+) -> bool {
+    let mut closed = false;
+    let mut body = Some(body);
+    let builder = egui::ViewportBuilder::default()
+        .with_title(title)
+        .with_inner_size(size)
+        .with_min_inner_size(min_size);
+    ctx.show_viewport_immediate(
+        egui::ViewportId::from_hash_of(id),
+        builder,
+        |ctx, _class| {
+            if ctx.input(|i| i.viewport().close_requested()) {
+                closed = true;
+                return;
+            }
+            if let Some(body) = body.take() {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    body(ui, ctx);
+                });
+            }
+        },
+    );
+    closed
+}
 
 /// Quick-action bar pinned above the editor: resize, cut/crop, smooth/global ops and layers.
 pub fn top_bar_ui(ui: &mut egui::Ui, ed: &mut Editor) {
@@ -3817,6 +3855,23 @@ impl Editor {
     }
 
     fn ui_smooth_dialog(&mut self, ctx: &egui::Context) {
+        if self.dlg_smooth.is_none() {
+            return;
+        }
+        let closed = dialog_viewport(
+            ctx,
+            "merna_smooth_dialog",
+            "Smooth / global operations",
+            [520.0, 320.0],
+            [420.0, 240.0],
+            |ui, _ctx| self.smooth_dialog_body(ui),
+        );
+        if closed {
+            self.dlg_smooth = None;
+        }
+    }
+
+    fn smooth_dialog_body(&mut self, ui: &mut egui::Ui) {
         let Some(d) = self.dlg_smooth.as_ref() else {
             return;
         };
@@ -3824,114 +3879,100 @@ impl Editor {
             op: d.op,
             amount: d.amount,
             seed: d.seed,
-            error: None,
+            error: d.error.clone(),
         };
         let mut apply = false;
         let mut cancel = false;
-        egui::Window::new(RichText::new("Smooth / global operations").strong())
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.set_min_width(440.0);
-                ui.label(
+        ui.set_min_width(440.0);
+        ui.label(
                     RichText::new("Whole-map height operations, applied in one undo step. With layers, the operation edits the base map under the layers.")
                         .color(MUTED)
                         .small(),
                 );
-                ui.add_space(6.0);
-                egui::Grid::new("smooth_grid")
-                    .num_columns(2)
-                    .spacing([12.0, 8.0])
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("Operation").color(MUTED));
-                        egui::ComboBox::from_id_salt("smooth_op")
-                            .width(250.0)
-                            .selected_text(dlg.op.label())
-                            .show_ui(ui, |ui| {
-                                for op in [
-                                    GlobalOp::Smooth,
-                                    GlobalOp::Sharpen,
-                                    GlobalOp::Terrace,
-                                    GlobalOp::Noise,
-                                    GlobalOp::Erode,
-                                ] {
-                                    if ui
-                                        .selectable_value(&mut dlg.op, op, op.label())
-                                        .on_hover_text(op.hint())
-                                        .changed()
-                                    {
-                                        dlg.amount = SmoothDialog::default_amount(op);
-                                    }
-                                }
-                            });
-                        ui.end_row();
-                        ui.label(RichText::new("Amount").color(MUTED));
-                        match dlg.op {
-                            GlobalOp::Smooth => {
-                                ui.add(
-                                    egui::Slider::new(&mut dlg.amount, 1.0..=16.0)
-                                        .integer()
-                                        .suffix(" passes"),
-                                );
+        ui.add_space(6.0);
+        egui::Grid::new("smooth_grid")
+            .num_columns(2)
+            .spacing([12.0, 8.0])
+            .show(ui, |ui| {
+                ui.label(RichText::new("Operation").color(MUTED));
+                egui::ComboBox::from_id_salt("smooth_op")
+                    .width(250.0)
+                    .selected_text(dlg.op.label())
+                    .show_ui(ui, |ui| {
+                        for op in [
+                            GlobalOp::Smooth,
+                            GlobalOp::Sharpen,
+                            GlobalOp::Terrace,
+                            GlobalOp::Noise,
+                            GlobalOp::Erode,
+                        ] {
+                            if ui
+                                .selectable_value(&mut dlg.op, op, op.label())
+                                .on_hover_text(op.hint())
+                                .changed()
+                            {
+                                dlg.amount = SmoothDialog::default_amount(op);
                             }
-                            GlobalOp::Sharpen => {
-                                ui.add(
-                                    egui::Slider::new(&mut dlg.amount, 0.0..=2.0)
-                                        .suffix(" × high-pass"),
-                                );
-                            }
-                            GlobalOp::Terrace => {
-                                ui.add(
-                                    egui::Slider::new(&mut dlg.amount, 1.0..=32.0)
-                                        .suffix(" blocks/step"),
-                                );
-                            }
-                            GlobalOp::Noise => {
-                                ui.add(
-                                    egui::Slider::new(&mut dlg.amount, 0.1..=32.0)
-                                        .logarithmic(true)
-                                        .suffix(" blocks"),
-                                );
-                            }
-                            GlobalOp::Erode => {
-                                ui.add(
-                                    egui::Slider::new(&mut dlg.amount, -16.0..=16.0)
-                                        .suffix(" blocks"),
-                                );
-                            }
-                        }
-                        ui.end_row();
-                        if dlg.op == GlobalOp::Noise {
-                            ui.label(RichText::new("Seed").color(MUTED));
-                            ui.add(egui::DragValue::new(&mut dlg.seed).speed(1));
-                            ui.end_row();
                         }
                     });
-                ui.add_space(4.0);
-                ui.label(RichText::new(dlg.op.hint()).color(MUTED).small());
-                if let Some(err) = &dlg.error {
-                    ui.label(RichText::new(err).color(RED).small());
+                ui.end_row();
+                ui.label(RichText::new("Amount").color(MUTED));
+                match dlg.op {
+                    GlobalOp::Smooth => {
+                        ui.add(
+                            egui::Slider::new(&mut dlg.amount, 1.0..=16.0)
+                                .integer()
+                                .suffix(" passes"),
+                        );
+                    }
+                    GlobalOp::Sharpen => {
+                        ui.add(
+                            egui::Slider::new(&mut dlg.amount, 0.0..=2.0).suffix(" × high-pass"),
+                        );
+                    }
+                    GlobalOp::Terrace => {
+                        ui.add(
+                            egui::Slider::new(&mut dlg.amount, 1.0..=32.0).suffix(" blocks/step"),
+                        );
+                    }
+                    GlobalOp::Noise => {
+                        ui.add(
+                            egui::Slider::new(&mut dlg.amount, 0.1..=32.0)
+                                .logarithmic(true)
+                                .suffix(" blocks"),
+                        );
+                    }
+                    GlobalOp::Erode => {
+                        ui.add(egui::Slider::new(&mut dlg.amount, -16.0..=16.0).suffix(" blocks"));
+                    }
                 }
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    let ok = dlg.amount.is_finite()
-                        && dlg.amount != 0.0
-                        && !(dlg.op == GlobalOp::Smooth && dlg.amount < 1.0);
-                    if ui
-                        .add_enabled(ok, egui::Button::new(RichText::new("Apply").strong()))
-                        .clicked()
-                    {
-                        apply = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        cancel = true;
-                    }
-                });
-                if cancel {
-                    self.dlg_smooth = None;
+                ui.end_row();
+                if dlg.op == GlobalOp::Noise {
+                    ui.label(RichText::new("Seed").color(MUTED));
+                    ui.add(egui::DragValue::new(&mut dlg.seed).speed(1));
+                    ui.end_row();
                 }
             });
+        ui.add_space(4.0);
+        ui.label(RichText::new(dlg.op.hint()).color(MUTED).small());
+        if let Some(err) = &dlg.error {
+            ui.label(RichText::new(err).color(RED).small());
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let ok = dlg.amount.is_finite()
+                && dlg.amount != 0.0
+                && !(dlg.op == GlobalOp::Smooth && dlg.amount < 1.0);
+            if ui
+                .add_enabled(ok, egui::Button::new(RichText::new("Apply").strong()))
+                .clicked()
+            {
+                apply = true;
+            }
+            if ui.button("Cancel").clicked() {
+                cancel = true;
+            }
+        });
         if cancel {
             self.dlg_smooth = None;
             return;
@@ -3951,6 +3992,23 @@ impl Editor {
     }
 
     fn ui_scale_dialog(&mut self, ctx: &egui::Context) {
+        if self.dlg_scale.is_none() {
+            return;
+        }
+        let closed = dialog_viewport(
+            ctx,
+            "merna_scale_dialog",
+            "Resample map",
+            [500.0, 360.0],
+            [420.0, 260.0],
+            |ui, _ctx| self.scale_dialog_body(ui),
+        );
+        if closed {
+            self.dlg_scale = None;
+        }
+    }
+
+    fn scale_dialog_body(&mut self, ui: &mut egui::Ui) {
         let Some(d) = self.dlg_scale.as_ref() else {
             return;
         };
@@ -3958,109 +4016,100 @@ impl Editor {
         let mut dlg = ScaleDialog {
             width: d.width,
             height: d.height,
-            error: None,
+            error: d.error.clone(),
         };
         let mut apply = false;
         let mut cancel = false;
-        egui::Window::new(RichText::new("Resample map").strong())
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.set_min_width(420.0);
-                ui.label(
+        ui.set_min_width(420.0);
+        ui.label(
                     RichText::new(format!(
                         "Current size: {ow} × {oh} blocks. Resampling keeps the whole map but changes its resolution: heights are blended (bilinear), materials, biomes and water use the nearest block. Layers are baked into the result because layer paint cannot be resampled.",
                     ))
                     .color(MUTED)
                     .small(),
                 );
-                ui.add_space(6.0);
-                egui::Grid::new("scale_grid")
-                    .num_columns(2)
-                    .spacing([12.0, 8.0])
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("Width").color(MUTED));
-                        ui.add(
-                            egui::DragValue::new(&mut dlg.width)
-                                .range(1..=ops::MAX_SIDE)
-                                .speed(8)
-                                .suffix(" blocks"),
-                        );
-                        ui.end_row();
-                        ui.label(RichText::new("Height").color(MUTED));
-                        ui.add(
-                            egui::DragValue::new(&mut dlg.height)
-                                .range(1..=ops::MAX_SIDE)
-                                .speed(8)
-                                .suffix(" blocks"),
-                        );
-                        ui.end_row();
-                        ui.label(RichText::new("Quick scale").color(MUTED));
-                        ui.horizontal(|ui| {
-                            for factor in [2.0f64, 4.0] {
-                                let label = format!("×{}", factor as u32);
-                                if ui.button(label).clicked() {
-                                    dlg.width = ((ow as f64 * factor).round() as u32)
-                                        .clamp(1, ops::MAX_SIDE);
-                                    dlg.height = ((oh as f64 * factor).round() as u32)
-                                        .clamp(1, ops::MAX_SIDE);
-                                }
-                            }
-                            if ui
-                                .button("÷2")
-                                .on_hover_text("Halve the map (downscale by 2)")
-                                .clicked()
-                            {
-                                dlg.width = (ow / 2).max(1);
-                                dlg.height = (oh / 2).max(1);
-                            }
-                        });
-                        ui.end_row();
-                    });
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(format!(
-                        "New size: {} × {} blocks. Memory: about {:.0} MB.{}",
-                        dlg.width,
-                        dlg.height,
-                        dlg.width as f64 * dlg.height as f64 * 10.0 / 1_048_576.0,
-                        if !self.layers.is_empty() {
-                            " Layers will be baked."
-                        } else {
-                            ""
-                        }
-                    ))
-                    .small()
-                    .color(MUTED),
+        ui.add_space(6.0);
+        egui::Grid::new("scale_grid")
+            .num_columns(2)
+            .spacing([12.0, 8.0])
+            .show(ui, |ui| {
+                ui.label(RichText::new("Width").color(MUTED));
+                ui.add(
+                    egui::DragValue::new(&mut dlg.width)
+                        .range(1..=ops::MAX_SIDE)
+                        .speed(8)
+                        .suffix(" blocks"),
                 );
-                if let Some(err) = ops::validate_size(dlg.width, dlg.height).err() {
-                    ui.label(RichText::new(err).color(RED).small());
-                }
-                if let Some(err) = &dlg.error {
-                    ui.label(RichText::new(err).color(RED).small());
-                }
-                ui.add_space(4.0);
+                ui.end_row();
+                ui.label(RichText::new("Height").color(MUTED));
+                ui.add(
+                    egui::DragValue::new(&mut dlg.height)
+                        .range(1..=ops::MAX_SIDE)
+                        .speed(8)
+                        .suffix(" blocks"),
+                );
+                ui.end_row();
+                ui.label(RichText::new("Quick scale").color(MUTED));
                 ui.horizontal(|ui| {
-                    let same = dlg.width == ow && dlg.height == oh;
-                    let valid = ops::validate_size(dlg.width, dlg.height).is_ok();
+                    for factor in [2.0f64, 4.0] {
+                        let label = format!("×{}", factor as u32);
+                        if ui.button(label).clicked() {
+                            dlg.width =
+                                ((ow as f64 * factor).round() as u32).clamp(1, ops::MAX_SIDE);
+                            dlg.height =
+                                ((oh as f64 * factor).round() as u32).clamp(1, ops::MAX_SIDE);
+                        }
+                    }
                     if ui
-                        .add_enabled(
-                            valid && !same,
-                            egui::Button::new(RichText::new("Apply resample").strong()),
-                        )
+                        .button("÷2")
+                        .on_hover_text("Halve the map (downscale by 2)")
                         .clicked()
                     {
-                        apply = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        cancel = true;
+                        dlg.width = (ow / 2).max(1);
+                        dlg.height = (oh / 2).max(1);
                     }
                 });
-                if cancel {
-                    self.dlg_scale = None;
-                }
+                ui.end_row();
             });
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(format!(
+                "New size: {} × {} blocks. Memory: about {:.0} MB.{}",
+                dlg.width,
+                dlg.height,
+                dlg.width as f64 * dlg.height as f64 * 10.0 / 1_048_576.0,
+                if !self.layers.is_empty() {
+                    " Layers will be baked."
+                } else {
+                    ""
+                }
+            ))
+            .small()
+            .color(MUTED),
+        );
+        if let Some(err) = ops::validate_size(dlg.width, dlg.height).err() {
+            ui.label(RichText::new(err).color(RED).small());
+        }
+        if let Some(err) = &dlg.error {
+            ui.label(RichText::new(err).color(RED).small());
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let same = dlg.width == ow && dlg.height == oh;
+            let valid = ops::validate_size(dlg.width, dlg.height).is_ok();
+            if ui
+                .add_enabled(
+                    valid && !same,
+                    egui::Button::new(RichText::new("Apply resample").strong()),
+                )
+                .clicked()
+            {
+                apply = true;
+            }
+            if ui.button("Cancel").clicked() {
+                cancel = true;
+            }
+        });
         if cancel {
             self.dlg_scale = None;
             return;
@@ -4199,17 +4248,17 @@ impl Editor {
         if !self.show_layers {
             return;
         }
-        let mut open = self.show_layers;
         let mut pending: Option<LayerPanelAct> = None;
         let mut opacity_now: Option<(usize, f32, bool)> = None;
         let mut rename: Option<(usize, String)> = None;
-        egui::Window::new(RichText::new("Layers").strong())
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(380.0)
-            .default_pos([330.0, 96.0])
-            .show(ctx, |ui| {
+        let closed = dialog_viewport(
+            ctx,
+            "merna_layers_panel",
+            "Layers",
+            [400.0, 560.0],
+            [320.0, 260.0],
+            |ui, _ctx| {
+                ui.set_min_width(360.0);
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .button("+ New layer")
@@ -4291,7 +4340,9 @@ impl Editor {
                                     );
                                 } else if ui
                                     .small_button("Select")
-                                    .on_hover_text("Make this the layer that brush strokes paint into")
+                                    .on_hover_text(
+                                        "Make this the layer that brush strokes paint into",
+                                    )
                                     .clicked()
                                 {
                                     row_act = Some(LayerPanelAct::Activate(i));
@@ -4356,10 +4407,18 @@ impl Editor {
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.button("Undo").on_hover_text("Undo the last layer edit").clicked() {
+                    if ui
+                        .button("Undo")
+                        .on_hover_text("Undo the last layer edit")
+                        .clicked()
+                    {
                         pending = Some(LayerPanelAct::Undo);
                     }
-                    if ui.button("Redo").on_hover_text("Redo the last undone layer edit").clicked() {
+                    if ui
+                        .button("Redo")
+                        .on_hover_text("Redo the last undone layer edit")
+                        .clicked()
+                    {
                         pending = Some(LayerPanelAct::Redo);
                     }
                 });
@@ -4380,8 +4439,11 @@ impl Editor {
                 if let Some(v) = rename_edit {
                     rename = Some(v);
                 }
-            });
-        self.show_layers = open;
+            },
+        );
+        if closed {
+            self.show_layers = false;
+        }
         if let Some((i, v, done)) = opacity_now {
             self.layer_act(LayerPanelAct::SetOpacity(i, v, done));
         } else if let Some((i, name)) = rename {

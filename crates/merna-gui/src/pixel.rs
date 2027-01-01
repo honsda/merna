@@ -239,18 +239,17 @@ pub fn window(ctx: &egui::Context, ed: &mut Editor) {
         ed.pixel.pixels = vec![0u8; TEXTURE_SIZE * TEXTURE_SIZE * 4];
         ed.pixel.texture_dirty = true;
     }
-    let mut open = true;
-    egui::Window::new("Custom block texture - 16 x 16")
-        .id(egui::Id::new("merna_pixel_editor"))
-        .open(&mut open)
-        .default_size([360.0, 600.0])
-        .min_width(300.0)
-        .resizable(true)
-        .collapsible(false)
-        .show(ctx, |ui| {
+    let closed = crate::editor::dialog_viewport(
+        ctx,
+        "merna_pixel_editor",
+        "Custom block texture - 16 x 16",
+        [380.0, 620.0],
+        [320.0, 400.0],
+        |ui, ctx| {
             body(ui, ctx, ed);
-        });
-    if !open {
+        },
+    );
+    if closed {
         ed.pixel.open = false;
     }
 }

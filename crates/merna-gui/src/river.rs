@@ -798,12 +798,13 @@ pub fn draw(
     let win_w = (screen.x - 48.0).clamp(460.0, 700.0);
     let win_h = (screen.y - 48.0).clamp(420.0, 720.0);
     let scroll_h = (win_h - 400.0).max(140.0);
-    egui::Window::new(RichText::new("River conversion").strong())
-        .collapsible(false)
-        .resizable(true)
-        .default_size([win_w, win_h])
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .show(ctx, |ui| {
+    let closed = crate::editor::dialog_viewport(
+        ctx,
+        "merna_river_dialog",
+        "River conversion",
+        [win_w, win_h],
+        [460.0, 420.0],
+        |ui, _ctx| {
             ui.label(
                 RichText::new(
                     "Convert real hydrology data (or the terrain itself) into rivers, streams \
@@ -835,7 +836,11 @@ pub fn draw(
             ui.add_space(4.0);
             footer_ui(ui, d);
             buttons_ui(ui, d, resolved);
-        });
+        },
+    );
+    if closed {
+        d.close_requested = true;
+    }
 }
 
 fn poll_worker(ctx: &egui::Context, d: &mut RiverDialog, pending: &mut Option<RiverDeltas>) {
