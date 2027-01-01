@@ -29,6 +29,9 @@ bench_*.txt
 *.log
 *.tmp
 
+# Local notes (never committed)
+HANDOFF.md
+
 # Editor / OS
 .idea/
 .vscode/

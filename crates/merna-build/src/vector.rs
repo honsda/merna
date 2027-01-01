@@ -759,12 +759,25 @@ impl GpkgSource {
         }
         let filter = desc.filter.as_deref().unwrap_or("");
         let mut needed = Vec::new();
-        if let Ok(expr) = Expr::parse(filter) {
-            let mut vars = Vec::new();
-            expr.vars(&mut vars);
-            for v in vars {
-                if cols.iter().any(|c| c.eq_ignore_ascii_case(&v)) {
-                    needed.push(v);
+        for src in [filter, desc.stream_filter.as_deref().unwrap_or("")] {
+            if let Ok(expr) = Expr::parse(src) {
+                let mut vars = Vec::new();
+                expr.vars(&mut vars);
+                for v in vars {
+                    if cols.iter().any(|c| c.eq_ignore_ascii_case(&v))
+                        && !needed.iter().any(|n: &String| n.eq_ignore_ascii_case(&v))
+                    {
+                        needed.push(v);
+                    }
+                }
+            }
+        }
+        // A width field is optional: a layer without that column just keeps its
+        // hydraulic width instead of failing to open.
+        if let Some(f) = desc.width_field.as_deref() {
+            if let Some(hit) = cols.iter().find(|c| c.eq_ignore_ascii_case(f)).cloned() {
+                if !needed.iter().any(|n| n.eq_ignore_ascii_case(&hit)) {
+                    needed.push(hit);
                 }
             }
         }

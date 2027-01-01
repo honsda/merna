@@ -8,6 +8,7 @@
 
 use crate::biomepreview::{BiomePreview, StructurePreview};
 use crate::brush::{self, Builtin, Mask};
+use crate::chunkgrid::{self, ChunkGridState};
 use crate::icons;
 use crate::ops::{self, FillMode, GlobalOp, LayerPaint, LayerStack, ResizeSpec};
 use crate::pixel::PixelEditor;
@@ -244,6 +245,8 @@ pub struct Editor {
     dlg_cut: Option<CutDialog>,
     dlg_smooth: Option<SmoothDialog>,
     dlg_scale: Option<ScaleDialog>,
+    /// River conversion dialog (Global ops → River conversion…).
+    pub(crate) dlg_river: Option<crate::river::RiverDialog>,
     /// Offset (X, Z) used by the open resize dialog: where the old map's top-left lands.
     dlg_offset: (i32, i32),
     /// Fill material (terrain code) and biome (index) picked in the resize dialog.
@@ -254,24 +257,35 @@ pub struct Editor {
     opacity_drag: Option<usize>,
 }
 
-/// Global resize dialog: target size and how new columns are filled.
+/// Global resize dialog: target size, how new columns are filled, and optional chunks of the
+/// current map to cut out before the resize is applied.
 pub struct ResizeDialog {
     width: u32,
     height: u32,
     fill: ops::FillMode,
     fill_height: i32,
+    /// Chunks of the current map to cut out before resizing.
+    sel: ops::ChunkSel,
+    cut_mode: ops::CutMode,
+    cut_fill_height: i32,
+    grid: ChunkGridState,
+    /// Terrain preview texture drawn under the chunk grid (created when the dialog opens).
+    terrain: Option<egui::TextureHandle>,
     error: Option<String>,
 }
 
-/// Cut / crop dialog: rectangle, chunk snapping and what happens to the removed area.
+/// Cut / crop dialog: per-chunk selection (grid + typed bounds), action and fill height.
 pub struct CutDialog {
+    sel: ops::ChunkSel,
+    /// Block bounds of `sel`, snapped outward to whole chunks (kept in sync with the grid).
     x0: u32,
     z0: u32,
     x1: u32,
     z1: u32,
     mode: ops::CutMode,
-    chunk: bool,
     fill_height: i32,
+    grid: ChunkGridState,
+    terrain: Option<egui::TextureHandle>,
     error: Option<String>,
 }
 
@@ -292,11 +306,17 @@ pub struct ScaleDialog {
 
 impl ResizeDialog {
     fn new(ed: &Editor) -> ResizeDialog {
+        let fill_height = ed.world.heights.first().copied().unwrap_or(0.0).round() as i32;
         ResizeDialog {
             width: ed.world.width,
             height: ed.world.height,
             fill: FillMode::Clamp,
-            fill_height: ed.world.heights.first().copied().unwrap_or(0.0).round() as i32,
+            fill_height,
+            sel: ops::ChunkSel::for_map(ed.world.width, ed.world.height),
+            cut_mode: ops::CutMode::FillHole,
+            cut_fill_height: fill_height,
+            grid: ChunkGridState::default(),
+            terrain: None,
             error: None,
         }
     }
@@ -305,17 +325,23 @@ impl ResizeDialog {
 impl CutDialog {
     fn new(ed: &Editor) -> CutDialog {
         let (w, h) = (ed.world.width, ed.world.height);
+        // Start with the central quarter of the map selected, snapped outward to whole chunks.
         let cw = (w / 4).max(16).min(w);
         let ch = (h / 4).max(16).min(h);
         let r = ops::Rect::centered(w, h, cw, ch);
+        let mut sel = ops::ChunkSel::for_map(w, h);
+        sel.set_block_rect(w, h, r);
+        let b = sel.block_bbox(w, h).unwrap_or(ops::Rect::new(0, 0, 0, 0));
         CutDialog {
-            x0: r.x0,
-            z0: r.z0,
-            x1: r.x1,
-            z1: r.z1,
+            sel,
+            x0: b.x0,
+            z0: b.z0,
+            x1: b.x1,
+            z1: b.z1,
             mode: ops::CutMode::Crop,
-            chunk: false,
             fill_height: ed.world.heights.first().copied().unwrap_or(0.0).round() as i32,
+            grid: ChunkGridState::default(),
+            terrain: None,
             error: None,
         }
     }
@@ -450,6 +476,7 @@ impl Editor {
             dlg_cut: None,
             dlg_smooth: None,
             dlg_scale: None,
+            dlg_river: None,
             dlg_offset: (0, 0),
             dlg_fill_material: 0,
             dlg_fill_biome: 0,
@@ -481,6 +508,7 @@ impl Editor {
             || self.dlg_cut.is_some()
             || self.dlg_smooth.is_some()
             || self.dlg_scale.is_some()
+            || self.dlg_river.is_some()
     }
 
     /// The un-layered map when layers are hidden, otherwise the shown map itself.
@@ -1399,7 +1427,10 @@ impl Editor {
         Ok(())
     }
 
-    /// Cut/crop a rectangle of the map (chunk aligned when `chunk` is set).
+    /// Cut/crop a block-exact rectangle of the map (chunk aligned when `chunk` is set).
+    /// The dialogs pick whole chunks through [`Editor::op_cut_chunks`]; this stays for
+    /// block-precise callers and tests.
+    #[allow(dead_code)]
     pub fn op_cut(
         &mut self,
         mut rect: ops::Rect,
@@ -1484,6 +1515,149 @@ impl Editor {
                 nw,
                 nh,
                 ops::chunks_in(rect),
+            ),
+            false,
+        ));
+        Ok(())
+    }
+
+    /// Cut the selected whole chunks out of the map (Fill hole / Crop / Close gap), as one undo
+    /// step. Layers move with the remaining map and paint in removed chunks is dropped.
+    pub fn op_cut_chunks(
+        &mut self,
+        sel: &ops::ChunkSel,
+        mode: ops::CutMode,
+        fill_height: i32,
+    ) -> Result<(), String> {
+        let (ow, oh) = (self.world.width, self.world.height);
+        // Validate before taking an undo snapshot.
+        ops::cut_chunks_size(ow, oh, sel, mode)?;
+        self.push_undo();
+        self.end_stroke();
+        let fill = fill_height.clamp(self.world.min_y(), self.world.max_y()) as f32;
+        let src = self.base.as_deref().unwrap_or(&self.world);
+        // Hand the live layer stack to the cut so it can move layer paint with the map.
+        let mut src = src.clone();
+        src.layers = if self.layers.is_empty() {
+            None
+        } else {
+            Some(Box::new(self.layers.clone()))
+        };
+        let mut out = match ops::cut_chunks(&src, sel, mode, fill) {
+            Ok(o) => o,
+            Err(e) => {
+                // Nothing changed except the snapshot we pushed; drop it.
+                self.undo.pop();
+                return Err(e);
+            }
+        };
+        let stack = out.layers.take().map(|b| *b).unwrap_or_default();
+        self.layers = stack;
+        self.layers.repair();
+        self.layers.prune_empty();
+        out.layers = None;
+        let (nw, nh) = (out.width, out.height);
+        if self.layers.is_empty() {
+            self.layers = LayerStack::new();
+            self.base = None;
+            self.world = out;
+        } else {
+            self.base = Some(Box::new(out));
+            self.refresh_layers();
+        }
+        self.sync_stack_carried();
+        self.layer_rev = self.layer_rev.wrapping_add(1);
+        self.needs_fit = true;
+        self.mark_dirty();
+        self.status = Some((
+            format!(
+                "{} {} x {} blocks ({} chunk(s)).",
+                match mode {
+                    ops::CutMode::CloseGap => "Cut and closed the gap; the map is now",
+                    ops::CutMode::FillHole => "Filled the hole; the map is",
+                    ops::CutMode::Crop => "Cropped the map to",
+                },
+                nw,
+                nh,
+                sel.count(),
+            ),
+            false,
+        ));
+        Ok(())
+    }
+
+    /// Cut the selected chunks out of the current map first (when the selection is not empty),
+    /// then resize the result with `spec`. Both steps are one undo step.
+    pub fn op_cut_and_resize(
+        &mut self,
+        sel: &ops::ChunkSel,
+        mode: ops::CutMode,
+        cut_fill_height: i32,
+        spec: &ResizeSpec,
+    ) -> Result<(), String> {
+        ops::validate_resize(spec)?;
+        if sel.is_empty() {
+            return self.op_resize(spec);
+        }
+        let (ow, oh) = (self.world.width, self.world.height);
+        let (cw, ch) = ops::cut_chunks_size(ow, oh, sel, mode)?;
+        self.push_undo();
+        self.end_stroke();
+        let fill = cut_fill_height.clamp(self.world.min_y(), self.world.max_y()) as f32;
+        let base_src = self.base.as_deref().unwrap_or(&self.world);
+        let mut src = base_src.clone();
+        src.layers = if self.layers.is_empty() {
+            None
+        } else {
+            Some(Box::new(self.layers.clone()))
+        };
+        let mut cut = match ops::cut_chunks(&src, sel, mode, fill) {
+            Ok(c) => c,
+            Err(e) => {
+                self.undo.pop();
+                return Err(e);
+            }
+        };
+        let mut stack = cut.layers.take().map(|b| *b).unwrap_or_default();
+        cut.layers = None;
+        let mut out = match ops::resize(&cut, spec) {
+            Ok(o) => o,
+            Err(e) => {
+                self.undo.pop();
+                return Err(e);
+            }
+        };
+        if !stack.layers.is_empty() {
+            stack.resize_all(
+                cw,
+                ch,
+                spec.width,
+                spec.height,
+                spec.offset_x,
+                spec.offset_z,
+            );
+        }
+        self.layers = stack;
+        self.layers.repair();
+        out.layers = None;
+        if self.layers.is_empty() {
+            self.layers = LayerStack::new();
+            self.base = None;
+            self.world = out;
+        } else {
+            self.base = Some(Box::new(out));
+            self.refresh_layers();
+        }
+        self.sync_stack_carried();
+        self.layer_rev = self.layer_rev.wrapping_add(1);
+        self.needs_fit = true;
+        self.mark_dirty();
+        self.status = Some((
+            format!(
+                "Cut {} chunk(s) and resized the map to {} x {} blocks.",
+                sel.count(),
+                spec.width,
+                spec.height
             ),
             false,
         ));
@@ -2546,133 +2720,136 @@ impl MernaApp {
         }
         let mut create = false;
         let mut cancel = false;
-        {
-            let form = self.new_dialog.as_mut().unwrap();
-            egui::Window::new(RichText::new("New world").strong())
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.set_min_width(430.0);
-                    egui::Grid::new("new_world_grid")
-                        .num_columns(2)
-                        .spacing([12.0, 8.0])
-                        .show(ui, |ui| {
-                            ui.label(RichText::new("Name").color(MUTED));
+        let closed = dialog_viewport(
+            ctx,
+            "merna_new_world_dialog",
+            "New world",
+            [500.0, 440.0],
+            [440.0, 380.0],
+            |ui, _ctx| {
+                let form = self.new_dialog.as_mut().unwrap();
+                ui.set_min_width(430.0);
+                egui::Grid::new("new_world_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Name").color(MUTED));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut form.name)
+                                .desired_width(300.0)
+                                .hint_text("my_world"),
+                        );
+                        ui.end_row();
+
+                        ui.label(RichText::new("Title").color(MUTED));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut form.title)
+                                .desired_width(300.0)
+                                .hint_text("optional display title"),
+                        );
+                        ui.end_row();
+
+                        ui.label(RichText::new("Size").color(MUTED));
+                        ui.horizontal(|ui| {
                             ui.add(
-                                egui::TextEdit::singleline(&mut form.name)
-                                    .desired_width(300.0)
-                                    .hint_text("my_world"),
+                                egui::DragValue::new(&mut form.width)
+                                    .range(16..=4096)
+                                    .speed(8)
+                                    .suffix(" ×"),
                             );
-                            ui.end_row();
-
-                            ui.label(RichText::new("Title").color(MUTED));
                             ui.add(
-                                egui::TextEdit::singleline(&mut form.title)
-                                    .desired_width(300.0)
-                                    .hint_text("optional display title"),
+                                egui::DragValue::new(&mut form.height)
+                                    .range(16..=4096)
+                                    .speed(8)
+                                    .suffix(" blocks"),
                             );
-                            ui.end_row();
+                        });
+                        ui.end_row();
 
-                            ui.label(RichText::new("Size").color(MUTED));
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::DragValue::new(&mut form.width)
-                                        .range(16..=4096)
-                                        .speed(8)
-                                        .suffix(" ×"),
-                                );
-                                ui.add(
-                                    egui::DragValue::new(&mut form.height)
-                                        .range(16..=4096)
-                                        .speed(8)
-                                        .suffix(" blocks"),
-                                );
-                            });
-                            ui.end_row();
+                        ui.label("");
+                        ui.horizontal(|ui| {
+                            for s in [256u32, 512, 1024, 2048] {
+                                if ui
+                                    .selectable_label(
+                                        form.width == s && form.height == s,
+                                        format!("{s}×{s}"),
+                                    )
+                                    .clicked()
+                                {
+                                    form.width = s;
+                                    form.height = s;
+                                }
+                            }
+                        });
+                        ui.end_row();
 
-                            ui.label("");
-                            ui.horizontal(|ui| {
-                                for s in [256u32, 512, 1024, 2048] {
-                                    if ui
-                                        .selectable_label(
-                                            form.width == s && form.height == s,
-                                            format!("{s}×{s}"),
-                                        )
-                                        .clicked()
-                                    {
-                                        form.width = s;
-                                        form.height = s;
-                                    }
+                        ui.label(RichText::new("Ground level").color(MUTED));
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut form.base)
+                                    .range(1..=250)
+                                    .speed(1)
+                                    .suffix(" Y"),
+                            );
+                            ui.label(
+                                RichText::new("sea level is one block lower")
+                                    .small()
+                                    .color(MUTED),
+                            );
+                        });
+                        ui.end_row();
+
+                        ui.label(RichText::new("Surface").color(MUTED));
+                        egui::ComboBox::from_id_salt("new_world_mat")
+                            .width(230.0)
+                            .selected_text(world::TERRAIN_LABELS[form.material.min(9)])
+                            .show_ui(ui, |ui| {
+                                for (i, label) in world::TERRAIN_LABELS.iter().enumerate() {
+                                    ui.selectable_value(&mut form.material, i, *label);
                                 }
                             });
-                            ui.end_row();
+                        ui.end_row();
 
-                            ui.label(RichText::new("Ground level").color(MUTED));
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::DragValue::new(&mut form.base)
-                                        .range(1..=250)
-                                        .speed(1)
-                                        .suffix(" Y"),
-                                );
-                                ui.label(
-                                    RichText::new("sea level is one block lower")
-                                        .small()
-                                        .color(MUTED),
-                                );
+                        ui.label(RichText::new("Biome").color(MUTED));
+                        egui::ComboBox::from_id_salt("new_world_biome")
+                            .width(230.0)
+                            .selected_text(
+                                world::DEFAULT_BIOMES
+                                    [form.biome.min(world::DEFAULT_BIOMES.len() - 1)]
+                                .2,
+                            )
+                            .show_ui(ui, |ui| {
+                                for (i, &(_, id, name)) in world::DEFAULT_BIOMES.iter().enumerate()
+                                {
+                                    ui.selectable_value(
+                                        &mut form.biome,
+                                        i,
+                                        format!("{name} ({id})"),
+                                    );
+                                }
                             });
-                            ui.end_row();
-
-                            ui.label(RichText::new("Surface").color(MUTED));
-                            egui::ComboBox::from_id_salt("new_world_mat")
-                                .width(230.0)
-                                .selected_text(world::TERRAIN_LABELS[form.material.min(9)])
-                                .show_ui(ui, |ui| {
-                                    for (i, label) in world::TERRAIN_LABELS.iter().enumerate() {
-                                        ui.selectable_value(&mut form.material, i, *label);
-                                    }
-                                });
-                            ui.end_row();
-
-                            ui.label(RichText::new("Biome").color(MUTED));
-                            egui::ComboBox::from_id_salt("new_world_biome")
-                                .width(230.0)
-                                .selected_text(
-                                    world::DEFAULT_BIOMES
-                                        [form.biome.min(world::DEFAULT_BIOMES.len() - 1)]
-                                    .2,
-                                )
-                                .show_ui(ui, |ui| {
-                                    for (i, &(_, id, name)) in
-                                        world::DEFAULT_BIOMES.iter().enumerate()
-                                    {
-                                        ui.selectable_value(
-                                            &mut form.biome,
-                                            i,
-                                            format!("{name} ({id})"),
-                                        );
-                                    }
-                                });
-                            ui.end_row();
-                        });
-                    if let Some(e) = &form.error {
-                        ui.add_space(4.0);
-                        ui.label(RichText::new(e).color(RED));
-                    }
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add(egui::Button::new(RichText::new("Create world").strong()))
-                            .clicked()
-                        {
-                            create = true;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            cancel = true;
-                        }
+                        ui.end_row();
                     });
+                if let Some(e) = &form.error {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(e).color(RED));
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(egui::Button::new(RichText::new("Create world").strong()))
+                        .clicked()
+                    {
+                        create = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
                 });
+            },
+        );
+        if closed {
+            cancel = true;
         }
         if cancel {
             self.new_dialog = None;
@@ -2743,6 +2920,41 @@ const TERRAIN_NAMES: [&str; 10] = [
     "Grass", "Podzol", "Sand", "Stone", "Gravel", "Dirt", "Moss", "Mud", "Snow", "Mycelium",
 ];
 
+/// Draw a dialog in its own OS window (an immediate egui viewport) so it can be moved and
+/// resized freely next to the main editor. Returns `true` when the window's close button was
+/// pressed this frame.
+pub fn dialog_viewport(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    size: [f32; 2],
+    min_size: [f32; 2],
+    body: impl FnOnce(&mut egui::Ui, &egui::Context),
+) -> bool {
+    let mut closed = false;
+    let mut body = Some(body);
+    let builder = egui::ViewportBuilder::default()
+        .with_title(title)
+        .with_inner_size(size)
+        .with_min_inner_size(min_size);
+    ctx.show_viewport_immediate(
+        egui::ViewportId::from_hash_of(id),
+        builder,
+        |ctx, _class| {
+            if ctx.input(|i| i.viewport().close_requested()) {
+                closed = true;
+                return;
+            }
+            if let Some(body) = body.take() {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    body(ui, ctx);
+                });
+            }
+        },
+    );
+    closed
+}
+
 /// Quick-action bar pinned above the editor: resize, cut/crop, smooth/global ops and layers.
 pub fn top_bar_ui(ui: &mut egui::Ui, ed: &mut Editor) {
     ui.horizontal(|ui| {
@@ -2776,6 +2988,30 @@ pub fn top_bar_ui(ui: &mut egui::Ui, ed: &mut Editor) {
             ed.dlg_smooth = Some(SmoothDialog::new());
         }
         ui.menu_button("Global ops", |ui| {
+            if ui
+                .button("Resize…")
+                .on_hover_text(
+                    "Change the map size (new rows and columns are stretched, tiled or \
+                     filled), optionally cutting whole chunks first; one undo step",
+                )
+                .clicked()
+            {
+                ed.dlg_resize = Some(ResizeDialog::new(ed));
+                ed.dlg_offset = (0, 0);
+                ui.close_menu();
+            }
+            if ui
+                .button("Cut / Crop…")
+                .on_hover_text(
+                    "Pick whole 16 × 16 chunks on the grid (click or drag, invert) and close \
+                     the gap, fill them flat or crop the map to them",
+                )
+                .clicked()
+            {
+                ed.dlg_cut = Some(CutDialog::new(ed));
+                ui.close_menu();
+            }
+            ui.separator();
             for op in [
                 GlobalOp::Sharpen,
                 GlobalOp::Terrace,
@@ -2792,6 +3028,18 @@ pub fn top_bar_ui(ui: &mut egui::Ui, ed: &mut Editor) {
                 }
             }
             ui.separator();
+            if ui
+                .button("River conversion…")
+                .on_hover_text(
+                    "Carve rivers, streams and lakes from hydrology datasets \
+                     (NHDPlus HR, HydroRIVERS, OpenStreetMap, MERIT Hydro…) or derived from \
+                     the terrain, with a live preview; applied as one undo step",
+                )
+                .clicked()
+            {
+                ed.dlg_river = Some(crate::river::RiverDialog::new(ui.ctx(), &ed.saved_dir));
+                ui.close_menu();
+            }
             if ui
                 .button("Resample map…")
                 .on_hover_text("Scale the whole map up or down (heights blend, materials and biomes use nearest)")
@@ -2874,7 +3122,101 @@ impl Editor {
         self.ui_cut_dialog(ctx);
         self.ui_smooth_dialog(ctx);
         self.ui_scale_dialog(ctx);
+        self.ui_river_dialog(ctx);
         self.ui_layers_panel(ctx);
+    }
+
+    /// River conversion dialog: draw it, feed the worker with the whole-map
+    /// preview or a full-resolution Apply, and hand finished Apply deltas to
+    /// [`Editor::op_river_apply`].
+    pub fn ui_river_dialog(&mut self, ctx: &egui::Context) {
+        let Some(d) = self.dlg_river.as_mut() else {
+            return;
+        };
+        let view = crate::river::RiverView::of(&self.world, &self.saved_dir);
+        let mut pending = None;
+        crate::river::draw(ctx, d, &view, &mut pending);
+        let close = d.close_requested;
+        let need_job = d.need_job;
+        let apply_requested = d.apply_requested;
+        // Send queued jobs with the map the global operations edit (the base map
+        // when layers are shown).
+        {
+            let target: &WorldMap = match &self.base {
+                Some(b) => b.as_ref(),
+                None => &self.world,
+            };
+            if apply_requested {
+                d.apply_requested = false;
+                if !matches!(d.busy, Some((crate::river::BusyKind::Apply, _))) {
+                    d.send_apply(target, &view);
+                }
+            } else if need_job {
+                d.need_job = false;
+                d.send_preview(target, &view);
+            }
+        }
+        if let Some(deltas) = pending {
+            self.op_river_apply(&deltas);
+        }
+        if close {
+            let d = self.dlg_river.take();
+            if let Some(d) = d {
+                d.save_config(&self.saved_dir);
+            }
+        }
+    }
+
+    /// Apply river-conversion deltas to the map (the base map under the visible
+    /// layers, like the other global operations). One undo step per dialog
+    /// session: the first Apply snapshots the map, later Applies restore the
+    /// cells earlier Applies touched before stamping again.
+    pub fn op_river_apply(&mut self, deltas: &merna_build::rivers::RiverDeltas) {
+        let taken = self.dlg_river.as_mut().and_then(|d| d.applied.take());
+        let first = taken.is_none();
+        if first {
+            self.push_undo();
+            self.end_stroke();
+        }
+        let mut session = taken.unwrap_or_else(crate::river::AppliedSession::new);
+        {
+            let target: &mut WorldMap = match self.base.as_deref_mut() {
+                Some(b) => b,
+                None => &mut self.world,
+            };
+            session.apply(target, deltas);
+        }
+        if let Some(d) = self.dlg_river.as_mut() {
+            d.applied = Some(session);
+        }
+        if self.base.is_some() {
+            self.refresh_layers();
+        }
+        self.sync_stack_carried();
+        self.layer_rev = self.layer_rev.wrapping_add(1);
+        self.mark_dirty();
+        let s = &deltas.stats;
+        self.status = Some((
+            format!(
+                "Rivers applied: {} water, {} dry stream bed, {} bank, {} ramp cells \
+                 ({}{} — one undo step).",
+                s.water_cells,
+                s.stream_bed_cells,
+                s.bank_cells,
+                s.ramp_cells,
+                if self.base.is_some() {
+                    "base map under the layers"
+                } else {
+                    "map"
+                },
+                if first {
+                    ", first Apply this session"
+                } else {
+                    ""
+                },
+            ),
+            false,
+        ));
     }
 
     /// Create a new layer above the active one and make it active.
@@ -2903,37 +3245,162 @@ impl Editor {
         self.dirty = true;
     }
 
+    /// Resize dialog: a real separate OS window (immediate viewport) so it can be moved and
+    /// resized freely next to the main editor.
     fn ui_resize_dialog(&mut self, ctx: &egui::Context) {
+        if self.dlg_resize.is_none() {
+            return;
+        }
+        let builder = egui::ViewportBuilder::default()
+            .with_title("Resize map")
+            .with_inner_size([660.0, 800.0])
+            .with_min_inner_size([520.0, 460.0]);
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("merna_resize_dialog"),
+            builder,
+            |ctx, _class| {
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    self.dlg_resize = None;
+                    return;
+                }
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    self.resize_dialog_body(ui, ctx);
+                });
+            },
+        );
+    }
+
+    fn resize_dialog_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let Some(d) = self.dlg_resize.as_ref() else {
             return;
         };
         let (ow, oh) = (self.world.width, self.world.height);
+        let (min_y, max_y) = (self.world.min_y(), self.world.max_y());
         let mut dlg = ResizeDialog {
             width: d.width,
             height: d.height,
             fill: d.fill,
             fill_height: d.fill_height,
-            error: None,
+            sel: d.sel.clone(),
+            cut_mode: d.cut_mode,
+            cut_fill_height: d.cut_fill_height,
+            grid: d.grid.clone(),
+            terrain: d.terrain.clone(),
+            error: d.error.clone(),
         };
+        if dlg.terrain.is_none() {
+            dlg.terrain = Some(chunkgrid::terrain_texture(
+                ctx,
+                &self.world,
+                "resize_dialog_terrain",
+            ));
+        }
         let mut apply = false;
         let mut cancel = false;
         let mut make_scale = false;
-        egui::Window::new(RichText::new("Resize map").strong())
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.set_min_width(440.0);
-                ui.label(
-                    RichText::new(format!(
-                        "Current size: {ow} × {oh} blocks ({} × {} chunks). The old map keeps its top-left corner where the offset puts it. Resize is one undo step and carries layers along.",
-                        ow.div_ceil(16),
-                        oh.div_ceil(16)
-                    ))
-                    .color(MUTED)
-                    .small(),
-                );
+
+        ui.label(
+            RichText::new(format!(
+                "Current size: {ow} × {oh} blocks ({} × {} chunks). The old map keeps its top-left corner where the offset puts it. Resizing is one undo step and carries layers along.",
+                ow.div_ceil(16),
+                oh.div_ceil(16)
+            ))
+            .color(MUTED)
+            .small(),
+        );
+        ui.add_space(4.0);
+        ui.label(RichText::new("Cut chunks before resizing (optional)").strong());
+        ui.label(
+            RichText::new(
+                "Pick whole 16 × 16 chunks of the current map to cut out first; the resize below then applies to what remains. Click toggles a chunk, drag selects a bounding box (Shift adds, Ctrl removes); wheel zooms, right-drag pans.",
+            )
+            .color(MUTED)
+            .small(),
+        );
+        ui.add_space(2.0);
+        if chunkgrid::grid_ui(
+            ui,
+            "resize_cut_grid",
+            &mut dlg.grid,
+            &mut dlg.sel,
+            ow,
+            oh,
+            dlg.terrain.as_ref(),
+        ) {
+            dlg.error = None;
+        }
+        ui.add_space(4.0);
+
+        let btn_h = 40.0;
+        let rest_h = (ui.available_height() - btn_h).max(80.0);
+        egui::ScrollArea::vertical()
+            .id_salt("resize_dialog_scroll")
+            .max_height(rest_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if !dlg.sel.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Cut action").color(MUTED));
+                        let rect_ok = dlg.sel.as_rect().is_some();
+                        for (mode, tip) in [
+                            (
+                                ops::CutMode::FillHole,
+                                "Remove the selected chunks and leave flat ground (cut fill height); the map keeps its size before the resize",
+                            ),
+                            (
+                                ops::CutMode::CloseGap,
+                                "Remove the selected chunks and slide the rest together; only for a single rectangle of chunks",
+                            ),
+                            (
+                                ops::CutMode::Crop,
+                                "Keep only the chunk bounding box of the selection; unselected chunks inside it are flattened to flat ground",
+                            ),
+                        ] {
+                            let enabled = mode != ops::CutMode::CloseGap || rect_ok;
+                            ui.add_enabled_ui(enabled, |ui| {
+                                ui.selectable_value(&mut dlg.cut_mode, mode, mode.label())
+                            })
+                            .inner
+                            .on_hover_text(tip)
+                            .on_disabled_hover_text(
+                                "Close gap needs a single rectangular block of chunks — select a rectangle, or pick Fill hole / Crop",
+                            );
+                        }
+                    });
+                    ui.label(RichText::new(dlg.cut_mode.hint()).color(MUTED).small());
+                    if dlg.cut_mode != ops::CutMode::CloseGap {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Cut fill height").color(MUTED));
+                            ui.add(
+                                egui::DragValue::new(&mut dlg.cut_fill_height)
+                                    .range(min_y..=max_y)
+                                    .speed(1)
+                                    .suffix(" Y"),
+                            )
+                            .on_hover_text("Height of the flat ground left where chunks are removed");
+                        });
+                    }
+                    match ops::cut_chunks_size(ow, oh, &dlg.sel, dlg.cut_mode) {
+                        Ok((cw, ch)) => {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Cutting {} chunk(s) leaves {cw} × {ch} blocks; the resize then makes it {} × {} blocks.",
+                                    dlg.sel.count(),
+                                    dlg.width,
+                                    dlg.height
+                                ))
+                                .small()
+                                .color(MUTED),
+                            );
+                        }
+                        Err(e) => {
+                            ui.label(RichText::new(e).color(RED).small());
+                        }
+                    }
+                }
                 ui.add_space(6.0);
+                ui.separator();
+                ui.label(RichText::new("Resize").strong());
                 egui::Grid::new("resize_grid")
                     .num_columns(2)
                     .spacing([12.0, 8.0])
@@ -2995,7 +3462,7 @@ impl Editor {
                             ui.label(RichText::new("Fill height").color(MUTED));
                             ui.add(
                                 egui::DragValue::new(&mut dlg.fill_height)
-                                    .range(self.world.min_y()..=self.world.max_y())
+                                    .range(min_y..=max_y)
                                     .speed(1)
                                     .suffix(" Y"),
                             );
@@ -3053,53 +3520,59 @@ impl Editor {
                 if let Some(err) = &dlg.error {
                     ui.label(RichText::new(err).color(RED).small());
                 }
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    let spec = ResizeSpec {
-                        width: dlg.width,
-                        height: dlg.height,
-                        offset_x: self.dlg_offset.0,
-                        offset_z: self.dlg_offset.1,
-                        fill: dlg.fill,
-                        fill_height: dlg.fill_height,
-                        fill_material: self.dlg_fill_material.min(9),
-                        fill_biome: self.dlg_fill_biome,
-                    };
-                    let valid = ops::validate_resize(&spec);
-                    if let Some(err) = valid.as_ref().err() {
-                        ui.label(RichText::new(err.as_str()).color(RED).small());
-                    }
-                    let same =
-                        dlg.width == ow && dlg.height == oh && self.dlg_offset == (0, 0);
-                    if ui
-                        .add_enabled(
-                            valid.is_ok() && !same,
-                            egui::Button::new(RichText::new("Apply resize").strong()),
-                        )
-                        .clicked()
-                    {
-                        apply = true;
-                    }
-                    if ui
-                        .button("Resample instead…")
-                        .on_hover_text("Scale the contents with the canvas instead of copying/filling (bilinear heights, nearest materials)")
-                        .clicked()
-                    {
-                        make_scale = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        cancel = true;
-                    }
-                });
-                if cancel {
-                    self.dlg_resize = None;
-                }
             });
+        ui.add_space(4.0);
+        ui.separator();
+        let spec = ResizeSpec {
+            width: dlg.width,
+            height: dlg.height,
+            offset_x: self.dlg_offset.0,
+            offset_z: self.dlg_offset.1,
+            fill: dlg.fill,
+            fill_height: dlg.fill_height,
+            fill_material: self.dlg_fill_material.min(9),
+            fill_biome: self.dlg_fill_biome,
+        };
+        let valid = ops::validate_resize(&spec);
+        if let Some(err) = valid.as_ref().err() {
+            ui.label(RichText::new(err.as_str()).color(RED).small());
+        }
+        let cut_ok =
+            dlg.sel.is_empty() || ops::cut_chunks_size(ow, oh, &dlg.sel, dlg.cut_mode).is_ok();
+        let same = dlg.width == ow && dlg.height == oh && self.dlg_offset == (0, 0);
+        let can_apply = valid.is_ok() && cut_ok && (!same || !dlg.sel.is_empty());
+        ui.horizontal(|ui| {
+            let label = if dlg.sel.is_empty() {
+                "Apply resize".to_string()
+            } else {
+                format!("Cut {} chunk(s) + resize", dlg.sel.count())
+            };
+            if ui
+                .add_enabled(can_apply, egui::Button::new(RichText::new(label).strong()))
+                .clicked()
+            {
+                apply = true;
+            }
+            if ui
+                .button("Resample instead…")
+                .on_hover_text("Scale the contents with the canvas instead of copying/filling (bilinear heights, nearest materials); any selected chunks are ignored")
+                .clicked()
+            {
+                make_scale = true;
+            }
+            if ui.button("Cancel").clicked() {
+                cancel = true;
+            }
+        });
         if make_scale {
             let mut sd = ScaleDialog::new(self);
             sd.width = dlg.width;
             sd.height = dlg.height;
             self.dlg_scale = Some(sd);
+            self.dlg_resize = None;
+            return;
+        }
+        if cancel {
             self.dlg_resize = None;
             return;
         }
@@ -3114,209 +3587,291 @@ impl Editor {
                 fill_material: self.dlg_fill_material.min(9),
                 fill_biome: self.dlg_fill_biome,
             };
-            match self.op_resize(&spec) {
+            let res = if dlg.sel.is_empty() {
+                self.op_resize(&spec)
+            } else {
+                self.op_cut_and_resize(&dlg.sel, dlg.cut_mode, dlg.cut_fill_height, &spec)
+            };
+            match res {
                 Ok(()) => self.dlg_resize = None,
-                Err(e) => dlg.error = Some(e),
+                Err(e) => {
+                    dlg.error = Some(e);
+                    self.dlg_resize = Some(dlg);
+                }
             }
-        }
-        if self.dlg_resize.is_some() && dlg.error.is_some() {
+        } else {
             self.dlg_resize = Some(dlg);
         }
     }
 
+    /// Cut / Crop dialog: a real separate OS window (immediate viewport) with the chunk grid.
     fn ui_cut_dialog(&mut self, ctx: &egui::Context) {
+        if self.dlg_cut.is_none() {
+            return;
+        }
+        let builder = egui::ViewportBuilder::default()
+            .with_title("Cut / Crop map")
+            .with_inner_size([680.0, 780.0])
+            .with_min_inner_size([520.0, 460.0]);
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("merna_cut_dialog"),
+            builder,
+            |ctx, _class| {
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    self.dlg_cut = None;
+                    return;
+                }
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    self.cut_dialog_body(ui, ctx);
+                });
+            },
+        );
+    }
+
+    fn cut_dialog_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let Some(d) = self.dlg_cut.as_ref() else {
             return;
         };
         let (ow, oh) = (self.world.width, self.world.height);
+        let (min_y, max_y) = (self.world.min_y(), self.world.max_y());
         let mut dlg = CutDialog {
+            sel: d.sel.clone(),
             x0: d.x0,
             z0: d.z0,
             x1: d.x1,
             z1: d.z1,
             mode: d.mode,
-            chunk: d.chunk,
             fill_height: d.fill_height,
-            error: None,
+            grid: d.grid.clone(),
+            terrain: d.terrain.clone(),
+            error: d.error.clone(),
         };
+        if dlg.terrain.is_none() {
+            dlg.terrain = Some(chunkgrid::terrain_texture(
+                ctx,
+                &self.world,
+                "cut_dialog_terrain",
+            ));
+        }
         let mut apply = false;
         let mut cancel = false;
-        egui::Window::new(RichText::new("Cut / crop map").strong())
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.set_min_width(470.0);
-                ui.label(
-                    RichText::new(format!(
-                        "Map: {ow} × {oh} blocks ({} × {} chunks). Coordinates are blocks from the top-left, x to the right and z down; x1/z1 are exclusive.",
-                        ow.div_ceil(16),
-                        oh.div_ceil(16)
-                    ))
-                    .color(MUTED)
-                    .small(),
-                );
-                ui.add_space(6.0);
-                egui::Grid::new("cut_grid")
+
+        ui.label(
+            RichText::new(format!(
+                "Map: {ow} × {oh} blocks ({} × {} chunks). Every selection is whole 16 × 16 chunks; coordinates are blocks from the top-left, x to the right and z down.",
+                ow.div_ceil(16),
+                oh.div_ceil(16)
+            ))
+            .color(MUTED)
+            .small(),
+        );
+        ui.add_space(4.0);
+        if chunkgrid::grid_ui(
+            ui,
+            "cut_chunk_grid",
+            &mut dlg.grid,
+            &mut dlg.sel,
+            ow,
+            oh,
+            dlg.terrain.as_ref(),
+        ) {
+            dlg.error = None;
+            let b = dlg
+                .sel
+                .block_bbox(ow, oh)
+                .unwrap_or(ops::Rect::new(0, 0, 0, 0));
+            dlg.x0 = b.x0;
+            dlg.z0 = b.z0;
+            dlg.x1 = b.x1;
+            dlg.z1 = b.z1;
+        }
+        ui.add_space(4.0);
+
+        let btn_h = 40.0;
+        let rest_h = (ui.available_height() - btn_h).max(80.0);
+        egui::ScrollArea::vertical()
+            .id_salt("cut_dialog_scroll")
+            .max_height(rest_h)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // Typed bounds: the chunks touched by the block rectangle are selected
+                // (snapped outward to whole chunks, matching the grid).
+                let mut bounds_edited = false;
+                egui::Grid::new("cut_bounds_grid")
                     .num_columns(2)
                     .spacing([12.0, 8.0])
                     .show(ui, |ui| {
                         ui.label(RichText::new("From X / Z").color(MUTED));
                         ui.horizontal(|ui| {
-                            ui.add(egui::DragValue::new(&mut dlg.x0).range(0..=ow).speed(8));
+                            let a = ui
+                                .add(egui::DragValue::new(&mut dlg.x0).range(0..=ow).speed(8));
                             ui.label("×");
-                            ui.add(egui::DragValue::new(&mut dlg.z0).range(0..=oh).speed(8));
+                            let b = ui
+                                .add(egui::DragValue::new(&mut dlg.z0).range(0..=oh).speed(8));
+                            bounds_edited |= a.changed() || b.changed();
                         });
                         ui.end_row();
                         ui.label(RichText::new("To X / Z").color(MUTED));
                         ui.horizontal(|ui| {
-                            ui.add(egui::DragValue::new(&mut dlg.x1).range(0..=ow).speed(8));
+                            let a = ui
+                                .add(egui::DragValue::new(&mut dlg.x1).range(0..=ow).speed(8));
                             ui.label("×");
-                            ui.add(egui::DragValue::new(&mut dlg.z1).range(0..=oh).speed(8));
-                        });
-                        ui.end_row();
-                        ui.label(RichText::new("Chunks").color(MUTED));
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut dlg.chunk, "Snap to whole 16 × 16 chunks")
-                                .on_hover_text("Grow the rectangle to full chunk borders (never cuts a chunk in half)");
-                            if ui
-                                .small_button("Whole map")
-                                .on_hover_text("Select the entire map (useful before cropping to custom bounds)")
-                                .clicked()
-                            {
-                                dlg.x0 = 0;
-                                dlg.z0 = 0;
-                                dlg.x1 = ow;
-                                dlg.z1 = oh;
-                            }
-                        });
-                        ui.end_row();
-                        ui.label(RichText::new("Action").color(MUTED));
-                        ui.horizontal(|ui| {
-                            for (mode, tip) in [
-                                (ops::CutMode::Crop, "Keep only the selected rectangle; everything outside is removed and the map shrinks to it"),
-                                (ops::CutMode::CloseGap, "Remove the selection and slide the rest together so no gap remains"),
-                                (ops::CutMode::FillHole, "Keep the map size and flatten the selection to the fill height"),
-                            ] {
-                                ui.selectable_value(&mut dlg.mode, mode, mode.label())
-                                    .on_hover_text(tip);
-                            }
+                            let b = ui
+                                .add(egui::DragValue::new(&mut dlg.z1).range(0..=oh).speed(8));
+                            bounds_edited |= a.changed() || b.changed();
                         });
                         ui.end_row();
                     });
+                if bounds_edited {
+                    let r = ops::Rect::new(
+                        dlg.x0.min(dlg.x1),
+                        dlg.z0.min(dlg.z1),
+                        dlg.x0.max(dlg.x1),
+                        dlg.z0.max(dlg.z1),
+                    );
+                    dlg.sel.set_block_rect(ow, oh, r);
+                    let b = dlg
+                        .sel
+                        .block_bbox(ow, oh)
+                        .unwrap_or(ops::Rect::new(0, 0, 0, 0));
+                    dlg.x0 = b.x0;
+                    dlg.z0 = b.z0;
+                    dlg.x1 = b.x1;
+                    dlg.z1 = b.z1;
+                    dlg.error = None;
+                }
+                ui.add_space(4.0);
+                ui.label(RichText::new("Action").color(MUTED));
+                ui.horizontal(|ui| {
+                    let rect_ok = dlg.sel.as_rect().is_some();
+                    for (mode, tip) in [
+                        (
+                            ops::CutMode::Crop,
+                            "Keep only the chunk box around the selection; unselected chunks inside it are flattened to flat ground",
+                        ),
+                        (
+                            ops::CutMode::CloseGap,
+                            "Remove the selection and slide the rest together so no gap remains; only for a single rectangle of chunks",
+                        ),
+                        (
+                            ops::CutMode::FillHole,
+                            "Keep the map size and flatten the selection to the fill height",
+                        ),
+                    ] {
+                        let enabled = mode != ops::CutMode::CloseGap || rect_ok;
+                        ui.add_enabled_ui(enabled, |ui| {
+                            ui.selectable_value(&mut dlg.mode, mode, mode.label())
+                        })
+                        .inner
+                        .on_hover_text(tip)
+                        .on_disabled_hover_text(
+                            "Close gap needs a single rectangular block of chunks — select a rectangle, or pick Crop / Fill hole",
+                        );
+                    }
+                });
                 ui.label(RichText::new(dlg.mode.hint()).color(MUTED).small());
-                if dlg.mode == ops::CutMode::FillHole {
+                if dlg.mode != ops::CutMode::CloseGap {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Fill height").color(MUTED));
                         ui.add(
                             egui::DragValue::new(&mut dlg.fill_height)
-                                .range(self.world.min_y()..=self.world.max_y())
+                                .range(min_y..=max_y)
                                 .speed(1)
                                 .suffix(" Y"),
-                        );
+                        )
+                        .on_hover_text("Height of the flat ground left where chunks are removed");
                     });
                 }
                 ui.add_space(4.0);
-                // Live selection summary: recomputed with the same clipping and snapping as the op.
-                let mut r = ops::Rect::new(
-                    dlg.x0.min(dlg.x1),
-                    dlg.z0.min(dlg.z1),
-                    dlg.x0.max(dlg.x1),
-                    dlg.z0.max(dlg.z1),
-                );
-                if dlg.chunk {
-                    r = r.chunk_aligned();
-                }
-                r = r.clip(ow, oh);
-                let all = r.width() >= ow && r.height() >= oh;
-                let summary = if r.is_empty() {
-                    "Selection: empty (the end must be after the start).".to_string()
-                } else {
-                    format!(
-                        "Selection: {} × {} blocks, {} chunk(s){}.",
-                        r.width(),
-                        r.height(),
-                        ops::chunks_in(r),
-                        if all { " (the whole map)" } else { "" }
-                    )
+                let summary = match (dlg.sel.chunk_bbox(), dlg.sel.block_bbox(ow, oh)) {
+                    (Some(_), Some(bb)) => format!(
+                        "Selection: {} of {} chunks ({}, {} × {} blocks at x {}..{}, z {}..{}).",
+                        dlg.sel.count(),
+                        dlg.sel.total(),
+                        if dlg.sel.as_rect().is_some() {
+                            "one rectangle"
+                        } else {
+                            "free shape"
+                        },
+                        bb.width(),
+                        bb.height(),
+                        bb.x0,
+                        bb.x1,
+                        bb.z0,
+                        bb.z1
+                    ),
+                    _ => "Selection: empty — click or drag on the grid to pick chunks."
+                        .to_string(),
                 };
-                ui.label(
-                    RichText::new(summary)
-                        .small()
-                        .color(if r.is_empty() || all { RED } else { GREEN }),
-                );
-                let (rw, rh) = match dlg.mode {
-                    ops::CutMode::FillHole => (ow, oh),
-                    ops::CutMode::Crop => (r.width().max(1), r.height().max(1)),
-                    ops::CutMode::CloseGap => {
-                        let full_w = r.width() >= ow;
-                        let full_h = r.height() >= oh;
-                        let nw = if full_w || full_h {
-                            if full_h && !full_w {
-                                ow.saturating_sub(r.width()).max(1)
-                            } else {
-                                ow
-                            }
-                        } else {
-                            ow.saturating_sub(r.width()).max(1)
-                        };
-                        let nh = if full_h || full_w {
-                            if full_w && !full_h {
-                                oh.saturating_sub(r.height()).max(1)
-                            } else {
-                                oh
-                            }
-                        } else {
-                            oh.saturating_sub(r.height()).max(1)
-                        };
-                        (nw, nh)
+                ui.label(RichText::new(summary).small().color(MUTED));
+                match ops::cut_chunks_size(ow, oh, &dlg.sel, dlg.mode) {
+                    Ok((rw, rh)) => {
+                        ui.label(
+                            RichText::new(format!("Resulting map: {rw} × {rh} blocks."))
+                                .small()
+                                .color(GREEN),
+                        );
                     }
-                };
-                ui.label(
-                    RichText::new(format!("Resulting map: {rw} × {rh} blocks."))
-                        .small()
-                        .color(MUTED),
-                );
+                    Err(e) => {
+                        ui.label(RichText::new(e).color(RED).small());
+                    }
+                }
                 if let Some(err) = &dlg.error {
                     ui.label(RichText::new(err).color(RED).small());
                 }
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(
-                            !r.is_empty() && !all,
-                            egui::Button::new(RichText::new("Apply").strong()),
-                        )
-                        .clicked()
-                    {
-                        apply = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        cancel = true;
-                    }
-                });
-                if cancel {
-                    self.dlg_cut = None;
-                }
             });
-        if apply {
-            let rect = ops::Rect::new(
-                dlg.x0.min(dlg.x1),
-                dlg.z0.min(dlg.z1),
-                dlg.x0.max(dlg.x1),
-                dlg.z0.max(dlg.z1),
-            );
-            match self.op_cut(rect, dlg.mode, dlg.chunk, dlg.fill_height) {
-                Ok(()) => self.dlg_cut = None,
-                Err(e) => dlg.error = Some(e),
+        ui.add_space(4.0);
+        ui.separator();
+        let can_apply = ops::cut_chunks_size(ow, oh, &dlg.sel, dlg.mode).is_ok();
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    can_apply,
+                    egui::Button::new(RichText::new("Apply").strong()),
+                )
+                .clicked()
+            {
+                apply = true;
             }
+            if ui.button("Cancel").clicked() {
+                cancel = true;
+            }
+        });
+        if cancel {
+            self.dlg_cut = None;
+            return;
         }
-        if self.dlg_cut.is_some() && dlg.error.is_some() {
+        if apply {
+            match self.op_cut_chunks(&dlg.sel, dlg.mode, dlg.fill_height) {
+                Ok(()) => self.dlg_cut = None,
+                Err(e) => {
+                    dlg.error = Some(e);
+                    self.dlg_cut = Some(dlg);
+                }
+            }
+        } else {
             self.dlg_cut = Some(dlg);
         }
     }
 
     fn ui_smooth_dialog(&mut self, ctx: &egui::Context) {
+        if self.dlg_smooth.is_none() {
+            return;
+        }
+        let closed = dialog_viewport(
+            ctx,
+            "merna_smooth_dialog",
+            "Smooth / global operations",
+            [520.0, 320.0],
+            [420.0, 240.0],
+            |ui, _ctx| self.smooth_dialog_body(ui),
+        );
+        if closed {
+            self.dlg_smooth = None;
+        }
+    }
+
+    fn smooth_dialog_body(&mut self, ui: &mut egui::Ui) {
         let Some(d) = self.dlg_smooth.as_ref() else {
             return;
         };
@@ -3324,127 +3879,136 @@ impl Editor {
             op: d.op,
             amount: d.amount,
             seed: d.seed,
-            error: None,
+            error: d.error.clone(),
         };
         let mut apply = false;
         let mut cancel = false;
-        egui::Window::new(RichText::new("Smooth / global operations").strong())
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.set_min_width(440.0);
-                ui.label(
+        ui.set_min_width(440.0);
+        ui.label(
                     RichText::new("Whole-map height operations, applied in one undo step. With layers, the operation edits the base map under the layers.")
                         .color(MUTED)
                         .small(),
                 );
-                ui.add_space(6.0);
-                egui::Grid::new("smooth_grid")
-                    .num_columns(2)
-                    .spacing([12.0, 8.0])
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("Operation").color(MUTED));
-                        egui::ComboBox::from_id_salt("smooth_op")
-                            .width(250.0)
-                            .selected_text(dlg.op.label())
-                            .show_ui(ui, |ui| {
-                                for op in [
-                                    GlobalOp::Smooth,
-                                    GlobalOp::Sharpen,
-                                    GlobalOp::Terrace,
-                                    GlobalOp::Noise,
-                                    GlobalOp::Erode,
-                                ] {
-                                    if ui
-                                        .selectable_value(&mut dlg.op, op, op.label())
-                                        .on_hover_text(op.hint())
-                                        .changed()
-                                    {
-                                        dlg.amount = SmoothDialog::default_amount(op);
-                                    }
-                                }
-                            });
-                        ui.end_row();
-                        ui.label(RichText::new("Amount").color(MUTED));
-                        match dlg.op {
-                            GlobalOp::Smooth => {
-                                ui.add(
-                                    egui::Slider::new(&mut dlg.amount, 1.0..=16.0)
-                                        .integer()
-                                        .suffix(" passes"),
-                                );
+        ui.add_space(6.0);
+        egui::Grid::new("smooth_grid")
+            .num_columns(2)
+            .spacing([12.0, 8.0])
+            .show(ui, |ui| {
+                ui.label(RichText::new("Operation").color(MUTED));
+                egui::ComboBox::from_id_salt("smooth_op")
+                    .width(250.0)
+                    .selected_text(dlg.op.label())
+                    .show_ui(ui, |ui| {
+                        for op in [
+                            GlobalOp::Smooth,
+                            GlobalOp::Sharpen,
+                            GlobalOp::Terrace,
+                            GlobalOp::Noise,
+                            GlobalOp::Erode,
+                        ] {
+                            if ui
+                                .selectable_value(&mut dlg.op, op, op.label())
+                                .on_hover_text(op.hint())
+                                .changed()
+                            {
+                                dlg.amount = SmoothDialog::default_amount(op);
                             }
-                            GlobalOp::Sharpen => {
-                                ui.add(
-                                    egui::Slider::new(&mut dlg.amount, 0.0..=2.0)
-                                        .suffix(" × high-pass"),
-                                );
-                            }
-                            GlobalOp::Terrace => {
-                                ui.add(
-                                    egui::Slider::new(&mut dlg.amount, 1.0..=32.0)
-                                        .suffix(" blocks/step"),
-                                );
-                            }
-                            GlobalOp::Noise => {
-                                ui.add(
-                                    egui::Slider::new(&mut dlg.amount, 0.1..=32.0)
-                                        .logarithmic(true)
-                                        .suffix(" blocks"),
-                                );
-                            }
-                            GlobalOp::Erode => {
-                                ui.add(
-                                    egui::Slider::new(&mut dlg.amount, -16.0..=16.0)
-                                        .suffix(" blocks"),
-                                );
-                            }
-                        }
-                        ui.end_row();
-                        if dlg.op == GlobalOp::Noise {
-                            ui.label(RichText::new("Seed").color(MUTED));
-                            ui.add(egui::DragValue::new(&mut dlg.seed).speed(1));
-                            ui.end_row();
                         }
                     });
-                ui.add_space(4.0);
-                ui.label(RichText::new(dlg.op.hint()).color(MUTED).small());
-                if let Some(err) = &dlg.error {
-                    ui.label(RichText::new(err).color(RED).small());
+                ui.end_row();
+                ui.label(RichText::new("Amount").color(MUTED));
+                match dlg.op {
+                    GlobalOp::Smooth => {
+                        ui.add(
+                            egui::Slider::new(&mut dlg.amount, 1.0..=16.0)
+                                .integer()
+                                .suffix(" passes"),
+                        );
+                    }
+                    GlobalOp::Sharpen => {
+                        ui.add(
+                            egui::Slider::new(&mut dlg.amount, 0.0..=2.0).suffix(" × high-pass"),
+                        );
+                    }
+                    GlobalOp::Terrace => {
+                        ui.add(
+                            egui::Slider::new(&mut dlg.amount, 1.0..=32.0).suffix(" blocks/step"),
+                        );
+                    }
+                    GlobalOp::Noise => {
+                        ui.add(
+                            egui::Slider::new(&mut dlg.amount, 0.1..=32.0)
+                                .logarithmic(true)
+                                .suffix(" blocks"),
+                        );
+                    }
+                    GlobalOp::Erode => {
+                        ui.add(egui::Slider::new(&mut dlg.amount, -16.0..=16.0).suffix(" blocks"));
+                    }
                 }
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    let ok = dlg.amount.is_finite()
-                        && dlg.amount != 0.0
-                        && !(dlg.op == GlobalOp::Smooth && dlg.amount < 1.0);
-                    if ui
-                        .add_enabled(ok, egui::Button::new(RichText::new("Apply").strong()))
-                        .clicked()
-                    {
-                        apply = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        cancel = true;
-                    }
-                });
-                if cancel {
-                    self.dlg_smooth = None;
+                ui.end_row();
+                if dlg.op == GlobalOp::Noise {
+                    ui.label(RichText::new("Seed").color(MUTED));
+                    ui.add(egui::DragValue::new(&mut dlg.seed).speed(1));
+                    ui.end_row();
                 }
             });
+        ui.add_space(4.0);
+        ui.label(RichText::new(dlg.op.hint()).color(MUTED).small());
+        if let Some(err) = &dlg.error {
+            ui.label(RichText::new(err).color(RED).small());
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let ok = dlg.amount.is_finite()
+                && dlg.amount != 0.0
+                && !(dlg.op == GlobalOp::Smooth && dlg.amount < 1.0);
+            if ui
+                .add_enabled(ok, egui::Button::new(RichText::new("Apply").strong()))
+                .clicked()
+            {
+                apply = true;
+            }
+            if ui.button("Cancel").clicked() {
+                cancel = true;
+            }
+        });
+        if cancel {
+            self.dlg_smooth = None;
+            return;
+        }
         if apply {
             let (op, amount, seed) = (dlg.op, dlg.amount, dlg.seed);
             match self.op_global(op, amount, seed) {
                 Ok(()) => self.dlg_smooth = None,
-                Err(e) => dlg.error = Some(e),
+                Err(e) => {
+                    dlg.error = Some(e);
+                    self.dlg_smooth = Some(dlg);
+                }
             }
-        }
-        if self.dlg_smooth.is_some() && dlg.error.is_some() {
+        } else {
             self.dlg_smooth = Some(dlg);
         }
     }
 
     fn ui_scale_dialog(&mut self, ctx: &egui::Context) {
+        if self.dlg_scale.is_none() {
+            return;
+        }
+        let closed = dialog_viewport(
+            ctx,
+            "merna_scale_dialog",
+            "Resample map",
+            [500.0, 360.0],
+            [420.0, 260.0],
+            |ui, _ctx| self.scale_dialog_body(ui),
+        );
+        if closed {
+            self.dlg_scale = None;
+        }
+    }
+
+    fn scale_dialog_body(&mut self, ui: &mut egui::Ui) {
         let Some(d) = self.dlg_scale.as_ref() else {
             return;
         };
@@ -3452,116 +4016,113 @@ impl Editor {
         let mut dlg = ScaleDialog {
             width: d.width,
             height: d.height,
-            error: None,
+            error: d.error.clone(),
         };
         let mut apply = false;
         let mut cancel = false;
-        egui::Window::new(RichText::new("Resample map").strong())
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.set_min_width(420.0);
-                ui.label(
+        ui.set_min_width(420.0);
+        ui.label(
                     RichText::new(format!(
                         "Current size: {ow} × {oh} blocks. Resampling keeps the whole map but changes its resolution: heights are blended (bilinear), materials, biomes and water use the nearest block. Layers are baked into the result because layer paint cannot be resampled.",
                     ))
                     .color(MUTED)
                     .small(),
                 );
-                ui.add_space(6.0);
-                egui::Grid::new("scale_grid")
-                    .num_columns(2)
-                    .spacing([12.0, 8.0])
-                    .show(ui, |ui| {
-                        ui.label(RichText::new("Width").color(MUTED));
-                        ui.add(
-                            egui::DragValue::new(&mut dlg.width)
-                                .range(1..=ops::MAX_SIDE)
-                                .speed(8)
-                                .suffix(" blocks"),
-                        );
-                        ui.end_row();
-                        ui.label(RichText::new("Height").color(MUTED));
-                        ui.add(
-                            egui::DragValue::new(&mut dlg.height)
-                                .range(1..=ops::MAX_SIDE)
-                                .speed(8)
-                                .suffix(" blocks"),
-                        );
-                        ui.end_row();
-                        ui.label(RichText::new("Quick scale").color(MUTED));
-                        ui.horizontal(|ui| {
-                            for factor in [2.0f64, 4.0] {
-                                let label = format!("×{}", factor as u32);
-                                if ui.button(label).clicked() {
-                                    dlg.width = ((ow as f64 * factor).round() as u32)
-                                        .clamp(1, ops::MAX_SIDE);
-                                    dlg.height = ((oh as f64 * factor).round() as u32)
-                                        .clamp(1, ops::MAX_SIDE);
-                                }
-                            }
-                            if ui
-                                .button("÷2")
-                                .on_hover_text("Halve the map (downscale by 2)")
-                                .clicked()
-                            {
-                                dlg.width = (ow / 2).max(1);
-                                dlg.height = (oh / 2).max(1);
-                            }
-                        });
-                        ui.end_row();
-                    });
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(format!(
-                        "New size: {} × {} blocks. Memory: about {:.0} MB.{}",
-                        dlg.width,
-                        dlg.height,
-                        dlg.width as f64 * dlg.height as f64 * 10.0 / 1_048_576.0,
-                        if !self.layers.is_empty() {
-                            " Layers will be baked."
-                        } else {
-                            ""
-                        }
-                    ))
-                    .small()
-                    .color(MUTED),
+        ui.add_space(6.0);
+        egui::Grid::new("scale_grid")
+            .num_columns(2)
+            .spacing([12.0, 8.0])
+            .show(ui, |ui| {
+                ui.label(RichText::new("Width").color(MUTED));
+                ui.add(
+                    egui::DragValue::new(&mut dlg.width)
+                        .range(1..=ops::MAX_SIDE)
+                        .speed(8)
+                        .suffix(" blocks"),
                 );
-                if let Some(err) = ops::validate_size(dlg.width, dlg.height).err() {
-                    ui.label(RichText::new(err).color(RED).small());
-                }
-                if let Some(err) = &dlg.error {
-                    ui.label(RichText::new(err).color(RED).small());
-                }
-                ui.add_space(4.0);
+                ui.end_row();
+                ui.label(RichText::new("Height").color(MUTED));
+                ui.add(
+                    egui::DragValue::new(&mut dlg.height)
+                        .range(1..=ops::MAX_SIDE)
+                        .speed(8)
+                        .suffix(" blocks"),
+                );
+                ui.end_row();
+                ui.label(RichText::new("Quick scale").color(MUTED));
                 ui.horizontal(|ui| {
-                    let same = dlg.width == ow && dlg.height == oh;
-                    let valid = ops::validate_size(dlg.width, dlg.height).is_ok();
+                    for factor in [2.0f64, 4.0] {
+                        let label = format!("×{}", factor as u32);
+                        if ui.button(label).clicked() {
+                            dlg.width =
+                                ((ow as f64 * factor).round() as u32).clamp(1, ops::MAX_SIDE);
+                            dlg.height =
+                                ((oh as f64 * factor).round() as u32).clamp(1, ops::MAX_SIDE);
+                        }
+                    }
                     if ui
-                        .add_enabled(
-                            valid && !same,
-                            egui::Button::new(RichText::new("Apply resample").strong()),
-                        )
+                        .button("÷2")
+                        .on_hover_text("Halve the map (downscale by 2)")
                         .clicked()
                     {
-                        apply = true;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        cancel = true;
+                        dlg.width = (ow / 2).max(1);
+                        dlg.height = (oh / 2).max(1);
                     }
                 });
-                if cancel {
-                    self.dlg_scale = None;
-                }
+                ui.end_row();
             });
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(format!(
+                "New size: {} × {} blocks. Memory: about {:.0} MB.{}",
+                dlg.width,
+                dlg.height,
+                dlg.width as f64 * dlg.height as f64 * 10.0 / 1_048_576.0,
+                if !self.layers.is_empty() {
+                    " Layers will be baked."
+                } else {
+                    ""
+                }
+            ))
+            .small()
+            .color(MUTED),
+        );
+        if let Some(err) = ops::validate_size(dlg.width, dlg.height).err() {
+            ui.label(RichText::new(err).color(RED).small());
+        }
+        if let Some(err) = &dlg.error {
+            ui.label(RichText::new(err).color(RED).small());
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let same = dlg.width == ow && dlg.height == oh;
+            let valid = ops::validate_size(dlg.width, dlg.height).is_ok();
+            if ui
+                .add_enabled(
+                    valid && !same,
+                    egui::Button::new(RichText::new("Apply resample").strong()),
+                )
+                .clicked()
+            {
+                apply = true;
+            }
+            if ui.button("Cancel").clicked() {
+                cancel = true;
+            }
+        });
+        if cancel {
+            self.dlg_scale = None;
+            return;
+        }
         if apply {
             match self.op_scale(dlg.width, dlg.height) {
                 Ok(()) => self.dlg_scale = None,
-                Err(e) => dlg.error = Some(e),
+                Err(e) => {
+                    dlg.error = Some(e);
+                    self.dlg_scale = Some(dlg);
+                }
             }
-        }
-        if self.dlg_scale.is_some() && dlg.error.is_some() {
+        } else {
             self.dlg_scale = Some(dlg);
         }
     }
@@ -3687,17 +4248,17 @@ impl Editor {
         if !self.show_layers {
             return;
         }
-        let mut open = self.show_layers;
         let mut pending: Option<LayerPanelAct> = None;
         let mut opacity_now: Option<(usize, f32, bool)> = None;
         let mut rename: Option<(usize, String)> = None;
-        egui::Window::new(RichText::new("Layers").strong())
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .default_width(380.0)
-            .default_pos([330.0, 96.0])
-            .show(ctx, |ui| {
+        let closed = dialog_viewport(
+            ctx,
+            "merna_layers_panel",
+            "Layers",
+            [400.0, 560.0],
+            [320.0, 260.0],
+            |ui, _ctx| {
+                ui.set_min_width(360.0);
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .button("+ New layer")
@@ -3779,7 +4340,9 @@ impl Editor {
                                     );
                                 } else if ui
                                     .small_button("Select")
-                                    .on_hover_text("Make this the layer that brush strokes paint into")
+                                    .on_hover_text(
+                                        "Make this the layer that brush strokes paint into",
+                                    )
                                     .clicked()
                                 {
                                     row_act = Some(LayerPanelAct::Activate(i));
@@ -3844,10 +4407,18 @@ impl Editor {
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui.button("Undo").on_hover_text("Undo the last layer edit").clicked() {
+                    if ui
+                        .button("Undo")
+                        .on_hover_text("Undo the last layer edit")
+                        .clicked()
+                    {
                         pending = Some(LayerPanelAct::Undo);
                     }
-                    if ui.button("Redo").on_hover_text("Redo the last undone layer edit").clicked() {
+                    if ui
+                        .button("Redo")
+                        .on_hover_text("Redo the last undone layer edit")
+                        .clicked()
+                    {
                         pending = Some(LayerPanelAct::Redo);
                     }
                 });
@@ -3868,8 +4439,11 @@ impl Editor {
                 if let Some(v) = rename_edit {
                     rename = Some(v);
                 }
-            });
-        self.show_layers = open;
+            },
+        );
+        if closed {
+            self.show_layers = false;
+        }
         if let Some((i, v, done)) = opacity_now {
             self.layer_act(LayerPanelAct::SetOpacity(i, v, done));
         } else if let Some((i, name)) = rename {
@@ -7640,6 +8214,126 @@ mod tests {
     }
 
     #[test]
+    fn op_cut_chunks_is_one_undo_step_and_carries_layers() {
+        let mut ed = editor(Tool::Material);
+        ed.layer_act(LayerPanelAct::Add);
+        // Paint in chunk (3,1) and chunk (1,1) on a 64 x 64 map (4 x 4 chunks).
+        ed.layers.layers[0].materials.insert(30 * 64 + 48, 2);
+        ed.layers.layers[0].materials.insert(30 * 64 + 20, 3);
+        ed.refresh_layers();
+        let paints = |ed: &Editor, k: u32| ed.layers.layers[0].materials.contains_key(&k);
+
+        // Fill hole on a free-shape selection: chunks (3,1) and (0,0).
+        let mut sel = ops::ChunkSel::for_map(64, 64);
+        sel.set(3, 1, true);
+        sel.set(0, 0, true);
+        let undos = ed.undo.len();
+        ed.op_cut_chunks(&sel, ops::CutMode::FillHole, 55).unwrap();
+        assert_eq!(ed.undo.len(), undos + 1, "cut must be a single undo step");
+        assert_eq!((ed.world.width, ed.world.height), (64, 64));
+        assert_eq!(ed.base_world().heights[30 * 64 + 48], 55.0);
+        assert_eq!(ed.base_world().heights[30 * 64 + 20], 70.0);
+        assert!(
+            !paints(&ed, 30 * 64 + 48),
+            "paint in a removed chunk is gone"
+        );
+        assert!(paints(&ed, 30 * 64 + 20), "paint outside the cut stays");
+        assert!(ed.undo());
+        assert_eq!(ed.base_world().heights[30 * 64 + 48], 70.0);
+        assert!(paints(&ed, 30 * 64 + 48));
+
+        // Close gap on a chunk band (x 16..32, full height): the map gets 16 blocks narrower
+        // and the paint at x=48 slides left to x=32.
+        let mut band = ops::ChunkSel::for_map(64, 64);
+        band.set_chunk_rect(1, 0, 2, 4);
+        ed.op_cut_chunks(&band, ops::CutMode::CloseGap, 70).unwrap();
+        assert_eq!((ed.world.width, ed.world.height), (48, 64));
+        assert!(paints(&ed, 30 * 48 + 32), "paint should slide 16 left");
+        assert_eq!(ed.world.mat[30 * 48 + 32], 2);
+        assert!(ed.undo());
+        assert_eq!((ed.world.width, ed.world.height), (64, 64));
+        assert!(paints(&ed, 30 * 64 + 48));
+        assert_eq!(ed.world.mat[30 * 64 + 48], 2);
+
+        // Non-rectangular Close gap is refused without leaving an undo step behind.
+        let mut free = ops::ChunkSel::for_map(64, 64);
+        free.set(0, 0, true);
+        free.set(1, 0, true);
+        free.set(0, 1, true);
+        let undos = ed.undo.len();
+        assert!(ed.op_cut_chunks(&free, ops::CutMode::CloseGap, 70).is_err());
+        assert_eq!(ed.undo.len(), undos);
+        // Inverting a single-chunk selection selects the other 15 chunks (still not a rectangle).
+        free.clear();
+        free.set(1, 1, true);
+        free.invert();
+        assert_eq!(free.count(), 15);
+        assert!(free.as_rect().is_none());
+    }
+
+    #[test]
+    fn op_cut_and_resize_cuts_first_then_resizes_as_one_undo_step() {
+        let mut ed = editor(Tool::Material);
+        ed.layer_act(LayerPanelAct::Add);
+        ed.layers.layers[0].materials.insert(5 * 64 + 5, 2); // chunk (0,0) - cut
+        ed.layers.layers[0].materials.insert(20 * 64 + 20, 3); // chunk (1,1) - kept
+        ed.refresh_layers();
+        let paints = |ed: &Editor, k: u32| ed.layers.layers[0].materials.contains_key(&k);
+
+        let mut sel = ops::ChunkSel::for_map(64, 64);
+        sel.set(0, 0, true);
+        let spec = ResizeSpec {
+            width: 32,
+            height: 32,
+            offset_x: 0,
+            offset_z: 0,
+            fill: FillMode::Clamp,
+            fill_height: 70,
+            fill_material: 0,
+            fill_biome: 0,
+        };
+        let undos = ed.undo.len();
+        ed.op_cut_and_resize(&sel, ops::CutMode::FillHole, 55, &spec)
+            .unwrap();
+        assert_eq!(ed.undo.len(), undos + 1, "cut + resize is one undo step");
+        assert_eq!((ed.world.width, ed.world.height), (32, 32));
+        // Chunk (0,0) was flattened to 55 before the resize kept the top-left 32 x 32.
+        assert_eq!(ed.base_world().heights[5 * 32 + 5], 55.0);
+        assert_eq!(ed.base_world().heights[20 * 32 + 20], 70.0);
+        assert!(!paints(&ed, 5 * 32 + 5), "paint in the cut chunk is gone");
+        assert!(paints(&ed, 20 * 32 + 20), "paint in the kept area stays");
+
+        // One undo restores both the cut and the resize (size, height and layer paint).
+        assert!(ed.undo());
+        assert_eq!((ed.world.width, ed.world.height), (64, 64));
+        assert_eq!(ed.base_world().heights[5 * 64 + 5], 70.0);
+        assert!(paints(&ed, 5 * 64 + 5));
+        assert!(paints(&ed, 20 * 64 + 20));
+
+        // With an empty selection the op is a plain resize.
+        let empty = ops::ChunkSel::for_map(64, 64);
+        let spec48 = ResizeSpec {
+            width: 48,
+            height: 48,
+            ..spec.clone()
+        };
+        ed.op_cut_and_resize(&empty, ops::CutMode::FillHole, 55, &spec48)
+            .unwrap();
+        assert_eq!((ed.world.width, ed.world.height), (48, 48));
+        assert_eq!(ed.base_world().heights[5 * 48 + 5], 70.0);
+        assert!(paints(&ed, 5 * 48 + 5));
+
+        // Cutting every chunk is refused before any undo snapshot is taken.
+        let mut all = ops::ChunkSel::for_map(48, 48);
+        all.select_all();
+        let undos = ed.undo.len();
+        assert!(ed
+            .op_cut_and_resize(&all, ops::CutMode::FillHole, 55, &spec48)
+            .is_err());
+        assert_eq!(ed.undo.len(), undos);
+    }
+
+    #[test]
     fn op_global_edits_the_base_under_layers_and_undoes() {
         let mut ed = editor(Tool::Height);
         // Build a spike in the base map.
@@ -7655,6 +8349,98 @@ mod tests {
         assert_ne!(before, ed.world.heights);
         assert!(ed.undo());
         assert_eq!(ed.world.heights, before);
+    }
+
+    fn river_deltas_for_test(water: f32, mat: u8) -> merna_build::rivers::RiverDeltas {
+        use merna_build::rivers::{RiverDeltas, RiverStats};
+        let mut d = RiverDeltas::default();
+        // A 10-cell channel on row 5: cells 10..15 carry water, 15..20 are a dry bed.
+        for x in 10..20u32 {
+            let i = 5 * 64 + x;
+            d.heights.push((i, 60.0));
+            d.water.push((i, if x < 15 { water } else { f32::NAN }));
+            d.mat.push((i, mat));
+            d.biome.push((i, 3));
+        }
+        d.stats = RiverStats {
+            water_cells: 5,
+            stream_bed_cells: 5,
+            ..Default::default()
+        };
+        d
+    }
+
+    #[test]
+    fn op_river_apply_is_one_undo_step_per_dialog_session() {
+        let mut ed = editor(Tool::Height);
+        ed.dlg_river = Some(crate::river::RiverDialog::new(
+            &egui::Context::default(),
+            &ed.saved_dir,
+        ));
+        let before = (
+            ed.world.heights.clone(),
+            ed.world.water.clone(),
+            ed.world.mat.clone(),
+            ed.world.biome.clone(),
+        );
+        ed.op_river_apply(&river_deltas_for_test(61.0, 2));
+        assert_eq!(ed.world.heights[5 * 64 + 10], 60.0);
+        assert_eq!(ed.world.water[5 * 64 + 10], 61.0);
+        // Dry stream bed cells are not water: their water level sits at the new ground.
+        assert_eq!(ed.world.water[5 * 64 + 16], 60.0);
+        assert_eq!(ed.world.mat[5 * 64 + 10], 2);
+        assert_eq!(ed.world.biome[5 * 64 + 10], 3);
+        assert_eq!(ed.undo.len(), 1);
+        // A second Apply in the same dialog session rewrites the same cells instead of
+        // stacking on top, and does not push another undo step.
+        ed.op_river_apply(&river_deltas_for_test(62.0, 4));
+        assert_eq!(ed.world.water[5 * 64 + 10], 62.0);
+        assert_eq!(ed.world.mat[5 * 64 + 10], 4);
+        assert_eq!(ed.undo.len(), 1);
+        // The single undo step restores the map as it was before the first Apply.
+        assert!(ed.undo());
+        assert_eq!(ed.world.heights, before.0);
+        assert_eq!(ed.world.water, before.1);
+        assert_eq!(ed.world.mat, before.2);
+        assert_eq!(ed.world.biome, before.3);
+    }
+
+    #[test]
+    fn op_river_apply_edits_the_base_under_layers() {
+        let mut ed = editor(Tool::Height);
+        ed.dlg_river = Some(crate::river::RiverDialog::new(
+            &egui::Context::default(),
+            &ed.saved_dir,
+        ));
+        ed.layer_act(LayerPanelAct::Add);
+        assert!(ed.base.is_some());
+        let base_row_before: Vec<f32> = (10..20)
+            .map(|x| ed.base.as_ref().unwrap().heights[5 * 64 + x])
+            .collect();
+        let rev = ed.layer_rev;
+        ed.op_river_apply(&river_deltas_for_test(61.0, 2));
+        let base = ed.base.as_ref().unwrap();
+        for x in 10..20usize {
+            assert_eq!(base.heights[5 * 64 + x], 60.0);
+            assert_eq!(base.mat[5 * 64 + x], 2);
+        }
+        assert_ne!(
+            (10..20)
+                .map(|x| base.heights[5 * 64 + x])
+                .collect::<Vec<f32>>(),
+            base_row_before
+        );
+        // The composite was refreshed and the views were told to redraw.
+        assert!(rev != ed.layer_rev);
+        assert_eq!(ed.world.heights[5 * 64 + 10], 60.0);
+        assert!(ed.undo());
+        assert_eq!(ed.layers.len(), 1);
+        assert_eq!(
+            (10..20)
+                .map(|x| ed.base.as_ref().unwrap().heights[5 * 64 + x])
+                .collect::<Vec<f32>>(),
+            base_row_before
+        );
     }
 
     #[test]

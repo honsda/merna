@@ -81,8 +81,9 @@ use forward slashes.
 .\target\release\merna-gui.exe
 ```
 
-`merna` with no arguments (or `merna gui`) opens the same window. Pass `--maps DIR --out DIR` to
-open a scene with the output prefilled.
+`merna gui` (or `merna-gui` directly) opens the same window. Pass `--maps DIR --out DIR` to
+open a scene with the output prefilled. In a terminal, `merna` with no arguments prints the
+command list — the desktop app always opens explicitly via `merna gui`.
 
 **From data (GeoTIFF, GeoJSON, Shapefile to world)**
 
@@ -125,9 +126,10 @@ each one has `--help`.
   (oak, birch, spruce, mixed or imported models) and stamped structures on a zoomable 2D map with a
   live 3D orbit view.
 - Brushes, an eraser, undo/redo, and a pixel-aligned 2D viewport that stays crisp when zoomed in.
-- Global operations on a top bar: resize the canvas, cut/crop by rectangle or chunk, smooth,
-  sharpen, terrace, noise, erode, resample, and non-destructive layers (hide, opacity, reorder,
-  merge) like an image editor's layer stack.
+- Global operations on a top bar: resize the canvas, cut/crop on a per-chunk grid (click or drag
+  to select, invert, close the gap, fill flat or crop), smooth, sharpen, terrace, noise, erode,
+  resample, and non-destructive layers (hide, opacity, reorder, merge) like an image editor's layer
+  stack.
 - Imported models: `.schem`, `.nbt`, `.schematic` and `.litematic` files painted as trees, stamped
   as structures, or wired into biomes as baked features (patches, models, trees).
 
@@ -168,6 +170,18 @@ each one has `--help`.
   valley sides and canyon walls instead of leaving a vertical cut. The exporter schedules a water
   fluid tick on the surface block of every water column, so all generated water starts flowing as
   soon as its chunk is loaded.
+- **River conversion…** (top bar, **Global ops**) turns real hydrology data — or the terrain itself —
+  into rivers, streams and lakes across the whole map, with a live whole-map preview and one undo
+  step per dialog session. A **Dataset used** dropdown picks the profile: NHDPlus HR, HydroSHEDS /
+  HydroRIVERS, OpenStreetMap, MERIT Hydro / Basins, DEM only (derive), Custom, or Auto-detect, which
+  inspects the loaded files and fills in that profile's field mappings and defaults. Every field
+  mapping (flowlines, discharge and its unit ×cfs / m³/s / upstream km², order, filters, stream
+  attribute filter, width, lakes and flooded areas) and every setting stays editable, and settings
+  that need data the current dataset does not have are greyed out with a reason instead of hidden.
+  The georeference is prefilled from the scene's `meta.json` / `meta.js`; presets (Mountain streams,
+  Canyon, Lowland, Dry washes) change only the channel shape and classification; the configuration
+  is saved as `rivers.json` next to the scene. Preview and Apply share the same engine as
+  `merna build` (see `docs/scene-building.md`).
 - `examples/synthetic` is a complete self-contained example (generated DEM, three river reaches and
   a lake; the main stem is water, the two small tributaries become head-sourced streams).
 
@@ -231,11 +245,15 @@ World or Biome editor) and the logo or **>>** brings it back:
   is off by default, so an untouched scene still exports exactly the same bytes as before.
   A **top bar** above the viewport collects the global operations: **Resize…** (grow or shrink the
   canvas, with the old map placed at an offset and the new area stretched, tiled or filled with a
-  chosen height, material and biome), **Cut / Crop…** (remove a rectangle or whole 16 × 16 chunks —
-  close the gap, fill it flat, or crop the map down to the selection), **Smooth…** and the
-  **Global ops** menu (smooth, sharpen, terrace, noise, erode, and **Resample map…** to scale the
-  whole map up or down — bilinear heights, nearest materials), and the **Layers** toggle with a
-  **Layer actions** menu. Every operation is a single undo step and moves painted layers along.
+  chosen height, material and biome, plus an optional per-chunk cut applied before the resize),
+  **Cut / Crop…** (pick whole 16 × 16 chunks on a grid — click or drag to select, with Select all,
+  Clear and Invert selection — then close the gap, fill the selected chunks flat, or crop the map
+  down to their bounding box; unselected chunks inside a crop box are flattened), **Smooth…** and
+  **Global ops** menu (resize, cut/crop on a chunk grid, smooth, sharpen, terrace, noise, erode,
+  **River conversion…** and **Resample map…** to scale the whole map up or down — bilinear
+  heights, nearest materials), and
+  the **Layers** toggle with a **Layer actions** menu. Every operation is a single undo step and
+  moves painted layers along.
   **Layers** work like an image editor's: brush strokes for height, water, material and biome go
   into the active layer instead of the map, layers composite live in both viewports, and each can
   be renamed, hidden, faded with an opacity slider, reordered, duplicated, cleared, merged down or
@@ -501,12 +519,12 @@ are JSON `{"error": "..."}` with 400 (bad options) or 404 (unknown job).
 
 ```powershell
 merna-gui                                             # open the editor
-merna                                                 # no arguments: opens the GUI (help if not installed)
 merna-gui --maps C:\path\to\scene --out C:\path\to\world   # open a scene with the output prefilled
+merna gui [--maps DIR] [--out DIR]                    # same, launched from the CLI
 ```
 
-`merna gui` (and the bare `merna` launcher) returns immediately and detaches the window, so it never
-hangs a script or a terminal. The **Biome editor** entry in the side menu works without loading a
+`merna` with no arguments prints the CLI command list; it never opens the GUI by itself. `merna gui`
+returns immediately and detaches the window, so it never hangs a script or a terminal. The **Biome editor** entry in the side menu works without loading a
 world. See [Feature previews](#feature-previews) for the editor tour.
 
 ### Minecraft versions and saves

@@ -12,12 +12,14 @@
 
 mod biomepreview;
 mod brush;
+mod chunkgrid;
 mod editor;
 mod features3d;
 mod icons;
 mod modelview;
 mod ops;
 mod pixel;
+mod river;
 mod scene;
 mod textures;
 mod view3d;

@@ -412,6 +412,14 @@ pub struct VectorDesc {
     /// Set to `0` to keep every channel filled with water.
     #[serde(default = "default_stream_q_max")]
     pub stream_q_max: f64,
+    /// Attribute expression marking a channel as a small stream, for datasets
+    /// without discharge (e.g. OpenStreetMap `waterway IN ('stream', 'brook')`).
+    #[serde(default)]
+    pub stream_filter: Option<String>,
+    /// Numeric field holding the channel width in metres (e.g. OSM `width`);
+    /// overrides the hydraulic/fixed width when present and positive.
+    #[serde(default)]
+    pub width_field: Option<String>,
     /// Rasterise every touched cell (`all_touched`), default false.
     #[serde(default)]
     pub all_touched: bool,
