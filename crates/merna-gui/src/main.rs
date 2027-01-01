@@ -10,11 +10,24 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+// Ask the NVIDIA Optimus and AMD PowerXpress drivers to run the window on the discrete GPU
+// instead of the integrated one (the drivers look for these exported symbols). The 2D preview
+// still checks `GL_RENDERER` and only uses the GPU compute path on a discrete, GL 4.3+ device.
+#[cfg(target_os = "windows")]
+#[no_mangle]
+#[used]
+pub static NvOptimusEnablement: u32 = 1;
+#[cfg(target_os = "windows")]
+#[no_mangle]
+#[used]
+pub static AmdPowerXpressRequestHighPerformance: u32 = 1;
+
 mod biomepreview;
 mod brush;
 mod chunkgrid;
 mod editor;
 mod features3d;
+mod gpu;
 mod icons;
 mod modelview;
 mod ops;
@@ -1175,7 +1188,7 @@ impl MernaApp {
 }
 
 impl eframe::App for MernaApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let mode_before = self.mode;
         self.poll_scene(ctx);
         self.poll_job();
@@ -1383,7 +1396,7 @@ impl eframe::App for MernaApp {
                     .frame(egui::Frame::default().inner_margin(egui::Margin::same(8)))
                     .show(ctx, |ui| {
                         if self.editor.is_some() {
-                            self.ui_viewport(ui, ctx);
+                            self.ui_viewport(ui, ctx, frame);
                         } else {
                             self.ui_welcome(ui, ctx);
                         }

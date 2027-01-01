@@ -85,6 +85,12 @@ use forward slashes.
 open a scene with the output prefilled. In a terminal, `merna` with no arguments prints the
 command list — the desktop app always opens explicitly via `merna gui`.
 
+The 2D map preview is shaded by a compute shader when the window runs on a discrete GPU with
+OpenGL 4.3+ (the editor requests the high-performance GPU on hybrid laptops and shows
+`2D preview: GPU (…)` at the bottom of the side panel). Integrated GPUs, older drivers and
+software renderers keep the CPU preview (`2D preview: CPU (…)`). Set `MERNA_PREVIEW=cpu` to
+force the CPU path, or `MERNA_PREVIEW=gpu` to try the GPU path on any GL 4.3+ device.
+
 **From data (GeoTIFF, GeoJSON, Shapefile to world)**
 
 ```powershell

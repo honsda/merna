@@ -1817,6 +1817,7 @@ dependencies = [
  "clap",
  "eframe",
  "egui",
+ "glow",
  "merna-build",
  "merna-core",
  "png 0.17.16",

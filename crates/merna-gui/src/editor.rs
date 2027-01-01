@@ -174,7 +174,12 @@ pub struct Editor {
     /// Last folder imported from in the Structures tab (remembered for the next import).
     structure_dir: Option<PathBuf>,
 
+    /// CPU-rendered preview texture (used unless the GPU compute path is active).
     preview_tex: Option<egui::TextureHandle>,
+    /// GPU-rendered preview currently drawn instead of `preview_tex`.
+    preview_gpu: Option<crate::gpu::PreviewTex>,
+    /// GPU preview accelerator state: probed on the first frame, then kept On or Off.
+    gpu: crate::gpu::Gpu,
     preview_dims: (usize, usize),
     preview_dirty: bool,
     last_render: Option<Instant>,
@@ -437,6 +442,8 @@ impl Editor {
             structure_offset: 0,
             structure_dir: None,
             preview_tex: None,
+            preview_gpu: None,
+            gpu: crate::gpu::Gpu::Pending,
             preview_dims: (0, 0),
             preview_dirty: true,
             last_render: None,
@@ -597,10 +604,16 @@ impl Editor {
     /// mark it for re-render, so a hidden tab never keeps a full-size texture alive.
     pub fn release_preview(&mut self) {
         self.preview_tex = None;
+        self.preview_gpu = None;
         self.preview_dims = (0, 0);
         self.preview_dirty = true;
         self.preview_key = None;
         self.preview_rect = (0, 0, 0, 0);
+    }
+
+    /// One-line status of the 2D preview renderer (GPU compute shader or CPU).
+    pub fn gpu_label(&self) -> String {
+        self.gpu.label()
     }
 
     // -- resource pack -------------------------------------------------------
@@ -1933,7 +1946,11 @@ const PREVIEW_MAX_SIDE: usize = 2048;
 /// progress the world changes many times a second, so content-only refreshes are throttled to
 /// ~30 fps; panning and zooming refresh immediately. Blocks outside the visible rectangle are
 /// never sampled or uploaded.
-fn sync_preview(ed: &mut Editor, ctx: &egui::Context, rect: egui::Rect) {
+///
+/// On a discrete GPU with OpenGL 4.3+ the preview is shaded by a compute shader into a GPU
+/// texture (`gpu.rs`); otherwise (iGPU, old driver, shader failure) the CPU path below renders
+/// the visible region and uploads it with the egui texture.
+fn sync_preview(ed: &mut Editor, ctx: &egui::Context, rect: egui::Rect, frame: &mut eframe::Frame) {
     let w = ed.world.width.max(1);
     let h = ed.world.height.max(1);
     let zoom = ed.zoom.max(1e-4);
@@ -1977,6 +1994,45 @@ fn sync_preview(ed: &mut Editor, ctx: &egui::Context, rect: egui::Rect) {
             return;
         }
     }
+    let content_changed = ed.preview_dirty;
+
+    // --- GPU path: compute shader on a discrete GPU, texture stays on the GPU ------------------
+    if !matches!(ed.gpu, crate::gpu::Gpu::Off(_)) {
+        if matches!(ed.gpu, crate::gpu::Gpu::Pending) {
+            ed.gpu = match frame.gl().cloned() {
+                Some(gl) => {
+                    let mut register =
+                        |tex: eframe::glow::Texture| frame.register_native_glow_texture(tex);
+                    match crate::gpu::GpuPreview::new(gl, &mut register) {
+                        Ok(g) => crate::gpu::Gpu::On(g),
+                        Err(why) => crate::gpu::Gpu::Off(why),
+                    }
+                }
+                None => crate::gpu::Gpu::Off("no OpenGL context".into()),
+            };
+        }
+        if let crate::gpu::Gpu::On(g) = &mut ed.gpu {
+            match g.render(&ed.world, x0, z0, x1, z1, stride as u32, content_changed) {
+                Ok(pt) => {
+                    ed.preview_gpu = Some(pt);
+                    ed.preview_tex = None;
+                    ed.preview_dims = (pt.pw, pt.ph);
+                    ed.preview_key = Some(key);
+                    ed.preview_rect = (x0, z0, x1, z1);
+                    ed.preview_dirty = false;
+                    ed.last_render = Some(Instant::now());
+                    return;
+                }
+                Err(why) => {
+                    // Drop to the CPU path for the rest of the session.
+                    ed.gpu = crate::gpu::Gpu::Off(why);
+                    ed.preview_gpu = None;
+                }
+            }
+        }
+    }
+
+    // --- CPU path ------------------------------------------------------------------------------
     let p = world::render_preview_region(&ed.world, x0, z0, x1, z1, stride as u32);
     if p.width == 0 || p.height == 0 {
         return;
@@ -1989,6 +2045,7 @@ fn sync_preview(ed: &mut Editor, ctx: &egui::Context, rect: egui::Rect) {
     } else {
         ed.preview_tex = Some(ctx.load_texture("editor_preview", img, PIXELATED));
     }
+    ed.preview_gpu = None;
     ed.preview_dims = (p.width, p.height);
     ed.preview_key = Some(key);
     ed.preview_rect = (x0, z0, x1, z1);
@@ -2370,6 +2427,18 @@ impl MernaApp {
                                 editor_tools_ui(ui, ed, &mut actions);
                             }
                             self.ui_options(ui);
+                            if let Some(ed) = self.editor.as_ref() {
+                                ui.add_space(8.0);
+                                ui.separator();
+                                ui.label(RichText::new(ed.gpu_label()).small().color(MUTED))
+                                    .on_hover_text(
+                                        "The 2D map preview is shaded by a compute shader on a \
+                                         discrete GPU (OpenGL 4.3+) when one is present; on \
+                                         integrated GPUs or older drivers it is rendered on the \
+                                         CPU. Set MERNA_PREVIEW=cpu to force the CPU path or \
+                                         MERNA_PREVIEW=gpu to try the GPU on any device.",
+                                    );
+                            }
                         }
                         ui.add_space(10.0);
                     });
@@ -2469,7 +2538,12 @@ impl MernaApp {
         });
     }
 
-    pub fn ui_viewport(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    pub fn ui_viewport(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        frame: &mut eframe::Frame,
+    ) {
         if self.editor.is_none() {
             return;
         }
@@ -2484,17 +2558,22 @@ impl MernaApp {
                 .default_width(default_w)
                 .width_range(140.0..=max_w)
                 .frame(egui::Frame::default().inner_margin(egui::Margin::ZERO))
-                .show_inside(ui, |ui| self.ui_viewport_2d(ui, ctx));
+                .show_inside(ui, |ui| self.ui_viewport_2d(ui, ctx, frame));
             if let Some(ed) = self.editor.as_mut() {
                 crate::view3d::ui_viewport(ui, ctx, ed);
             }
             return;
         }
-        self.ui_viewport_2d(ui, ctx);
+        self.ui_viewport_2d(ui, ctx, frame);
     }
 
     /// The paintable top-down map view.
-    fn ui_viewport_2d(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn ui_viewport_2d(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        frame: &mut eframe::Frame,
+    ) {
         if self.editor.is_none() {
             return;
         }
@@ -2573,7 +2652,7 @@ impl MernaApp {
         }
 
         if let Some(ed) = self.editor.as_mut() {
-            sync_preview(ed, ctx, rect);
+            sync_preview(ed, ctx, rect, frame);
         }
 
         // ---- draw ----
@@ -2584,8 +2663,20 @@ impl MernaApp {
         let br = world_to_screen(ed, rect, ed.world.width as f32, ed.world.height as f32);
         let wrect = egui::Rect::from_min_max(tl, br);
         let (px0, pz0, px1, pz1) = ed.preview_rect;
-        match &ed.preview_tex {
-            Some(tex) if px1 > px0 && pz1 > pz0 => {
+        match (&ed.preview_gpu, &ed.preview_tex) {
+            (Some(g), _) if px1 > px0 && pz1 > pz0 => {
+                // The GPU-rendered preview covers the same visible block region.
+                let ptl = world_to_screen(ed, rect, px0 as f32, pz0 as f32);
+                let pbr = world_to_screen(ed, rect, px1 as f32, pz1 as f32);
+                let prect = egui::Rect::from_min_max(ptl, pbr);
+                painter.image(
+                    g.id,
+                    prect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), g.uv_max()),
+                    Color32::WHITE,
+                );
+            }
+            (_, Some(tex)) if px1 > px0 && pz1 > pz0 => {
                 // The texture covers only the visible block region; place it over that region so
                 // it stays registered with the map while panning or zooming.
                 let ptl = world_to_screen(ed, rect, px0 as f32, pz0 as f32);
