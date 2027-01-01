@@ -1389,6 +1389,14 @@ impl eframe::App for MernaApp {
 
         match self.mode {
             Mode::Editor => {
+                // Tool dialogs are separate OS windows, but eframe still paints them from this
+                // parent frame (immediate viewports). Draw them *before* the map previews so a
+                // window that is opening or being resized gets its paint in first and is never
+                // left waiting behind a preview re-render in the same frame.
+                self.ui_new_dialog(ctx);
+                if let Some(ed) = self.editor.as_mut() {
+                    ed.ui_global_ops(ctx);
+                }
                 if self.editor.is_some() {
                     self.ui_editor_side(ctx);
                 }
@@ -1401,22 +1409,20 @@ impl eframe::App for MernaApp {
                             self.ui_welcome(ui, ctx);
                         }
                     });
-                self.ui_new_dialog(ctx);
-                if let Some(ed) = self.editor.as_mut() {
-                    ed.ui_global_ops(ctx);
-                }
             }
             Mode::Biome => {
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::default().inner_margin(egui::Margin::same(8)))
-                    .show(ctx, |ui| {
-                        self.ui_biome_editor(ui, ctx);
-                    });
+                // Same reasoning as the editor: paint the pixel-editor window before the biome
+                // preview so it is not held up by the 3D rebuild.
                 if let Some(ed) = self.editor.as_mut() {
                     if ed.pixel.open {
                         crate::pixel::window(ctx, ed);
                     }
                 }
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::default().inner_margin(egui::Margin::same(8)))
+                    .show(ctx, |ui| {
+                        self.ui_biome_editor(ui, ctx);
+                    });
             }
             Mode::Models => {
                 egui::CentralPanel::default()
