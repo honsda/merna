@@ -10,11 +10,24 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+// Ask the NVIDIA Optimus and AMD PowerXpress drivers to run the window on the discrete GPU
+// instead of the integrated one (the drivers look for these exported symbols). The 2D preview
+// still checks `GL_RENDERER` and only uses the GPU compute path on a discrete, GL 4.3+ device.
+#[cfg(target_os = "windows")]
+#[no_mangle]
+#[used]
+pub static NvOptimusEnablement: u32 = 1;
+#[cfg(target_os = "windows")]
+#[no_mangle]
+#[used]
+pub static AmdPowerXpressRequestHighPerformance: u32 = 1;
+
 mod biomepreview;
 mod brush;
 mod chunkgrid;
 mod editor;
 mod features3d;
+mod gpu;
 mod icons;
 mod modelview;
 mod ops;
@@ -1175,7 +1188,7 @@ impl MernaApp {
 }
 
 impl eframe::App for MernaApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let mode_before = self.mode;
         self.poll_scene(ctx);
         self.poll_job();
@@ -1376,6 +1389,14 @@ impl eframe::App for MernaApp {
 
         match self.mode {
             Mode::Editor => {
+                // Tool dialogs are separate OS windows, but eframe still paints them from this
+                // parent frame (immediate viewports). Draw them *before* the map previews so a
+                // window that is opening or being resized gets its paint in first and is never
+                // left waiting behind a preview re-render in the same frame.
+                self.ui_new_dialog(ctx);
+                if let Some(ed) = self.editor.as_mut() {
+                    ed.ui_global_ops(ctx);
+                }
                 if self.editor.is_some() {
                     self.ui_editor_side(ctx);
                 }
@@ -1383,27 +1404,25 @@ impl eframe::App for MernaApp {
                     .frame(egui::Frame::default().inner_margin(egui::Margin::same(8)))
                     .show(ctx, |ui| {
                         if self.editor.is_some() {
-                            self.ui_viewport(ui, ctx);
+                            self.ui_viewport(ui, ctx, frame);
                         } else {
                             self.ui_welcome(ui, ctx);
                         }
                     });
-                self.ui_new_dialog(ctx);
-                if let Some(ed) = self.editor.as_mut() {
-                    ed.ui_global_ops(ctx);
-                }
             }
             Mode::Biome => {
-                egui::CentralPanel::default()
-                    .frame(egui::Frame::default().inner_margin(egui::Margin::same(8)))
-                    .show(ctx, |ui| {
-                        self.ui_biome_editor(ui, ctx);
-                    });
+                // Same reasoning as the editor: paint the pixel-editor window before the biome
+                // preview so it is not held up by the 3D rebuild.
                 if let Some(ed) = self.editor.as_mut() {
                     if ed.pixel.open {
                         crate::pixel::window(ctx, ed);
                     }
                 }
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::default().inner_margin(egui::Margin::same(8)))
+                    .show(ctx, |ui| {
+                        self.ui_biome_editor(ui, ctx);
+                    });
             }
             Mode::Models => {
                 egui::CentralPanel::default()

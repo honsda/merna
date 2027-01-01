@@ -174,7 +174,12 @@ pub struct Editor {
     /// Last folder imported from in the Structures tab (remembered for the next import).
     structure_dir: Option<PathBuf>,
 
+    /// CPU-rendered preview texture (used unless the GPU compute path is active).
     preview_tex: Option<egui::TextureHandle>,
+    /// GPU-rendered preview currently drawn instead of `preview_tex`.
+    preview_gpu: Option<crate::gpu::PreviewTex>,
+    /// GPU preview accelerator state: probed on the first frame, then kept On or Off.
+    gpu: crate::gpu::Gpu,
     preview_dims: (usize, usize),
     preview_dirty: bool,
     last_render: Option<Instant>,
@@ -437,6 +442,8 @@ impl Editor {
             structure_offset: 0,
             structure_dir: None,
             preview_tex: None,
+            preview_gpu: None,
+            gpu: crate::gpu::Gpu::Pending,
             preview_dims: (0, 0),
             preview_dirty: true,
             last_render: None,
@@ -597,10 +604,16 @@ impl Editor {
     /// mark it for re-render, so a hidden tab never keeps a full-size texture alive.
     pub fn release_preview(&mut self) {
         self.preview_tex = None;
+        self.preview_gpu = None;
         self.preview_dims = (0, 0);
         self.preview_dirty = true;
         self.preview_key = None;
         self.preview_rect = (0, 0, 0, 0);
+    }
+
+    /// One-line status of the 2D preview renderer (GPU compute shader or CPU).
+    pub fn gpu_label(&self) -> String {
+        self.gpu.label()
     }
 
     // -- resource pack -------------------------------------------------------
@@ -1928,12 +1941,21 @@ pub fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
 /// region; this just caps unusually large viewports, and off-screen blocks are never rendered.
 const PREVIEW_MAX_SIDE: usize = 2048;
 
+fn preview_key_of(x0: u32, z0: u32, x1: u32, z1: u32, stride: usize) -> (u32, u32, u32, u32, u32) {
+    (x0, z0, x1, z1, stride as u32)
+}
+
 /// (Re)render the 2D preview for the blocks currently visible in `rect`, unless the cached
-/// texture already matches the visible region and the world is unchanged. While a stroke is in
+/// texture already covers the visible region and the world is unchanged. While a stroke is in
 /// progress the world changes many times a second, so content-only refreshes are throttled to
-/// ~30 fps; panning and zooming refresh immediately. Blocks outside the visible rectangle are
-/// never sampled or uploaded.
-fn sync_preview(ed: &mut Editor, ctx: &egui::Context, rect: egui::Rect) {
+/// ~30 fps. The rendered region is padded around the viewport so panning, zooming and resizing
+/// reuse the cached texture until the viewport leaves it; only then is the new region rendered.
+/// Blocks outside the rendered region are never sampled or uploaded.
+///
+/// On a discrete GPU with OpenGL 4.3+ the preview is shaded by a compute shader into a GPU
+/// texture (`gpu.rs`); otherwise (iGPU, old driver, shader failure) the CPU path below renders
+/// the visible region and uploads it with the egui texture.
+fn sync_preview(ed: &mut Editor, ctx: &egui::Context, rect: egui::Rect, frame: &mut eframe::Frame) {
     let w = ed.world.width.max(1);
     let h = ed.world.height.max(1);
     let zoom = ed.zoom.max(1e-4);
@@ -1948,8 +1970,9 @@ fn sync_preview(ed: &mut Editor, ctx: &egui::Context, rect: egui::Rect) {
     }
     let (x0, x1) = (fx0 as u32, fx1 as u32);
     let (z0, z1) = (fz0 as u32, fz1 as u32);
-    let vw = (x1 - x0) as usize;
-    let vh = (z1 - z0) as usize;
+    let (vx0, vz0, vx1, vz1) = (x0, z0, x1, z1);
+    let vw = (vx1 - vx0) as usize;
+    let vh = (vz1 - vz0) as usize;
     let cap_w = (rect.width().ceil() as usize).clamp(1, PREVIEW_MAX_SIDE);
     let cap_h = (rect.height().ceil() as usize).clamp(1, PREVIEW_MAX_SIDE);
     // One texel per block once the zoom is at least 100%; further out, about one texel per screen
@@ -1963,7 +1986,31 @@ fn sync_preview(ed: &mut Editor, ctx: &egui::Context, rect: egui::Rect) {
         .max(vw.div_ceil(cap_w))
         .max(vh.div_ceil(cap_h))
         .max(1);
-    let key = (x0, z0, x1, z1, stride as u32);
+    // Render a padded region around the viewport and reuse the texture while the visible blocks
+    // stay inside it, so panning, zooming and resizing the window do not re-render (and upload)
+    // the preview on every frame; only leaving the cached region triggers a fresh render.
+    let cached_covers = ed.preview_key.is_some_and(|(cx0, cz0, cx1, cz1, cs)| {
+        cs as usize == stride && cx0 <= vx0 && cz0 <= vz0 && cx1 >= vx1 && cz1 >= vz1
+    });
+    let (x0, z0, x1, z1, key) = if cached_covers {
+        let k = ed
+            .preview_key
+            .unwrap_or(preview_key_of(vx0, vz0, vx1, vz1, stride));
+        (k.0, k.1, k.2, k.3, k)
+    } else {
+        // Keep the padded region within the preview texture cap.
+        let max_blocks = PREVIEW_MAX_SIDE * stride;
+        let pad_x =
+            ((vw as f32 * 0.25).ceil() as usize).min(max_blocks.saturating_sub(vw) / 2) as u32;
+        let pad_z =
+            ((vh as f32 * 0.25).ceil() as usize).min(max_blocks.saturating_sub(vh) / 2) as u32;
+        let rx0 = vx0.saturating_sub(pad_x);
+        let rz0 = vz0.saturating_sub(pad_z);
+        let rx1 = (vx1 + pad_x).min(w);
+        let rz1 = (vz1 + pad_z).min(h);
+        let key = preview_key_of(rx0, rz0, rx1, rz1, stride);
+        (rx0, rz0, rx1, rz1, key)
+    };
     let key_changed = ed.preview_key != Some(key);
     if !key_changed && !ed.preview_dirty {
         return;
@@ -1977,6 +2024,45 @@ fn sync_preview(ed: &mut Editor, ctx: &egui::Context, rect: egui::Rect) {
             return;
         }
     }
+    let content_changed = ed.preview_dirty;
+
+    // --- GPU path: compute shader on a discrete GPU, texture stays on the GPU ------------------
+    if !matches!(ed.gpu, crate::gpu::Gpu::Off(_)) {
+        if matches!(ed.gpu, crate::gpu::Gpu::Pending) {
+            ed.gpu = match frame.gl().cloned() {
+                Some(gl) => {
+                    let mut register =
+                        |tex: eframe::glow::Texture| frame.register_native_glow_texture(tex);
+                    match crate::gpu::GpuPreview::new(gl, &mut register) {
+                        Ok(g) => crate::gpu::Gpu::On(g),
+                        Err(why) => crate::gpu::Gpu::Off(why),
+                    }
+                }
+                None => crate::gpu::Gpu::Off("no OpenGL context".into()),
+            };
+        }
+        if let crate::gpu::Gpu::On(g) = &mut ed.gpu {
+            match g.render(&ed.world, x0, z0, x1, z1, stride as u32, content_changed) {
+                Ok(pt) => {
+                    ed.preview_gpu = Some(pt);
+                    ed.preview_tex = None;
+                    ed.preview_dims = (pt.pw, pt.ph);
+                    ed.preview_key = Some(key);
+                    ed.preview_rect = (x0, z0, x1, z1);
+                    ed.preview_dirty = false;
+                    ed.last_render = Some(Instant::now());
+                    return;
+                }
+                Err(why) => {
+                    // Drop to the CPU path for the rest of the session.
+                    ed.gpu = crate::gpu::Gpu::Off(why);
+                    ed.preview_gpu = None;
+                }
+            }
+        }
+    }
+
+    // --- CPU path ------------------------------------------------------------------------------
     let p = world::render_preview_region(&ed.world, x0, z0, x1, z1, stride as u32);
     if p.width == 0 || p.height == 0 {
         return;
@@ -1989,6 +2075,7 @@ fn sync_preview(ed: &mut Editor, ctx: &egui::Context, rect: egui::Rect) {
     } else {
         ed.preview_tex = Some(ctx.load_texture("editor_preview", img, PIXELATED));
     }
+    ed.preview_gpu = None;
     ed.preview_dims = (p.width, p.height);
     ed.preview_key = Some(key);
     ed.preview_rect = (x0, z0, x1, z1);
@@ -2370,6 +2457,18 @@ impl MernaApp {
                                 editor_tools_ui(ui, ed, &mut actions);
                             }
                             self.ui_options(ui);
+                            if let Some(ed) = self.editor.as_ref() {
+                                ui.add_space(8.0);
+                                ui.separator();
+                                ui.label(RichText::new(ed.gpu_label()).small().color(MUTED))
+                                    .on_hover_text(
+                                        "The 2D map preview is shaded by a compute shader on a \
+                                         discrete GPU (OpenGL 4.3+) when one is present; on \
+                                         integrated GPUs or older drivers it is rendered on the \
+                                         CPU. Set MERNA_PREVIEW=cpu to force the CPU path or \
+                                         MERNA_PREVIEW=gpu to try the GPU on any device.",
+                                    );
+                            }
                         }
                         ui.add_space(10.0);
                     });
@@ -2469,7 +2568,12 @@ impl MernaApp {
         });
     }
 
-    pub fn ui_viewport(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    pub fn ui_viewport(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        frame: &mut eframe::Frame,
+    ) {
         if self.editor.is_none() {
             return;
         }
@@ -2484,17 +2588,22 @@ impl MernaApp {
                 .default_width(default_w)
                 .width_range(140.0..=max_w)
                 .frame(egui::Frame::default().inner_margin(egui::Margin::ZERO))
-                .show_inside(ui, |ui| self.ui_viewport_2d(ui, ctx));
+                .show_inside(ui, |ui| self.ui_viewport_2d(ui, ctx, frame));
             if let Some(ed) = self.editor.as_mut() {
                 crate::view3d::ui_viewport(ui, ctx, ed);
             }
             return;
         }
-        self.ui_viewport_2d(ui, ctx);
+        self.ui_viewport_2d(ui, ctx, frame);
     }
 
     /// The paintable top-down map view.
-    fn ui_viewport_2d(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn ui_viewport_2d(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        frame: &mut eframe::Frame,
+    ) {
         if self.editor.is_none() {
             return;
         }
@@ -2573,7 +2682,7 @@ impl MernaApp {
         }
 
         if let Some(ed) = self.editor.as_mut() {
-            sync_preview(ed, ctx, rect);
+            sync_preview(ed, ctx, rect, frame);
         }
 
         // ---- draw ----
@@ -2584,9 +2693,22 @@ impl MernaApp {
         let br = world_to_screen(ed, rect, ed.world.width as f32, ed.world.height as f32);
         let wrect = egui::Rect::from_min_max(tl, br);
         let (px0, pz0, px1, pz1) = ed.preview_rect;
-        match &ed.preview_tex {
-            Some(tex) if px1 > px0 && pz1 > pz0 => {
-                // The texture covers only the visible block region; place it over that region so
+        match (&ed.preview_gpu, &ed.preview_tex) {
+            (Some(g), _) if px1 > px0 && pz1 > pz0 => {
+                // The GPU-rendered preview covers the cached block region (padded around the
+                // viewport).
+                let ptl = world_to_screen(ed, rect, px0 as f32, pz0 as f32);
+                let pbr = world_to_screen(ed, rect, px1 as f32, pz1 as f32);
+                let prect = egui::Rect::from_min_max(ptl, pbr);
+                painter.image(
+                    g.id,
+                    prect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), g.uv_max()),
+                    Color32::WHITE,
+                );
+            }
+            (_, Some(tex)) if px1 > px0 && pz1 > pz0 => {
+                // The texture covers only the cached block region; place it over that region so
                 // it stays registered with the map while panning or zooming.
                 let ptl = world_to_screen(ed, rect, px0 as f32, pz0 as f32);
                 let pbr = world_to_screen(ed, rect, px1 as f32, pz1 as f32);
@@ -2923,6 +3045,10 @@ const TERRAIN_NAMES: [&str; 10] = [
 /// Draw a dialog in its own OS window (an immediate egui viewport) so it can be moved and
 /// resized freely next to the main editor. Returns `true` when the window's close button was
 /// pressed this frame.
+///
+/// The window is created hidden and only shown after its first frame has been painted. eframe
+/// does this for the root window itself, but not for immediate viewports: without it a dialog
+/// appears as a blank white rectangle for a frame before its content is drawn.
 pub fn dialog_viewport(
     ctx: &egui::Context,
     id: &str,
@@ -2936,7 +3062,8 @@ pub fn dialog_viewport(
     let builder = egui::ViewportBuilder::default()
         .with_title(title)
         .with_inner_size(size)
-        .with_min_inner_size(min_size);
+        .with_min_inner_size(min_size)
+        .with_visible(false);
     ctx.show_viewport_immediate(
         egui::ViewportId::from_hash_of(id),
         builder,
@@ -2945,10 +3072,16 @@ pub fn dialog_viewport(
                 closed = true;
                 return;
             }
+            let first_frame = ctx.cumulative_pass_nr() == 0;
             if let Some(body) = body.take() {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     body(ui, ctx);
                 });
+            }
+            if first_frame {
+                // Handled after the frame is painted and swapped, so the window never shows
+                // an unpainted surface.
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             }
         },
     );
@@ -3251,23 +3384,17 @@ impl Editor {
         if self.dlg_resize.is_none() {
             return;
         }
-        let builder = egui::ViewportBuilder::default()
-            .with_title("Resize map")
-            .with_inner_size([660.0, 800.0])
-            .with_min_inner_size([520.0, 460.0]);
-        ctx.show_viewport_immediate(
-            egui::ViewportId::from_hash_of("merna_resize_dialog"),
-            builder,
-            |ctx, _class| {
-                if ctx.input(|i| i.viewport().close_requested()) {
-                    self.dlg_resize = None;
-                    return;
-                }
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    self.resize_dialog_body(ui, ctx);
-                });
-            },
+        let closed = dialog_viewport(
+            ctx,
+            "merna_resize_dialog",
+            "Resize map",
+            [660.0, 800.0],
+            [520.0, 460.0],
+            |ui, ctx| self.resize_dialog_body(ui, ctx),
         );
+        if closed {
+            self.dlg_resize = None;
+        }
     }
 
     fn resize_dialog_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -3609,23 +3736,17 @@ impl Editor {
         if self.dlg_cut.is_none() {
             return;
         }
-        let builder = egui::ViewportBuilder::default()
-            .with_title("Cut / Crop map")
-            .with_inner_size([680.0, 780.0])
-            .with_min_inner_size([520.0, 460.0]);
-        ctx.show_viewport_immediate(
-            egui::ViewportId::from_hash_of("merna_cut_dialog"),
-            builder,
-            |ctx, _class| {
-                if ctx.input(|i| i.viewport().close_requested()) {
-                    self.dlg_cut = None;
-                    return;
-                }
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    self.cut_dialog_body(ui, ctx);
-                });
-            },
+        let closed = dialog_viewport(
+            ctx,
+            "merna_cut_dialog",
+            "Cut / Crop map",
+            [680.0, 780.0],
+            [520.0, 460.0],
+            |ui, ctx| self.cut_dialog_body(ui, ctx),
         );
+        if closed {
+            self.dlg_cut = None;
+        }
     }
 
     fn cut_dialog_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -4260,29 +4381,32 @@ impl Editor {
             |ui, _ctx| {
                 ui.set_min_width(360.0);
                 ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .button("+ New layer")
-                        .on_hover_text("Paint on a separate, non-destructive layer above the active one")
-                        .clicked()
-                    {
+                    if icon_button(
+                        ui,
+                        &icons::LAYER_ADD,
+                        "New layer: paint on a separate, non-destructive layer above the active one",
+                        true,
+                    ) {
                         pending = Some(LayerPanelAct::Add);
                     }
                     let has = !self.layers.is_empty();
-                    if ui.add_enabled(has, egui::Button::new("Duplicate")).clicked() {
+                    if icon_button(ui, &icons::DUPLICATE, "Duplicate the active layer", has) {
                         pending = Some(LayerPanelAct::Duplicate(self.layers.active));
                     }
-                    if ui
-                        .add_enabled(has, egui::Button::new("Merge down"))
-                        .on_hover_text("Bake the active layer into the layer below (or the bottom layer into the base map)")
-                        .clicked()
-                    {
+                    if icon_button(
+                        ui,
+                        &icons::MERGE_DOWN,
+                        "Merge down: bake the active layer into the layer below (or the bottom layer into the base map)",
+                        has,
+                    ) {
                         pending = Some(LayerPanelAct::MergeDown(self.layers.active));
                     }
-                    if ui
-                        .add_enabled(has, egui::Button::new("Merge all"))
-                        .on_hover_text("Bake every visible layer into the base map; hidden layers stay live")
-                        .clicked()
-                    {
+                    if icon_button(
+                        ui,
+                        &icons::MERGE_ALL,
+                        "Merge all: bake every visible layer into the base map; hidden layers stay live",
+                        has,
+                    ) {
                         pending = Some(LayerPanelAct::MergeAll);
                     }
                 });
@@ -4306,7 +4430,7 @@ impl Editor {
                 for i in (0..len).rev() {
                     let active = self.layers.active == i;
                     let touching = self.layers.layers[i].touched();
-                    let mut vis = self.layers.is_visible(i);
+                    let vis = self.layers.is_visible(i);
                     let mut op = self.layers.opacity(i);
                     let mut name = self.layers.layers[i].name.clone();
                     egui::Frame::group(ui.style())
@@ -4317,12 +4441,13 @@ impl Editor {
                         })
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                if ui
-                                    .checkbox(&mut vis, "")
-                                    .on_hover_text("Show or hide this layer in the viewports")
-                                    .changed()
-                                {
-                                    vis_toggle = Some((i, vis));
+                                let (eye, eye_alt) = if vis {
+                                    (&icons::EYE, "Hide this layer in the viewports")
+                                } else {
+                                    (&icons::EYE_OFF, "Show this layer in the viewports")
+                                };
+                                if icon_button(ui, eye, eye_alt, true) {
+                                    vis_toggle = Some((i, !vis));
                                 }
                                 let resp = ui.add(
                                     egui::TextEdit::singleline(&mut name)
@@ -4338,13 +4463,12 @@ impl Editor {
                                             .small()
                                             .color(Color32::from_rgb(150, 220, 170)),
                                     );
-                                } else if ui
-                                    .small_button("Select")
-                                    .on_hover_text(
-                                        "Make this the layer that brush strokes paint into",
-                                    )
-                                    .clicked()
-                                {
+                                } else if icon_button(
+                                    ui,
+                                    &icons::CHECK,
+                                    "Make this the layer that brush strokes paint into",
+                                    true,
+                                ) {
                                     row_act = Some(LayerPanelAct::Activate(i));
                                 }
                             });
@@ -4373,31 +4497,31 @@ impl Editor {
                                         .small()
                                         .color(MUTED),
                                 );
-                                if ui
-                                    .add_enabled(i + 1 < len, egui::Button::new("▲").small())
-                                    .on_hover_text("Move layer up (later / on top)")
-                                    .clicked()
-                                {
+                                if icon_button(
+                                    ui,
+                                    &icons::ARROW_UP,
+                                    "Move layer up (later / on top)",
+                                    i + 1 < len,
+                                ) {
                                     row_act = Some(LayerPanelAct::MoveUp(i));
                                 }
-                                if ui
-                                    .add_enabled(i > 0, egui::Button::new("▼").small())
-                                    .on_hover_text("Move layer down (earlier / below)")
-                                    .clicked()
-                                {
+                                if icon_button(
+                                    ui,
+                                    &icons::ARROW_DOWN,
+                                    "Move layer down (earlier / below)",
+                                    i > 0,
+                                ) {
                                     row_act = Some(LayerPanelAct::MoveDown(i));
                                 }
-                                if ui
-                                    .small_button("Clear")
-                                    .on_hover_text("Erase all paint in this layer")
-                                    .clicked()
-                                {
+                                if icon_button(
+                                    ui,
+                                    &icons::BROOM,
+                                    "Clear: erase all paint in this layer",
+                                    true,
+                                ) {
                                     row_act = Some(LayerPanelAct::Clear(i));
                                 }
-                                if ui
-                                    .small_button("Delete")
-                                    .on_hover_text("Remove this layer")
-                                    .clicked()
+                                if icon_button(ui, &icons::TRASH, "Delete: remove this layer", true)
                                 {
                                     row_act = Some(LayerPanelAct::Remove(i));
                                 }
@@ -4407,18 +4531,15 @@ impl Editor {
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
-                    if ui
-                        .button("Undo")
-                        .on_hover_text("Undo the last layer edit")
-                        .clicked()
-                    {
+                    if icon_button(ui, &icons::LEFT_ARROW, "Undo the last layer edit", true) {
                         pending = Some(LayerPanelAct::Undo);
                     }
-                    if ui
-                        .button("Redo")
-                        .on_hover_text("Redo the last undone layer edit")
-                        .clicked()
-                    {
+                    if icon_button(
+                        ui,
+                        &icons::RIGHT_ARROW,
+                        "Redo the last undone layer edit",
+                        true,
+                    ) {
                         pending = Some(LayerPanelAct::Redo);
                     }
                 });
@@ -5268,6 +5389,51 @@ const PIXELATED: egui::TextureOptions = egui::TextureOptions {
     wrap_mode: egui::TextureWrapMode::ClampToEdge,
     mipmap_mode: None,
 };
+
+/// Small square icon button drawn from a pixel-art bitmap (`crate::icons`). `alt` is the hover
+/// tooltip and the accessible alt text announced for the button.
+fn icon_button(
+    ui: &mut egui::Ui,
+    bmp: &'static [&'static str; 16],
+    alt: &str,
+    enabled: bool,
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(26.0, 26.0),
+        if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    let (bg, border) = if !enabled {
+        (Color32::from_rgb(32, 35, 40), Color32::from_rgb(48, 52, 58))
+    } else if resp.hovered() {
+        (Color32::from_rgb(52, 64, 86), ACCENT)
+    } else {
+        (Color32::from_rgb(42, 46, 55), Color32::from_rgb(64, 70, 80))
+    };
+    let p = ui.painter();
+    p.rect_filled(rect, 4.0, bg);
+    p.rect_stroke(
+        rect,
+        4.0,
+        egui::Stroke::new(1.0_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    icons::draw(p, rect.shrink(4.0), bmp);
+    if !enabled {
+        // Fade the bitmap on a disabled button.
+        p.rect_filled(
+            rect.shrink(1.0),
+            3.0,
+            Color32::from_rgba_unmultiplied(32, 35, 40, 150),
+        );
+    }
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, alt));
+    let resp = resp.on_hover_text(alt);
+    enabled && resp.clicked()
+}
 
 fn tool_button(ui: &mut egui::Ui, ed: &mut Editor, tool: Tool) {
     let selected = ed.tool == tool;

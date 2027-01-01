@@ -977,7 +977,11 @@ fn preview_ui(ui: &mut egui::Ui, d: &mut RiverDialog, resolved: Dataset) {
              and the discharge/order field names."
                 .to_string()
         };
-        ui.label(RichText::new(hint).small().color(Color32::from_rgb(230, 200, 120)));
+        ui.label(
+            RichText::new(hint)
+                .small()
+                .color(Color32::from_rgb(230, 200, 120)),
+        );
     }
 }
 
@@ -1746,10 +1750,9 @@ mod tests {
         let view = RiverView::of(&w, &None);
 
         d.send_preview(&w, &view);
-        let done = d
-            .rx
-            .recv_timeout(std::time::Duration::from_secs(60))
-            .expect("preview result");
+        let done =
+            d.rx.recv_timeout(std::time::Duration::from_secs(60))
+                .expect("preview result");
         match done {
             Done::Preview {
                 image,
@@ -1769,10 +1772,9 @@ mod tests {
         // Apply runs on the worker at full resolution and returns non-empty deltas
         // that a session can stamp into the map (dry beds become ground water).
         d.send_apply(&w, &view);
-        let done = d
-            .rx
-            .recv_timeout(std::time::Duration::from_secs(60))
-            .expect("apply result");
+        let done =
+            d.rx.recv_timeout(std::time::Duration::from_secs(60))
+                .expect("apply result");
         match done {
             Done::Applied { deltas, .. } => {
                 assert!(!deltas.heights.is_empty());
@@ -1781,11 +1783,7 @@ mod tests {
                 let mut session = AppliedSession::new();
                 session.apply(&mut t, &deltas);
                 assert_ne!(t.heights, w.heights);
-                assert!(t
-                    .water
-                    .iter()
-                    .zip(&w.water)
-                    .any(|(a, b)| a != b));
+                assert!(t.water.iter().zip(&w.water).any(|(a, b)| a != b));
             }
             _ => panic!("apply job answered with a non-Apply result"),
         }

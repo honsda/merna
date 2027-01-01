@@ -9,6 +9,12 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+    // Export the Optimus / PowerXpress request symbols defined in `main.rs` so the drivers run
+    // the window on the discrete GPU.
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bin=merna-gui=/EXPORT:NvOptimusEnablement");
+        println!("cargo:rustc-link-arg-bin=merna-gui=/EXPORT:AmdPowerXpressRequestHighPerformance");
+    }
     let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.1.0".into());
     let mut res = winresource::WindowsResource::new();
     res.set_icon("../../assets/merna.ico")

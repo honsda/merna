@@ -258,13 +258,298 @@ pub static DIAMOND: [&str; 16] = [
     "                ",
 ];
 
+// ---------------------------------------------------------------------------
+// Layers panel icons
+// ---------------------------------------------------------------------------
+
+/// Layer visible: an open eye.
+pub static EYE: [&str; 16] = [
+    "                ",
+    "                ",
+    "     kkkkkk     ",
+    "   kkwwwwwwkk   ",
+    "  kwwwwwwwwwwk  ",
+    " kwwwkkkkkkwwwk ",
+    " kwwkaaaaaakwwk ",
+    "kwwkaawwwaaakwwk",
+    "kwwkaawwwaaakwwk",
+    " kwwkaaaaaakwwk ",
+    " kwwwkkkkkkwwwk ",
+    "  kwwwwwwwwwwk  ",
+    "   kkwwwwwwkk   ",
+    "     kkkkkk     ",
+    "                ",
+    "                ",
+];
+
+/// Layer hidden: a greyed-out eye with a red slash.
+pub static EYE_OFF: [&str; 16] = [
+    "                ",
+    "              r ",
+    "     kkkkkk  r  ",
+    "   kksssssskr   ",
+    "  kssssssssrsk  ",
+    " kssskkkkkrsssk ",
+    " ksskSSSSrSkssk ",
+    "ksskSSSSrSSSkssk",
+    "ksskSSSrSSSSkssk",
+    " ksskSrSSSSkssk ",
+    " ksssrkkkkksssk ",
+    "  ksrssssssssk  ",
+    "   rksssssskk   ",
+    "  r  kkkkkk     ",
+    " r              ",
+    "                ",
+];
+
+/// New layer: a green plus.
+pub static LAYER_ADD: [&str; 16] = [
+    "                ",
+    "                ",
+    "      kkkk      ",
+    "      kggk      ",
+    "      kggk      ",
+    "      kggk      ",
+    "  kkkkkggkkkkk  ",
+    "  kggggggggggk  ",
+    "  kggggggggggk  ",
+    "  kkkkkggkkkkk  ",
+    "      kggk      ",
+    "      kggk      ",
+    "      kggk      ",
+    "      kkkk      ",
+    "                ",
+    "                ",
+];
+
+/// Duplicate layer: two overlapping sheets.
+pub static DUPLICATE: [&str; 16] = [
+    "                ",
+    "  kkkkkkkk      ",
+    "  kaaaaaak      ",
+    "  kaaaaaak      ",
+    "  kaaaaaak      ",
+    "  kaaaaaak      ",
+    "  kaaakkkkkkkk  ",
+    "  kaaakwwwwwwk  ",
+    "  kkkkkwwwwwwk  ",
+    "      kwwwwwwk  ",
+    "      kwwwwwwk  ",
+    "      kwwwwwwk  ",
+    "      kwwwwwwk  ",
+    "      kkkkkkkk  ",
+    "                ",
+    "                ",
+];
+
+/// Merge down: an arrow dropping onto one layer.
+pub static MERGE_DOWN: [&str; 16] = [
+    "                ",
+    "       yy       ",
+    "       yy       ",
+    "       yy       ",
+    "       yy       ",
+    "       yy       ",
+    "    kyyyyyyk    ",
+    "     kyyyyk     ",
+    "      kyyk      ",
+    "       kk       ",
+    "                ",
+    "  kkkkkkkkkkkk  ",
+    "  kwwwwwwwwwwk  ",
+    "  kkkkkkkkkkkk  ",
+    "                ",
+    "                ",
+];
+
+/// Merge all: an arrow dropping through a stack of layers.
+pub static MERGE_ALL: [&str; 16] = [
+    "                ",
+    "       kk       ",
+    "       yy       ",
+    "       yy       ",
+    "    kyyyyyyk    ",
+    "     kyyyyk     ",
+    "      kyyk      ",
+    "       kk       ",
+    "  kkkkkkkkkkkk  ",
+    "  kwwwwwwwwwwk  ",
+    "  kkkkkkkkkkkk  ",
+    "  kkkkkkkkkkkk  ",
+    "  kwwwwwwwwwwk  ",
+    "  kkkkkkkkkkkk  ",
+    "                ",
+    "                ",
+];
+
+/// Make active / confirm: a green check mark.
+pub static CHECK: [&str; 16] = [
+    "                ",
+    "                ",
+    "             kk ",
+    "            kggk",
+    "           kggk ",
+    "          kggk  ",
+    "  kk     kggk   ",
+    " kgk    kggk    ",
+    " kggk  kggk     ",
+    "  kggkkggk      ",
+    "   kggggk       ",
+    "    kggk        ",
+    "     kk         ",
+    "                ",
+    "                ",
+    "                ",
+];
+
+/// Move layer up: an upward arrow.
+pub static ARROW_UP: [&str; 16] = [
+    "                ",
+    "       ww       ",
+    "      wwww      ",
+    "     wwwwww     ",
+    "    wwwwwwww    ",
+    "   wwwwwwwwww   ",
+    "  wwwwwwwwwwww  ",
+    "      wwww      ",
+    "      wwww      ",
+    "      wwww      ",
+    "      wwww      ",
+    "      wwww      ",
+    "      wwww      ",
+    "                ",
+    "                ",
+    "                ",
+];
+
+/// Move layer down: a downward arrow.
+pub static ARROW_DOWN: [&str; 16] = [
+    "                ",
+    "                ",
+    "                ",
+    "      wwww      ",
+    "      wwww      ",
+    "      wwww      ",
+    "      wwww      ",
+    "      wwww      ",
+    "      wwww      ",
+    "  wwwwwwwwwwww  ",
+    "   wwwwwwwwww   ",
+    "    wwwwwwww    ",
+    "     wwwwww     ",
+    "      wwww      ",
+    "       ww       ",
+    "                ",
+];
+
+/// Undo: a left arrow.
+pub static LEFT_ARROW: [&str; 16] = [
+    "                ",
+    "                ",
+    "      w         ",
+    "     ww         ",
+    "    www         ",
+    "   wwww         ",
+    "  wwwww         ",
+    " wwwwwwwwwwwwww ",
+    " wwwwwwwwwwwwww ",
+    "  wwwww         ",
+    "   wwww         ",
+    "    www         ",
+    "     ww         ",
+    "      w         ",
+    "                ",
+    "                ",
+];
+
+/// Redo: a right arrow.
+pub static RIGHT_ARROW: [&str; 16] = [
+    "                ",
+    "                ",
+    "         w      ",
+    "         ww     ",
+    "         www    ",
+    "         wwww   ",
+    "         wwwww  ",
+    " wwwwwwwwwwwwww ",
+    " wwwwwwwwwwwwww ",
+    "         wwwww  ",
+    "         wwww   ",
+    "         www    ",
+    "         ww     ",
+    "         w      ",
+    "                ",
+    "                ",
+];
+
+/// Clear layer: a broom.
+pub static BROOM: [&str; 16] = [
+    "                ",
+    "           bb   ",
+    "          bb    ",
+    "         bb     ",
+    "        bb      ",
+    "       bb       ",
+    "      bb        ",
+    "   kkkkkkkk     ",
+    "  kyyyyyyyyk    ",
+    "  kyykyykyyk    ",
+    "  kyykyykyyk    ",
+    "  kyykyykyyk    ",
+    "  kkkkkkkkkk    ",
+    "                ",
+    "                ",
+    "                ",
+];
+
+/// Delete layer: a trash can.
+pub static TRASH: [&str; 16] = [
+    "                ",
+    "      kkkk      ",
+    "      kssk      ",
+    "  kkkkkkkkkkkk  ",
+    "  kssssssssssk  ",
+    "   kssksskssk   ",
+    "   kssksskssk   ",
+    "   kssksskssk   ",
+    "   kssksskssk   ",
+    "   kssksskssk   ",
+    "   kssksskssk   ",
+    "    kssssssk    ",
+    "     kkkkkk     ",
+    "                ",
+    "                ",
+    "                ",
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn tools() -> Vec<Bitmap> {
         vec![
-            &HEIGHT, &WATER, &MATERIAL, &BIOME, &TREE, &STRUCTURE, &ROUND, &SQUARE, &DIAMOND,
+            &HEIGHT,
+            &WATER,
+            &MATERIAL,
+            &BIOME,
+            &TREE,
+            &STRUCTURE,
+            &ROUND,
+            &SQUARE,
+            &DIAMOND,
+            &EYE,
+            &EYE_OFF,
+            &LAYER_ADD,
+            &DUPLICATE,
+            &MERGE_DOWN,
+            &MERGE_ALL,
+            &CHECK,
+            &ARROW_UP,
+            &ARROW_DOWN,
+            &LEFT_ARROW,
+            &RIGHT_ARROW,
+            &BROOM,
+            &TRASH,
         ]
     }
 
