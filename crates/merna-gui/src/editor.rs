@@ -1941,11 +1941,16 @@ pub fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
 /// region; this just caps unusually large viewports, and off-screen blocks are never rendered.
 const PREVIEW_MAX_SIDE: usize = 2048;
 
+fn preview_key_of(x0: u32, z0: u32, x1: u32, z1: u32, stride: usize) -> (u32, u32, u32, u32, u32) {
+    (x0, z0, x1, z1, stride as u32)
+}
+
 /// (Re)render the 2D preview for the blocks currently visible in `rect`, unless the cached
-/// texture already matches the visible region and the world is unchanged. While a stroke is in
+/// texture already covers the visible region and the world is unchanged. While a stroke is in
 /// progress the world changes many times a second, so content-only refreshes are throttled to
-/// ~30 fps; panning and zooming refresh immediately. Blocks outside the visible rectangle are
-/// never sampled or uploaded.
+/// ~30 fps. The rendered region is padded around the viewport so panning, zooming and resizing
+/// reuse the cached texture until the viewport leaves it; only then is the new region rendered.
+/// Blocks outside the rendered region are never sampled or uploaded.
 ///
 /// On a discrete GPU with OpenGL 4.3+ the preview is shaded by a compute shader into a GPU
 /// texture (`gpu.rs`); otherwise (iGPU, old driver, shader failure) the CPU path below renders
@@ -1965,8 +1970,9 @@ fn sync_preview(ed: &mut Editor, ctx: &egui::Context, rect: egui::Rect, frame: &
     }
     let (x0, x1) = (fx0 as u32, fx1 as u32);
     let (z0, z1) = (fz0 as u32, fz1 as u32);
-    let vw = (x1 - x0) as usize;
-    let vh = (z1 - z0) as usize;
+    let (vx0, vz0, vx1, vz1) = (x0, z0, x1, z1);
+    let vw = (vx1 - vx0) as usize;
+    let vh = (vz1 - vz0) as usize;
     let cap_w = (rect.width().ceil() as usize).clamp(1, PREVIEW_MAX_SIDE);
     let cap_h = (rect.height().ceil() as usize).clamp(1, PREVIEW_MAX_SIDE);
     // One texel per block once the zoom is at least 100%; further out, about one texel per screen
@@ -1980,7 +1986,31 @@ fn sync_preview(ed: &mut Editor, ctx: &egui::Context, rect: egui::Rect, frame: &
         .max(vw.div_ceil(cap_w))
         .max(vh.div_ceil(cap_h))
         .max(1);
-    let key = (x0, z0, x1, z1, stride as u32);
+    // Render a padded region around the viewport and reuse the texture while the visible blocks
+    // stay inside it, so panning, zooming and resizing the window do not re-render (and upload)
+    // the preview on every frame; only leaving the cached region triggers a fresh render.
+    let cached_covers = ed.preview_key.is_some_and(|(cx0, cz0, cx1, cz1, cs)| {
+        cs as usize == stride && cx0 <= vx0 && cz0 <= vz0 && cx1 >= vx1 && cz1 >= vz1
+    });
+    let (x0, z0, x1, z1, key) = if cached_covers {
+        let k = ed
+            .preview_key
+            .unwrap_or(preview_key_of(vx0, vz0, vx1, vz1, stride));
+        (k.0, k.1, k.2, k.3, k)
+    } else {
+        // Keep the padded region within the preview texture cap.
+        let max_blocks = PREVIEW_MAX_SIDE * stride;
+        let pad_x =
+            ((vw as f32 * 0.25).ceil() as usize).min(max_blocks.saturating_sub(vw) / 2) as u32;
+        let pad_z =
+            ((vh as f32 * 0.25).ceil() as usize).min(max_blocks.saturating_sub(vh) / 2) as u32;
+        let rx0 = vx0.saturating_sub(pad_x);
+        let rz0 = vz0.saturating_sub(pad_z);
+        let rx1 = (vx1 + pad_x).min(w);
+        let rz1 = (vz1 + pad_z).min(h);
+        let key = preview_key_of(rx0, rz0, rx1, rz1, stride);
+        (rx0, rz0, rx1, rz1, key)
+    };
     let key_changed = ed.preview_key != Some(key);
     if !key_changed && !ed.preview_dirty {
         return;
@@ -2665,7 +2695,8 @@ impl MernaApp {
         let (px0, pz0, px1, pz1) = ed.preview_rect;
         match (&ed.preview_gpu, &ed.preview_tex) {
             (Some(g), _) if px1 > px0 && pz1 > pz0 => {
-                // The GPU-rendered preview covers the same visible block region.
+                // The GPU-rendered preview covers the cached block region (padded around the
+                // viewport).
                 let ptl = world_to_screen(ed, rect, px0 as f32, pz0 as f32);
                 let pbr = world_to_screen(ed, rect, px1 as f32, pz1 as f32);
                 let prect = egui::Rect::from_min_max(ptl, pbr);
@@ -2677,7 +2708,7 @@ impl MernaApp {
                 );
             }
             (_, Some(tex)) if px1 > px0 && pz1 > pz0 => {
-                // The texture covers only the visible block region; place it over that region so
+                // The texture covers only the cached block region; place it over that region so
                 // it stays registered with the map while panning or zooming.
                 let ptl = world_to_screen(ed, rect, px0 as f32, pz0 as f32);
                 let pbr = world_to_screen(ed, rect, px1 as f32, pz1 as f32);
@@ -3014,6 +3045,10 @@ const TERRAIN_NAMES: [&str; 10] = [
 /// Draw a dialog in its own OS window (an immediate egui viewport) so it can be moved and
 /// resized freely next to the main editor. Returns `true` when the window's close button was
 /// pressed this frame.
+///
+/// The window is created hidden and only shown after its first frame has been painted. eframe
+/// does this for the root window itself, but not for immediate viewports: without it a dialog
+/// appears as a blank white rectangle for a frame before its content is drawn.
 pub fn dialog_viewport(
     ctx: &egui::Context,
     id: &str,
@@ -3027,7 +3062,8 @@ pub fn dialog_viewport(
     let builder = egui::ViewportBuilder::default()
         .with_title(title)
         .with_inner_size(size)
-        .with_min_inner_size(min_size);
+        .with_min_inner_size(min_size)
+        .with_visible(false);
     ctx.show_viewport_immediate(
         egui::ViewportId::from_hash_of(id),
         builder,
@@ -3036,10 +3072,16 @@ pub fn dialog_viewport(
                 closed = true;
                 return;
             }
+            let first_frame = ctx.cumulative_pass_nr() == 0;
             if let Some(body) = body.take() {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     body(ui, ctx);
                 });
+            }
+            if first_frame {
+                // Handled after the frame is painted and swapped, so the window never shows
+                // an unpainted surface.
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             }
         },
     );
@@ -3342,23 +3384,17 @@ impl Editor {
         if self.dlg_resize.is_none() {
             return;
         }
-        let builder = egui::ViewportBuilder::default()
-            .with_title("Resize map")
-            .with_inner_size([660.0, 800.0])
-            .with_min_inner_size([520.0, 460.0]);
-        ctx.show_viewport_immediate(
-            egui::ViewportId::from_hash_of("merna_resize_dialog"),
-            builder,
-            |ctx, _class| {
-                if ctx.input(|i| i.viewport().close_requested()) {
-                    self.dlg_resize = None;
-                    return;
-                }
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    self.resize_dialog_body(ui, ctx);
-                });
-            },
+        let closed = dialog_viewport(
+            ctx,
+            "merna_resize_dialog",
+            "Resize map",
+            [660.0, 800.0],
+            [520.0, 460.0],
+            |ui, ctx| self.resize_dialog_body(ui, ctx),
         );
+        if closed {
+            self.dlg_resize = None;
+        }
     }
 
     fn resize_dialog_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -3700,23 +3736,17 @@ impl Editor {
         if self.dlg_cut.is_none() {
             return;
         }
-        let builder = egui::ViewportBuilder::default()
-            .with_title("Cut / Crop map")
-            .with_inner_size([680.0, 780.0])
-            .with_min_inner_size([520.0, 460.0]);
-        ctx.show_viewport_immediate(
-            egui::ViewportId::from_hash_of("merna_cut_dialog"),
-            builder,
-            |ctx, _class| {
-                if ctx.input(|i| i.viewport().close_requested()) {
-                    self.dlg_cut = None;
-                    return;
-                }
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    self.cut_dialog_body(ui, ctx);
-                });
-            },
+        let closed = dialog_viewport(
+            ctx,
+            "merna_cut_dialog",
+            "Cut / Crop map",
+            [680.0, 780.0],
+            [520.0, 460.0],
+            |ui, ctx| self.cut_dialog_body(ui, ctx),
         );
+        if closed {
+            self.dlg_cut = None;
+        }
     }
 
     fn cut_dialog_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
