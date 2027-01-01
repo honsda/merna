@@ -18,6 +18,7 @@ mod icons;
 mod modelview;
 mod ops;
 mod pixel;
+mod recovery;
 mod scene;
 mod textures;
 mod view3d;
@@ -280,6 +281,22 @@ struct MernaApp {
     logo: Option<egui::TextureHandle>,
     /// Whether the left side menu is collapsed to a compact toggle strip.
     nav_collapsed: bool,
+    /// Pending unsaved-changes close confirmation modal.
+    confirm_close: bool,
+    /// Set once the user confirms Save & Close or Discard & Close.
+    allow_close: bool,
+    /// Directory holding crash-recovery backups and `session.lock`.
+    recovery_root: PathBuf,
+    /// Crash-recovery backup found at startup, awaiting the user's choice.
+    recovery_prompt: Option<recovery::RecoveryInfo>,
+    /// Error message shown inside the recovery dialog if loading/saving fails.
+    recovery_error: Option<String>,
+    /// Background recovery-backup writer.
+    backup_rx: Option<Receiver<Result<(), String>>>,
+    /// When the last recovery backup was started.
+    last_backup_at: Option<Instant>,
+    /// `Editor::edit_rev` of the last recovery backup.
+    last_backup_rev: u64,
 }
 
 impl MernaApp {
@@ -298,6 +315,8 @@ impl MernaApp {
             s.visuals.window_corner_radius = z;
             s.visuals.menu_corner_radius = z;
         });
+        let recovery_root = recovery::default_root();
+        let recovery_prompt = recovery::check_recovery(&recovery_root);
         let mut app = MernaApp {
             maps: args
                 .maps
@@ -342,6 +361,14 @@ impl MernaApp {
             out_auto: None,
             logo: None,
             nav_collapsed: false,
+            confirm_close: false,
+            allow_close: false,
+            recovery_root,
+            recovery_prompt,
+            recovery_error: None,
+            backup_rx: None,
+            last_backup_at: None,
+            last_backup_rev: 0,
         };
         app.logo = logo_image(256).map(|img| {
             cc.egui_ctx
@@ -353,6 +380,254 @@ impl MernaApp {
             app.editor_start_load(&cc.egui_ctx, PathBuf::from(start));
         }
         app
+    }
+
+    fn poll_backup(&mut self) {
+        let Some(rx) = self.backup_rx.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(_) | Err(TryRecvError::Disconnected) => {}
+            Err(TryRecvError::Empty) => self.backup_rx = Some(rx),
+        }
+    }
+
+    fn maybe_start_backup(&mut self, ctx: &egui::Context) {
+        if self.backup_rx.is_some() || self.recovery_prompt.is_some() {
+            return;
+        }
+        let Some(ed) = self.editor.as_ref() else {
+            return;
+        };
+        if !ed.dirty {
+            return;
+        }
+        if self.last_backup_rev == ed.edit_rev {
+            return;
+        }
+        if self
+            .last_backup_at
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(20))
+        {
+            return;
+        }
+        let (baked, _) = ed.baked_save_map();
+        let saved_dir = ed.saved_dir.clone();
+        let root = self.recovery_root.clone();
+        self.last_backup_rev = ed.edit_rev;
+        self.last_backup_at = Some(Instant::now());
+        let (tx, rx) = channel();
+        self.backup_rx = Some(rx);
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let res = recovery::write_backup(&root, &baked, saved_dir.as_deref());
+            let _ = tx.send(res);
+            ctx2.request_repaint();
+        });
+    }
+
+    fn processing_status(&self) -> Option<(Option<f32>, String)> {
+        if let Some(job) = &self.job {
+            return match job.kind {
+                JobKind::Export => {
+                    let frac = self
+                        .progress
+                        .as_ref()
+                        .map(|p| {
+                            if p.regions_total == 0 {
+                                1.0
+                            } else {
+                                (p.regions_done as f32 / p.regions_total as f32).clamp(0.0, 1.0)
+                            }
+                        })
+                        .unwrap_or(0.0);
+                    let text = match &self.progress {
+                        Some(p) => format!(
+                            "Exporting: regions {}/{} · {} chunks · {:.1} MB · {:.1} s",
+                            p.regions_done,
+                            p.regions_total,
+                            p.chunks_done,
+                            p.bytes_written as f64 / (1024.0 * 1024.0),
+                            p.elapsed_ms / 1000.0
+                        ),
+                        None => "Exporting: starting…".into(),
+                    };
+                    Some((Some(frac), text))
+                }
+                JobKind::Verify => Some((None, "Verifying world against the maps…".into())),
+            };
+        }
+        if self.world_loading {
+            return Some((None, "Loading world…".into()));
+        }
+        if self.scene_rx.is_some() {
+            return Some((None, "Scanning maps folder…".into()));
+        }
+        if self.editor.as_ref().is_some_and(|e| e.pack_loading()) {
+            return Some((None, "Loading resource pack…".into()));
+        }
+        if self.backup_rx.is_some() {
+            return Some((None, "Saving recovery backup…".into()));
+        }
+        None
+    }
+
+    fn ui_processing_bar(&self, ctx: &egui::Context) -> bool {
+        let Some((frac, label)) = self.processing_status() else {
+            return false;
+        };
+        egui::TopBottomPanel::top("processing_bar")
+            .frame(
+                egui::Frame::default()
+                    .fill(Color32::from_rgb(24, 34, 48))
+                    .inner_margin(egui::Margin::symmetric(10, 4)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    let bar = match frac {
+                        Some(f) => egui::ProgressBar::new(f).show_percentage().text(label),
+                        None => egui::ProgressBar::new(1.0).animate(true).text(label),
+                    };
+                    ui.add(bar);
+                });
+            });
+        true
+    }
+
+    fn ui_confirm_close(&mut self, ctx: &egui::Context) {
+        if !self.confirm_close {
+            return;
+        }
+        let mut save_close = false;
+        let mut discard_close = false;
+        let mut cancel = false;
+        let saved_dir = self
+            .editor
+            .as_ref()
+            .and_then(|e| e.saved_dir.as_ref())
+            .map(|p| p.display().to_string());
+        egui::Window::new("Unsaved changes")
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label("You have unsaved changes. Save before closing?");
+                if let Some(dir) = &saved_dir {
+                    ui.label(RichText::new(dir).small().color(MUTED));
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(RichText::new("Save & Close").strong())
+                        .clicked()
+                    {
+                        save_close = true;
+                    }
+                    if ui.button("Discard & Close").clicked() {
+                        discard_close = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if save_close {
+            if self.editor_save(false) {
+                recovery::clear_recovery(&self.recovery_root);
+                self.confirm_close = false;
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        } else if discard_close {
+            recovery::clear_recovery(&self.recovery_root);
+            self.confirm_close = false;
+            self.allow_close = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if cancel {
+            self.confirm_close = false;
+        }
+    }
+
+    fn ui_recovery_prompt(&mut self, ctx: &egui::Context) {
+        let Some(info) = self.recovery_prompt.clone() else {
+            return;
+        };
+        let mut act: Option<&str> = None;
+        egui::Window::new("Recover unsaved session")
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "merna closed unexpectedly while editing \"{}\" ({} × {} blocks).",
+                    info.title, info.width, info.height
+                ));
+                if let Some(dir) = &info.saved_dir {
+                    ui.label(
+                        RichText::new(format!("Original folder: {}", dir.display()))
+                            .small()
+                            .color(MUTED),
+                    );
+                }
+                if let Some(err) = &self.recovery_error {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(err).color(RED).small());
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button(RichText::new("Load backup").strong()).clicked() {
+                        act = Some("load");
+                    }
+                    if ui.button("Save backup…").clicked() {
+                        act = Some("save");
+                    }
+                    if ui.button("Open backup folder").clicked() {
+                        act = Some("open");
+                    }
+                    if ui.button("Discard").clicked() {
+                        act = Some("discard");
+                    }
+                });
+            });
+        match act {
+            Some("load") => match crate::world::WorldMap::load(&info.scene_dir) {
+                Ok(w) => {
+                    self.editor_set_world(w, info.saved_dir.clone(), ctx);
+                    if let Some(ed) = self.editor.as_mut() {
+                        ed.dirty = true;
+                        ed.status = Some(("Recovered unsaved backup.".into(), false));
+                    }
+                    self.recovery_prompt = None;
+                    self.recovery_error = None;
+                }
+                Err(e) => self.recovery_error = Some(format!("Could not load backup: {e}")),
+            },
+            Some("save") => {
+                if let Some(dst) = rfd::FileDialog::new()
+                    .set_title("Choose a folder to save the recovered backup into")
+                    .pick_folder()
+                {
+                    match recovery::copy_dir_all(&info.scene_dir, &dst) {
+                        Ok(()) => {
+                            recovery::clear_recovery(&self.recovery_root);
+                            self.recovery_prompt = None;
+                            self.recovery_error = None;
+                        }
+                        Err(e) => {
+                            self.recovery_error = Some(format!("Could not save backup: {e}"))
+                        }
+                    }
+                }
+            }
+            Some("open") => open_folder(&info.scene_dir),
+            Some("discard") => {
+                recovery::clear_recovery(&self.recovery_root);
+                self.recovery_prompt = None;
+                self.recovery_error = None;
+            }
+            _ => {}
+        }
     }
 
     // -- background scene loading -------------------------------------------
@@ -1188,6 +1463,16 @@ impl eframe::App for MernaApp {
             self.start_scene_load(ctx);
         }
 
+        self.poll_backup();
+        self.maybe_start_backup(ctx);
+
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if self.editor.as_ref().is_some_and(|ed| ed.dirty) && !self.allow_close {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.confirm_close = true;
+            }
+        }
+
         // Drag & drop a folder onto the window: scenes open in the editor, other folders load as
         // maps for the export tab.
         let dropped: Vec<PathBuf> = ctx.input(|i| {
@@ -1250,7 +1535,7 @@ impl eframe::App for MernaApp {
             }
         }
 
-        // Global operations top bar (editor only): resize, cut/crop, smooth/global ops, layers.
+        // Global operations top bar (editor only): undo/redo, history, resize, cut/crop, smooth/global ops, layers.
         if self.mode == Mode::Editor && self.editor.is_some() {
             egui::TopBottomPanel::top("global_ops")
                 .frame(
@@ -1264,6 +1549,8 @@ impl eframe::App for MernaApp {
                     }
                 });
         }
+
+        let processing = self.ui_processing_bar(ctx);
 
         let collapsed_panel = egui::SidePanel::left("nav_collapsed")
             .resizable(false)
@@ -1422,11 +1709,14 @@ impl eframe::App for MernaApp {
             }
         }
 
+        self.ui_confirm_close(ctx);
+        self.ui_recovery_prompt(ctx);
+
         if self.mode != mode_before {
             self.release_hidden_previews();
         }
 
-        if self.job.is_some() {
+        if processing {
             ctx.request_repaint_after(Duration::from_millis(80));
         }
     }
@@ -1439,6 +1729,7 @@ impl Drop for MernaApp {
         if let Some(dir) = self.editor_work.take() {
             let _ = std::fs::remove_dir_all(dir);
         }
+        recovery::clear_recovery(&self.recovery_root);
     }
 }
 

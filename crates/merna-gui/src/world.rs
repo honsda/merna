@@ -7,6 +7,7 @@
 use merna_core::feature::{builtin_features, FeatureDef};
 use merna_core::meta::{
     BiomeDef, BiomeStyle, CaveSettings, GroundMix, SchematicDef, StructureDef, TextureDef,
+    TreePreset,
 };
 use merna_core::png::{read_rgba_png, write_gray_png, write_rgba_png, RowReader};
 use merna_core::schem::{self, Blueprint};
@@ -182,6 +183,8 @@ pub struct WorldMap {
     pub tree: Vec<u8>,
     /// Shape overrides for the built-in trees (0 = automatic).
     pub tree_style: TreeStyle,
+    /// WorldPainter-style tree area presets referenced by `tree` codes.
+    pub tree_presets: Vec<TreePreset>,
     /// Custom schematic models used as trees and structures.
     pub schematics: Vec<SchematicEntry>,
     /// Stamped structure placements (bottom-centre on the terrain).
@@ -253,6 +256,7 @@ impl WorldMap {
             biome: vec![biome; n],
             tree: vec![0; n],
             tree_style: TreeStyle::default(),
+            tree_presets: TreePreset::default_presets(),
             schematics: Vec::new(),
             structures: Vec::new(),
             features: builtin_features(),
@@ -454,6 +458,11 @@ impl WorldMap {
             biome,
             tree,
             tree_style: meta.tree_style,
+            tree_presets: if meta.tree_presets.is_empty() {
+                TreePreset::default_presets()
+            } else {
+                meta.tree_presets
+            },
             schematics,
             structures: meta.structures,
             features: if meta.features.is_empty() {
@@ -566,6 +575,7 @@ impl WorldMap {
             "mats": mats,
             "biomes": biomes,
             "tree_style": {"trunk": self.tree_style.trunk, "canopy": self.tree_style.canopy},
+            "tree_presets": self.tree_presets,
             "schematics": schematics,
             "structures": structures,
             "features": features,
@@ -619,6 +629,7 @@ impl WorldMap {
                 .collect(),
             palette: Vec::new(),
             tree_style: self.tree_style,
+            tree_presets: self.tree_presets.clone(),
             schematics: self.schematics.iter().map(|s| s.def.clone()).collect(),
             structures: self.structures.clone(),
             features: self.features.clone(),
@@ -1203,8 +1214,24 @@ pub fn render_preview_region(
                     base[2] * 0.62 + tint[2] * 0.38,
                 ]
             };
-            let rgb = if w.tree.get(i).copied().unwrap_or(0) != 0 {
-                [0.20, 0.46, 0.18]
+            let rgb = if let Some(code) = w.tree.get(i).copied().filter(|&c| c != 0) {
+                let c = w
+                    .tree_presets
+                    .iter()
+                    .find(|p| p.code == code)
+                    .map(|p| {
+                        [
+                            p.color[0] as f32 / 255.0,
+                            p.color[1] as f32 / 255.0,
+                            p.color[2] as f32 / 255.0,
+                        ]
+                    })
+                    .unwrap_or([0.20, 0.46, 0.18]);
+                [
+                    rgb[0] * 0.45 + c[0] * 0.55,
+                    rgb[1] * 0.45 + c[1] * 0.55,
+                    rgb[2] * 0.45 + c[2] * 0.55,
+                ]
             } else {
                 rgb
             };

@@ -276,6 +276,31 @@ fn block_name(id: u16) -> &'static str {
 }
 
 /// Stable 64-bit hash of a column and the scene seed.
+pub fn hash_at(seed: u64, x: i32, z: i32) -> u64 {
+    hash(seed, x, z)
+}
+
+/// Deterministic point query matching [`scatter`]'s grid spacing and density, used when
+/// generating trees inside painted tree-preset areas at export time.
+pub fn scatter_hits(seed: u64, x: i32, z: i32, spacing: u8, density: u8) -> bool {
+    let density = density.clamp(1, 100) as u64;
+    let step = spacing.max(1) as i32;
+    if step == 1 {
+        return hash(seed, x, z) % 100 < density;
+    }
+    let gx = x.div_euclid(step);
+    let gz = z.div_euclid(step);
+    let h = hash(seed, gx, gz);
+    let jitter = (step / 3).max(1);
+    let span = (2 * jitter + 1) as u64;
+    let cx = gx * step + step / 2 + (h % span) as i32 - jitter;
+    let cz = gz * step + step / 2 + ((h >> 8) % span) as i32 - jitter;
+    if x != cx || z != cz {
+        return false;
+    }
+    ((h >> 16) % 100) < density
+}
+
 fn hash(seed: u64, x: i32, z: i32) -> u64 {
     let mut h = seed
         ^ (x as u32 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)

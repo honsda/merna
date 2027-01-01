@@ -1,10 +1,6 @@
 //! Read-only 3D preview of the edited world.
 //!
-//! Blocks are drawn at 1:1:1 proportions unless a vertical exaggeration is set. Wide, low maps
-//! look like flat slabs at true scale, so by default the height axis is scaled by
-//! [`auto_height_scale`] (relief at about a fifth of the map's longer side, capped at
-//! [`MAX_HEIGHT_SCALE`]); `View settings` has an **Auto height scale** switch and a manual slider,
-//! and the overlay shows the scale in use.
+//! Blocks are always drawn at true 1:1:1 cube proportions.
 //!
 //! The whole map is always addressable, however large: the camera can dive in to block scale and
 //! pan across e.g. an 11,596 x 3,420-block band map. To stay responsive, the rasters are cut into
@@ -30,7 +26,6 @@ use crate::world::{self, WorldMap};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Vec2};
 use egui::epaint::{Mesh, Vertex, WHITE_UV};
 use merna_core::schem::{self, Blueprint};
-use merna_core::tree::{self, TreeKind};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -61,12 +56,6 @@ const MAX_QUADS: usize = 400_000;
 const MAX_DECO_BLOCKS: usize = 80_000;
 /// Vertical field of view of the perspective projection.
 const FOV: f32 = 52.0 * std::f32::consts::PI / 180.0;
-/// Height scale value that lets [`auto_height_scale`] pick the vertical exaggeration.
-pub const HEIGHT_SCALE_AUTO: f32 = 0.0;
-/// Largest vertical exaggeration the 3D preview applies.
-pub const MAX_HEIGHT_SCALE: f32 = 8.0;
-/// Relief, as a fraction of the map's longer side, that the automatic height scale aims for.
-const AUTO_RELIEF_FRACTION: f32 = 0.22;
 
 /// Orbit camera for the 3D view (angles in radians).
 #[derive(Clone, Copy)]
@@ -426,9 +415,6 @@ pub struct RenderOpts {
     pub textured: bool,
     /// Apply the directional face shading; off gives flat, evenly lit colours.
     pub lighting: bool,
-    /// Vertical exaggeration for the height axis. [`HEIGHT_SCALE_AUTO`] picks it from the
-    /// world's relief with [`auto_height_scale`]; `1.0` is true 1:1:1 proportions.
-    pub height_scale: f32,
 }
 
 impl Default for RenderOpts {
@@ -436,27 +422,8 @@ impl Default for RenderOpts {
         RenderOpts {
             textured: false,
             lighting: true,
-            height_scale: HEIGHT_SCALE_AUTO,
         }
     }
-}
-
-/// Vertical exaggeration picked for `w` when the height scale is on auto.
-///
-/// Wide, low maps look like flat slabs at true scale, so the relief is drawn at about
-/// [`AUTO_RELIEF_FRACTION`] of the map's longer side, clamped to `1.0..=MAX_HEIGHT_SCALE`. A flat
-/// map, or one whose relief already fills that budget, stays at true 1:1:1 proportions.
-pub fn auto_height_scale(w: &WorldMap) -> f32 {
-    let extent = w.width.max(w.height) as f32;
-    let (lo, hi) = world_relief(w);
-    if extent <= 0.0 || lo == f32::MAX {
-        return 1.0;
-    }
-    let relief = hi - lo;
-    if !relief.is_finite() || relief < 1.0 {
-        return 1.0;
-    }
-    (extent * AUTO_RELIEF_FRACTION / relief).clamp(1.0, MAX_HEIGHT_SCALE)
 }
 
 /// Lowest and highest surface elevation over the whole world, sampled on a grid of at most
@@ -494,16 +461,6 @@ fn world_relief(w: &WorldMap) -> (f32, f32) {
         iz += 1;
     }
     (lo, hi)
-}
-
-/// The height scale a viewport actually uses: `requested` when it is a positive scale, else the
-/// automatic one for `w`.
-pub fn resolve_height_scale(w: &WorldMap, requested: f32) -> f32 {
-    if requested > 0.0 && requested.is_finite() {
-        requested.clamp(0.05, MAX_HEIGHT_SCALE)
-    } else {
-        auto_height_scale(w)
-    }
 }
 
 impl RenderOpts {
@@ -652,16 +609,6 @@ fn push_box(
     }
 }
 
-/// Trunk and leaf colours for a painted tree code (`trees.png`).
-fn tree_colors(kind: u8) -> ([f32; 3], [f32; 3]) {
-    match kind {
-        2 => ([0.45, 0.35, 0.24], [0.66, 0.76, 0.44]), // birch
-        3 => ([0.30, 0.22, 0.16], [0.17, 0.38, 0.26]), // spruce
-        4 => ([0.42, 0.31, 0.21], [0.24, 0.48, 0.26]), // mixed
-        _ => ([0.45, 0.34, 0.22], [0.30, 0.55, 0.24]), // oak
-    }
-}
-
 /// Blocks of a stamped model, coloured by their block state.
 type Voxels = HashMap<(i32, i32, i32), [f32; 3]>;
 
@@ -805,26 +752,22 @@ fn build_quads_pack_ext(
     let ext = (width.max(height) as f32 * 0.5).max(1.0);
     let inv = 1.0 / ext;
     let (cx, cz) = (width as f32 * 0.5, height as f32 * 0.5);
-    let y_scale = resolve_height_scale(w, opts.height_scale);
     let (g_low, g_high) = world_relief(w);
     if g_low == f32::MAX {
         return Vec::new();
     }
     // Centre the model on the relief (or the caller's centre, for biome plots) so the camera does
-    // not shift as tiles enter and leave the view. The vertical axis takes the height scale: 1.0
-    // draws true 1:1:1 blocks, anything else is a vertical exaggeration so wide, low maps read as
-    // terrain instead of flat slabs.
+    // not shift as tiles enter and leave the view. All axes share `inv` so blocks render 1:1:1.
     let cy = extras
         .and_then(|e| e.center_y)
         .unwrap_or((g_low + g_high) * 0.5);
-    let nrm =
-        |x: f32, y: f32, z: f32| V3::new((x - cx) * inv, (y - cy) * inv * y_scale, (z - cz) * inv);
+    let nrm = |x: f32, y: f32, z: f32| V3::new((x - cx) * inv, (y - cy) * inv, (z - cz) * inv);
     let ground_low = g_low.round();
 
     // Coarse world-wide box (whole relief plus generous decoration head-room) for the first
     // reject; tiles that survive are re-tested against their own tight bounds below.
-    let g_y0 = (g_low - 2.0 - cy) * inv * y_scale;
-    let g_y1 = (g_high + 2.0 + TILE_DECO_MARGIN - cy) * inv * y_scale;
+    let g_y0 = (g_low - 2.0 - cy) * inv;
+    let g_y1 = (g_high + 2.0 + TILE_DECO_MARGIN - cy) * inv;
     let g_cy = (g_y0 + g_y1) * 0.5;
     let g_hy = (g_y1 - g_y0) * 0.5;
     let frustum = Frustum::new(&basis, rect);
@@ -868,8 +811,8 @@ fn build_quads_pack_ext(
                 let Some((lo, hi)) = tile_bounds(w, bx0, bx1, bz0, bz1, step) else {
                     continue;
                 };
-                let y0n = (lo - cy) * inv * y_scale;
-                let y1n = (hi - cy) * inv * y_scale;
+                let y0n = (lo - cy) * inv;
+                let y1n = (hi - cy) * inv;
                 if frustum.culls(tcx, (y0n + y1n) * 0.5, tcz, thx, (y1n - y0n) * 0.5, thz) {
                     continue;
                 }
@@ -916,13 +859,12 @@ fn build_quads_pack_ext(
             let z0 = bz0 + jj * step;
             (z0, (z0 + step).min(bz1))
         };
-        // One sample per cell: the top solid block (`h`), water level, material, extra ground
-        // tint and painted tree.
+        // One sample per cell: the top solid block (`h`), water level, material, and extra ground
+        // tint. Painted tree areas (`w.tree`) are only expanded during export, not at runtime.
         let mut top = vec![0f32; n];
         let mut wet = vec![f32::NEG_INFINITY; n];
         let mut mat = vec![0u8; n];
         let mut tint: Vec<Option<[f32; 3]>> = vec![None; n];
-        let mut tree_code = vec![0u8; n];
         for jj in 0..th {
             let (z0, z1) = cell_z(jj);
             let z = (z0 + (z1 - z0) / 2).min(height - 1);
@@ -940,7 +882,6 @@ fn build_quads_pack_ext(
                 tint[k] = extras
                     .and_then(|e| e.tint)
                     .and_then(|t| t.get(s).copied().flatten());
-                tree_code[k] = w.tree.get(s).copied().unwrap_or(0);
             }
         }
 
@@ -1146,89 +1087,6 @@ fn build_quads_pack_ext(
                             Color32::from_rgba_unmultiplied(58, 112, 196, 200),
                         ),
                     }
-                }
-            }
-        }
-
-        // Built-in painted trees: one-block trunk plus a layered canopy, sized in block units.
-        'trees: for jj in 0..th {
-            let (z0, z1) = cell_z(jj);
-            for ii in 0..tw {
-                let (x0, x1) = cell_x(ii);
-                let k = jj * tw + ii;
-                let code = tree_code[k];
-                if code == 0 {
-                    continue;
-                }
-                if quads.len() >= MAX_QUADS {
-                    break 'trees;
-                }
-                let surface = top[k].max(if wet[k].is_finite() { wet[k] } else { top[k] });
-                let tcx = x0 as f32 + (x1 - x0) as f32 * 0.5;
-                let tcz = z0 as f32 + (z1 - z0) as f32 * 0.5;
-                if code <= 4 {
-                    let kind = TreeKind::from_code(code).unwrap_or(TreeKind::Oak);
-                    let shape = tree::painted(kind, 0, x0 as i32, z0 as i32, w.tree_style);
-                    let (log, leaf) = tree_colors(code);
-                    let trunk = shape.trunk() as f32;
-                    let r = shape.canopy() as f32 + 0.5;
-                    let y = surface + 1.0;
-                    push_box(
-                        &mut quads,
-                        &basis,
-                        rect,
-                        opts,
-                        &nrm,
-                        tcx,
-                        tcz,
-                        0.5,
-                        y,
-                        y + trunk,
-                        log,
-                        None,
-                    );
-                    let (lower0, lower1) = (y + trunk - 2.0, y + trunk);
-                    push_box(
-                        &mut quads,
-                        &basis,
-                        rect,
-                        opts,
-                        &nrm,
-                        tcx,
-                        tcz,
-                        r,
-                        lower0,
-                        lower1,
-                        leaf,
-                        Some(leaf),
-                    );
-                    push_box(
-                        &mut quads,
-                        &basis,
-                        rect,
-                        opts,
-                        &nrm,
-                        tcx,
-                        tcz,
-                        1.5,
-                        lower1,
-                        lower1 + 1.0,
-                        leaf,
-                        Some(leaf),
-                    );
-                } else if let Some(model) = w
-                    .schematics
-                    .get((code - 5) as usize)
-                    .filter(|e| e.is_tree())
-                {
-                    stamp(
-                        &mut vox,
-                        &model.bp,
-                        x0 as i32,
-                        (surface + 1.0) as i32,
-                        z0 as i32,
-                        pack,
-                    );
                 }
             }
         }
@@ -1483,20 +1341,12 @@ pub fn ui_viewport(ui: &mut egui::Ui, ctx: &egui::Context, ed: &mut Editor) {
         FontId::proportional(13.0),
         Color32::from_rgb(212, 218, 230),
     );
-    let scale = resolve_height_scale(&ed.world, ed.height_scale);
-    let scale_label = if (scale - 1.0).abs() < 0.05 {
-        "1:1:1".to_string()
-    } else if ed.height_scale > 0.0 {
-        format!("height x{scale:.1} (manual)")
-    } else {
-        format!("height x{scale:.1} (auto)")
-    };
     painter.text(
         rect.left_top() + Vec2::new(10.0, 26.0),
         Align2::LEFT_TOP,
         format!(
-            "{} x {} blocks - {} - drag to orbit - right-drag to pan - wheel zooms - double-click or R resets",
-            ed.world.width, ed.world.height, scale_label
+            "{} x {} blocks - 1:1:1 - drag to orbit - right-drag to pan - wheel zooms - double-click or R resets",
+            ed.world.width, ed.world.height
         ),
         FontId::proportional(11.0),
         Color32::from_rgb(150, 158, 172),
@@ -1767,7 +1617,6 @@ mod tests {
         let opts = RenderOpts {
             textured: true,
             lighting: true,
-            height_scale: HEIGHT_SCALE_AUTO,
         };
         let mut quads = build_quads_pack_ext(&w, &test_cam(), view_rect(), Some(&pack), None, opts);
         let mesh = mesh_from(&mut quads, egui::TextureId::default());
@@ -1907,7 +1756,7 @@ mod tests {
         let mean_fit: f32 = fit_quads.iter().map(area).sum::<f32>() / fit_quads.len() as f32;
         let mean_close: f32 = close_quads.iter().map(area).sum::<f32>() / close_quads.len() as f32;
         assert!(
-            mean_close > 10.0,
+            mean_close > 1.0 && mean_close > mean_fit * 4.0,
             "block-scale quads should be large on screen (fit mean {mean_fit}, close mean {mean_close})"
         );
     }
@@ -1991,14 +1840,12 @@ mod tests {
     }
 
     #[test]
-    fn painted_trees_draw_a_trunk_and_a_canopy() {
+    fn painted_tree_areas_do_not_spawn_runtime_trees() {
         let mut w = WorldMap::new_flat("t", "Test", 64, 48, 64, 0, 0);
         let i = w.index(20, 20);
-        w.tree[i] = 1; // oak
+        w.tree[i] = 1; // painted tree-preset area (expanded at export time, not in 3D editor)
         let quads = build_quads(&w, &test_cam(), view_rect());
-        // Trunk: two visible sides. Lower canopy: two sides and a top. Upper canopy: two sides
-        // and a top. (Faces turned away from the camera are culled.)
-        assert_eq!(quads.len(), 64 * 48 + 8);
+        assert_eq!(quads.len(), 64 * 48);
     }
 
     /// A one-block model in the given kind (`tree` or `structure`).
@@ -2127,35 +1974,6 @@ mod tests {
     }
 
     #[test]
-    fn auto_height_scale_exaggerates_flat_maps_only() {
-        // A flat 512-block map stays at true 1:1:1 proportions.
-        let mut w = WorldMap::new_flat("t", "Test", 512, 512, 64, 0, 0);
-        assert_eq!(auto_height_scale(&w), 1.0);
-
-        // 44 blocks of relief across 512 blocks looks like a slab at true scale: auto lifts it.
-        for (i, h) in w.heights.iter_mut().enumerate() {
-            *h = 64.0 + (i % 45) as f32;
-        }
-        let auto = auto_height_scale(&w);
-        assert!(auto > 2.0 && auto <= MAX_HEIGHT_SCALE, "{auto}");
-        assert!((auto - 512.0 * AUTO_RELIEF_FRACTION / 44.0).abs() < 0.05);
-
-        // Tall relief on a small map is already readable and stays 1:1:1.
-        let mut tall = WorldMap::new_flat("t", "Test", 128, 128, 64, 0, 0);
-        for (i, h) in tall.heights.iter_mut().enumerate() {
-            *h = if i % 2 == 0 { 56.0 } else { 240.0 };
-        }
-        assert_eq!(auto_height_scale(&tall), 1.0);
-
-        // A manual scale wins; auto is used only for the sentinel or an invalid value.
-        assert_eq!(resolve_height_scale(&w, 1.0), 1.0);
-        assert_eq!(resolve_height_scale(&w, 3.5), 3.5);
-        assert_eq!(resolve_height_scale(&w, HEIGHT_SCALE_AUTO), auto);
-        assert_eq!(resolve_height_scale(&w, f32::NAN), auto);
-        assert_eq!(resolve_height_scale(&w, 99.0), MAX_HEIGHT_SCALE);
-    }
-
-    #[test]
     fn trees_behind_a_pillar_sort_behind_it_with_textures_on() {
         // Textured terrain and flat-coloured trees must share one depth-sorted mesh: drawing the
         // flat quads as a second pass paints every tree on top of the terrain, even behind a
@@ -2166,7 +1984,14 @@ mod tests {
                 w.heights[z * 64 + x] = 140.0;
             }
         }
-        w.tree[52 * 64 + 32] = 1; // an oak on the ground behind the pillar
+        let mut extra_vox = HashMap::new();
+        for y in 65..=70 {
+            extra_vox.insert((32, y, 52), [0.30, 0.55, 0.24]);
+        }
+        let extras = RenderExtras {
+            voxels: Some(&extra_vox),
+            ..RenderExtras::default()
+        };
 
         let dir = std::env::temp_dir().join(format!("merna_occl_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2190,9 +2015,8 @@ mod tests {
         let opts = RenderOpts {
             textured: true,
             lighting: true,
-            height_scale: 1.0,
         };
-        let mut quads = build_quads_pack_ext(&w, &cam, view_rect(), Some(&pack), None, opts);
+        let mut quads = build_quads_pack_ext(&w, &cam, view_rect(), Some(&pack), Some(&extras), opts);
         let mesh = build_draw_mesh(
             &mut quads,
             opts,

@@ -702,12 +702,130 @@ pub struct SceneMeta {
     pub terrain: Vec<String>,
     #[serde(default)]
     pub biomes: Vec<BiomeDef>,
-    /// Optional material/block overrides (gap 7): resolved by `palette::Palette`.
+    /// One weighted entry inside a [`TreePreset`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TreePresetEntry {
+    /// `"oak"`, `"birch"`, `"spruce"`, `"mixed"`, or a schematic key in `meta.schematics`.
+    pub kind: String,
+    #[serde(default = "default_preset_weight")]
+    pub weight: u16,
+}
+
+fn default_preset_weight() -> u16 {
+    1
+}
+
+/// WorldPainter-style tree brush preset: paints an area code (`trees.png`), and `merna-core`
+/// scatters trees inside that area at export time using these rules.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TreePreset {
+    /// Non-zero code stored in `trees.png` (1..=255; 0 is empty/eraser).
+    pub code: u8,
+    pub name: String,
+    #[serde(default = "default_preset_color")]
+    pub color: [u8; 3],
+    #[serde(default = "default_preset_spacing")]
+    pub spacing: u8,
+    #[serde(default = "default_preset_density")]
+    pub density: u8,
+    #[serde(default)]
+    pub trunk: u8,
+    #[serde(default)]
+    pub canopy: u8,
+    #[serde(default)]
+    pub entries: Vec<TreePresetEntry>,
+}
+
+fn default_preset_color() -> [u8; 3] {
+    [72, 145, 58]
+}
+
+fn default_preset_spacing() -> u8 {
+    4
+}
+
+fn default_preset_density() -> u8 {
+    70
+}
+
+impl TreePreset {
+    pub fn default_presets() -> Vec<TreePreset> {
+        vec![
+            TreePreset {
+                code: 1,
+                name: "Oak Forest".into(),
+                color: [72, 134, 56],
+                spacing: 4,
+                density: 70,
+                trunk: 0,
+                canopy: 0,
+                entries: vec![TreePresetEntry {
+                    kind: "oak".into(),
+                    weight: 1,
+                }],
+            },
+            TreePreset {
+                code: 2,
+                name: "Birch Woods".into(),
+                color: [158, 184, 108],
+                spacing: 4,
+                density: 70,
+                trunk: 0,
+                canopy: 0,
+                entries: vec![TreePresetEntry {
+                    kind: "birch".into(),
+                    weight: 1,
+                }],
+            },
+            TreePreset {
+                code: 3,
+                name: "Spruce Taiga".into(),
+                color: [41, 92, 61],
+                spacing: 4,
+                density: 70,
+                trunk: 0,
+                canopy: 0,
+                entries: vec![TreePresetEntry {
+                    kind: "spruce".into(),
+                    weight: 1,
+                }],
+            },
+            TreePreset {
+                code: 4,
+                name: "Mixed Forest".into(),
+                color: [82, 140, 77],
+                spacing: 4,
+                density: 70,
+                trunk: 0,
+                canopy: 0,
+                entries: vec![
+                    TreePresetEntry {
+                        kind: "oak".into(),
+                        weight: 2,
+                    },
+                    TreePresetEntry {
+                        kind: "birch".into(),
+                        weight: 1,
+                    },
+                    TreePresetEntry {
+                        kind: "spruce".into(),
+                        weight: 1,
+                    },
+                ],
+            },
+        ]
+    }
+}
+
+/// Optional material/block overrides (gap 7): resolved by `palette::Palette`.
     #[serde(default)]
     pub palette: Vec<PaletteDef>,
     /// Trunk/canopy overrides for the built-in trees (0 = automatic).
     #[serde(default)]
     pub tree_style: TreeStyle,
+    /// WorldPainter-style tree area presets referenced by `trees.png` codes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tree_presets: Vec<TreePreset>,
     /// Custom schematic models usable as trees and structures.
     #[serde(default)]
     pub schematics: Vec<SchematicDef>,
@@ -790,6 +908,10 @@ impl SceneMeta {
             .get("tree_style")
             .and_then(|v| serde_json::from_value::<TreeStyle>(v.clone()).ok())
             .unwrap_or_default();
+        let tree_presets = value
+            .get("tree_presets")
+            .and_then(|v| serde_json::from_value::<Vec<TreePreset>>(v.clone()).ok())
+            .unwrap_or_default();
         let schematics = value
             .get("schematics")
             .and_then(|v| serde_json::from_value::<Vec<SchematicDef>>(v.clone()).ok())
@@ -822,6 +944,7 @@ impl SceneMeta {
             biomes,
             palette,
             tree_style,
+            tree_presets,
             schematics,
             structures,
             features,

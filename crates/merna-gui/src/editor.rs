@@ -94,6 +94,19 @@ pub enum Tool {
     Structure,
 }
 
+impl Tool {
+    pub fn label(self) -> &'static str {
+        match self {
+            Tool::Height => "Height",
+            Tool::Water => "Water",
+            Tool::Material => "Material",
+            Tool::Biome => "Biome",
+            Tool::Tree => "Tree",
+            Tool::Structure => "Structure",
+        }
+    }
+}
+
 /// Active brush pattern. Custom masks index [`Editor::brushes`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Pattern {
@@ -119,6 +132,7 @@ pub enum WaterMode {
 
 /// Undo snapshot of the editable rasters, the map size, the layer stack and the base map.
 struct Snapshot {
+    label: String,
     width: u32,
     height: u32,
     heights: Vec<f32>,
@@ -143,6 +157,7 @@ pub struct Editor {
     pub world: WorldMap,
     pub saved_dir: Option<PathBuf>,
     pub dirty: bool,
+    pub edit_rev: u64,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
 
@@ -156,12 +171,8 @@ pub struct Editor {
     water_level: f32,
     material: usize,
     biome: usize,
-    /// Tree brush value: 0 erases, 1..=4 built-in kinds, `5 + i` = `world.schematics[i]`.
+    /// Tree preset code: 0 erases, non-zero matches a `world.tree_presets` entry.
     tree_kind: u8,
-    /// Minimum spacing between painted trees, in blocks (1 = paint every column).
-    tree_spacing: u8,
-    /// Share of eligible tree slots that get a tree, in percent.
-    tree_density: u8,
     /// Brush pattern (built-in shape or a custom mask).
     pattern: Pattern,
     /// Custom masks loaded from `brushes/` folders.
@@ -186,7 +197,7 @@ pub struct Editor {
     center: egui::Vec2,
     needs_fit: bool,
     stroke: Option<StrokeState>,
-    status: Option<(String, bool)>,
+    pub status: Option<(String, bool)>,
 
     /// Split the viewport: the painting view on the left, the read-only 3D preview on the right.
     pub show_3d: bool,
@@ -216,9 +227,6 @@ pub struct Editor {
     pub view_textures: bool,
     /// Apply directional face shading; off gives flat, evenly lit colours.
     pub view_lighting: bool,
-    /// Vertical exaggeration for the 3D views. [`crate::view3d::HEIGHT_SCALE_AUTO`] picks it from
-    /// the world's relief so wide, low maps read as terrain; `1.0` is true 1:1:1.
-    pub height_scale: f32,
     /// Atlas of raw (untinted) textures uploaded for runtime biome tinting in the viewport.
     atlas: Option<egui::TextureHandle>,
     /// Pack generation the atlas was uploaded from.
@@ -239,6 +247,8 @@ pub struct Editor {
     stroke_layer: Option<(usize, ops::Layer)>,
     /// Whether the layers panel is open.
     pub show_layers: bool,
+    /// Whether the action history panel is open.
+    pub show_history: bool,
     /// Modal dialog state for the top-bar global operations.
     dlg_resize: Option<ResizeDialog>,
     dlg_cut: Option<CutDialog>,
@@ -390,6 +400,7 @@ impl Editor {
             world,
             saved_dir,
             dirty: false,
+            edit_rev: 0,
             undo: Vec::new(),
             redo: Vec::new(),
             tool: Tool::Height,
@@ -403,8 +414,6 @@ impl Editor {
             material: 0,
             biome: 0,
             tree_kind: 1,
-            tree_spacing: 4,
-            tree_density: 70,
             pattern: Pattern::Round,
             brushes,
             structure_sel,
@@ -436,7 +445,6 @@ impl Editor {
             last_feature_build: None,
             view_textures: true,
             view_lighting: true,
-            height_scale: crate::view3d::HEIGHT_SCALE_AUTO,
             atlas: None,
             atlas_gen: 0,
             pack_gen: 0,
@@ -446,6 +454,7 @@ impl Editor {
             layer_rev: 0,
             stroke_layer: None,
             show_layers: true,
+            show_history: false,
             dlg_resize: None,
             dlg_cut: None,
             dlg_smooth: None,
@@ -467,6 +476,7 @@ impl Editor {
         self.dirty = true;
         self.preview_dirty = true;
         self.feature_rev = self.feature_rev.wrapping_add(1);
+        self.edit_rev = self.edit_rev.wrapping_add(1);
     }
 
     /// True while layers are being shown: the visible map is the composite and `base` holds the
@@ -662,7 +672,6 @@ impl Editor {
         crate::view3d::RenderOpts {
             textured: self.view_textures && self.pack.is_some(),
             lighting: self.view_lighting,
-            height_scale: self.height_scale,
         }
     }
 
@@ -693,8 +702,9 @@ impl Editor {
         ((192 * 1024 * 1024) / bytes).clamp(1, 32)
     }
 
-    fn snapshot(&self) -> Snapshot {
+    fn snapshot_with_label(&self, label: String) -> Snapshot {
         Snapshot {
+            label,
             width: self.world.width,
             height: self.world.height,
             heights: self.world.heights.clone(),
@@ -737,8 +747,8 @@ impl Editor {
         self.mark_dirty();
     }
 
-    fn push_undo(&mut self) {
-        let snap = self.snapshot();
+    pub(crate) fn push_undo_labeled(&mut self, label: impl Into<String>) {
+        let snap = self.snapshot_with_label(label.into());
         self.undo.push(snap);
         let max = self.max_undo();
         if self.undo.len() > max {
@@ -747,17 +757,52 @@ impl Editor {
         self.redo.clear();
     }
 
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    pub fn undo_label(&self) -> Option<&str> {
+        self.undo.last().map(|s| s.label.as_str())
+    }
+
+    pub fn redo_label(&self) -> Option<&str> {
+        self.redo.last().map(|s| s.label.as_str())
+    }
+
+    pub fn undo_len(&self) -> usize {
+        self.undo.len()
+    }
+
+    pub fn jump_to_history(&mut self, target_undo_len: usize) {
+        let target = target_undo_len.min(self.undo.len() + self.redo.len());
+        while self.undo.len() > target {
+            if !self.undo() {
+                break;
+            }
+        }
+        while self.undo.len() < target {
+            if !self.redo() {
+                break;
+            }
+        }
+    }
+
     pub fn undo(&mut self) -> bool {
         let Some(s) = self.undo.pop() else {
             return false;
         };
-        let cur = self.snapshot();
+        let label = s.label.clone();
+        let cur = self.snapshot_with_label(label.clone());
         self.redo.push(cur);
         self.restore(s);
         // The restored snapshot carries the whole layer stack, so drop the visual stack's own
         // history (which referred to the undone stack).
         self.layers.clear_history();
-        self.status = Some(("Undone.".into(), false));
+        self.status = Some((format!("Undid {label}."), false));
         true
     }
 
@@ -765,11 +810,12 @@ impl Editor {
         let Some(s) = self.redo.pop() else {
             return false;
         };
-        let cur = self.snapshot();
+        let label = s.label.clone();
+        let cur = self.snapshot_with_label(label.clone());
         self.undo.push(cur);
         self.restore(s);
         self.layers.clear_history();
-        self.status = Some(("Redone.".into(), false));
+        self.status = Some((format!("Redid {label}."), false));
         true
     }
 
@@ -799,8 +845,6 @@ impl Editor {
         let material = self.material;
         let biome = self.biome;
         let tree_kind = self.tree_kind;
-        let tree_spacing = self.tree_spacing.max(1) as i32;
-        let tree_density = self.tree_density.clamp(1, 100) as u32;
         let pattern = self.pattern;
         let custom: Option<(usize, usize, Vec<u8>)> = match pattern {
             Pattern::Custom(i) => self
@@ -997,36 +1041,15 @@ impl Editor {
                 }
             }
             Tool::Tree => {
-                // Spacing 1 and the eraser paint per column; anything else scatters one
-                // candidate per `spacing` x `spacing` cell so a stroke leaves gaps between
-                // trunks instead of a solid carpet.
-                if tree_spacing <= 1 || tree_kind == 0 {
-                    for z in z0..=z1 {
-                        for x in x0..=x1 {
-                            if falloff(x, z).is_none() {
-                                continue;
-                            }
-                            w.tree[idx(x, z)] = tree_kind;
+                // WorldPainter-style: paint the area mask for the selected tree preset (0 erases).
+                // Actual trees are scattered and generated only at export time.
+                for z in z0..=z1 {
+                    for x in x0..=x1 {
+                        if falloff(x, z).is_none() {
+                            continue;
                         }
+                        w.tree[idx(x, z)] = tree_kind;
                     }
-                } else {
-                    // A spaced brush replaces the trees under it: clear the footprint, then
-                    // scatter one candidate per cell. Without the clear, repainting an old
-                    // dense stroke (or lowering the density) would leave the clump behind.
-                    for z in z0..=z1 {
-                        for x in x0..=x1 {
-                            if falloff(x, z).is_some() {
-                                w.tree[idx(x, z)] = 0;
-                            }
-                        }
-                    }
-                    merna_core::tree::scatter(
-                        (x0, z0, x1, z1),
-                        tree_spacing as u8,
-                        tree_density as u8,
-                        |x, z| falloff(x, z),
-                        |x, z| w.tree[idx(x, z)] = tree_kind,
-                    );
                 }
             }
             // Structures are placed once per click (see `stroke_to`), not painted per dab.
@@ -1196,7 +1219,7 @@ impl Editor {
         // Structures are placed once per click, not smeared along the stroke.
         if self.tool == Tool::Structure {
             if self.stroke.is_none() {
-                self.push_undo();
+                self.push_undo_labeled("Stamp structure");
                 self.place_structure(wx, wz);
             }
             self.stroke = Some(StrokeState {
@@ -1207,7 +1230,7 @@ impl Editor {
             return;
         }
         let Some(s) = &self.stroke else {
-            self.push_undo();
+            self.push_undo_labeled(format!("{} brush", self.tool.label()));
             let ft = self.flatten_level;
             self.apply_dab(wx, wz, ft);
             self.stroke = Some(StrokeState {
@@ -1338,7 +1361,7 @@ impl Editor {
     /// undo step and keeps the current view where possible.
     pub fn op_resize(&mut self, spec: &ResizeSpec) -> Result<(), String> {
         ops::validate_resize(spec)?;
-        self.push_undo();
+        self.push_undo_labeled(format!("Resize to {}×{}", spec.width, spec.height));
         self.end_stroke();
         let ow = self.world.width;
         let oh = self.world.height;
@@ -1381,7 +1404,7 @@ impl Editor {
     /// scaler, so they are cleared here afterwards.
     pub fn op_scale(&mut self, width: u32, height: u32) -> Result<(), String> {
         ops::validate_size(width, height)?;
-        self.push_undo();
+        self.push_undo_labeled(format!("Resample to {width}×{height}"));
         self.end_stroke();
         let src = self.base.as_deref().unwrap_or(&self.world);
         let out = ops::scale(src, width, height)?;
@@ -1418,7 +1441,12 @@ impl Editor {
         if rect.width() == ow && rect.height() == oh {
             return Err("That would remove the whole map. Use Resize instead.".into());
         }
-        self.push_undo();
+        let cut_label = match mode {
+            ops::CutMode::CloseGap => "Cut (close gap)",
+            ops::CutMode::FillHole => "Cut (fill hole)",
+            ops::CutMode::Crop => "Crop",
+        };
+        self.push_undo_labeled(cut_label);
         self.end_stroke();
         let fill = fill_height.clamp(self.world.min_y(), self.world.max_y()) as f32;
         let src = self.base.as_deref().unwrap_or(&self.world);
@@ -1499,7 +1527,11 @@ impl Editor {
         if op == GlobalOp::Smooth && amount < 0.0 {
             return Err("The smooth pass count must be positive.".into());
         }
-        self.push_undo();
+        self.push_undo_labeled(format!(
+            "{} ({})",
+            op.label(),
+            global_amount_label(op, amount)
+        ));
         self.end_stroke();
         if let Some(base) = self.base.as_deref_mut() {
             ops::apply_global_op(base, op, amount, seed);
@@ -1526,7 +1558,7 @@ impl Editor {
         if self.layers.is_empty() || self.base.is_none() {
             return 0;
         }
-        self.push_undo();
+        self.push_undo_labeled("Merge visible layers");
         self.end_stroke();
         // Compose only visible layers (bottom-up), keep hidden layers live on top.
         let base_src = self.base.as_deref().unwrap().clone();
@@ -1596,7 +1628,7 @@ impl Editor {
         if self.layers.is_empty() || i >= self.layers.len() || self.base.is_none() {
             return false;
         }
-        self.push_undo();
+        self.push_undo_labeled("Merge layer");
         self.end_stroke();
         let mut base = self.base.as_deref().unwrap().clone();
         self.layers.merge_into(i, &mut base);
@@ -1619,7 +1651,11 @@ impl Editor {
         if self.layers.is_empty() {
             return;
         }
-        self.push_undo();
+        self.push_undo_labeled(if redo {
+            "Redo layer edit"
+        } else {
+            "Undo layer edit"
+        });
         let changed = if redo {
             self.layers.redo()
         } else {
@@ -2050,9 +2086,9 @@ impl MernaApp {
     }
 
     /// Save the edited world as a scene folder (four PNGs + meta.json).
-    pub fn editor_save(&mut self, save_as: bool) {
+    pub fn editor_save(&mut self, save_as: bool) -> bool {
         let Some(ed) = self.editor.as_ref() else {
-            return;
+            return false;
         };
         let dir = if save_as { None } else { ed.saved_dir.clone() };
         let dir = match dir {
@@ -2070,7 +2106,7 @@ impl MernaApp {
                 }
                 match dlg.pick_folder() {
                     Some(d) => d,
-                    None => return,
+                    None => return false,
                 }
             }
         };
@@ -2093,9 +2129,11 @@ impl MernaApp {
                     ),
                     false,
                 ));
+                true
             }
             Err(e) => {
                 ed.status = Some((format!("Save failed: {e}"), true));
+                false
             }
         }
     }
@@ -2210,8 +2248,12 @@ impl MernaApp {
                 Act::NewWorld => self.new_dialog = Some(NewWorldForm::default()),
                 Act::Open => self.editor_open_picker(ctx),
                 Act::OpenBiomeEditor => self.open_biome_workshop(ctx),
-                Act::Save => self.editor_save(false),
-                Act::SaveAs => self.editor_save(true),
+                Act::Save => {
+                    self.editor_save(false);
+                }
+                Act::SaveAs => {
+                    self.editor_save(true);
+                }
                 Act::Undo => {
                     if let Some(ed) = self.editor.as_mut() {
                         ed.undo();
@@ -2746,6 +2788,42 @@ const TERRAIN_NAMES: [&str; 10] = [
 /// Quick-action bar pinned above the editor: resize, cut/crop, smooth/global ops and layers.
 pub fn top_bar_ui(ui: &mut egui::Ui, ed: &mut Editor) {
     ui.horizontal(|ui| {
+        let undo_tip = ed
+            .undo_label()
+            .map(|l| format!("Undo: {l} (Ctrl+Z)"))
+            .unwrap_or_else(|| "Nothing to undo (Ctrl+Z)".into());
+        if ui
+            .add_enabled(ed.can_undo(), egui::Button::new("Undo"))
+            .on_hover_text(undo_tip)
+            .clicked()
+        {
+            ed.undo();
+        }
+        let redo_tip = ed
+            .redo_label()
+            .map(|l| format!("Redo: {l} (Ctrl+Y)"))
+            .unwrap_or_else(|| "Nothing to redo (Ctrl+Y)".into());
+        if ui
+            .add_enabled(ed.can_redo(), egui::Button::new("Redo"))
+            .on_hover_text(redo_tip)
+            .clicked()
+        {
+            ed.redo();
+        }
+        let hist_count = ed.undo_len();
+        let hist_label = if hist_count > 0 {
+            format!("History ({hist_count})")
+        } else {
+            "History".to_string()
+        };
+        if ui
+            .selectable_label(ed.show_history, hist_label)
+            .on_hover_text("Show or hide the action history panel")
+            .clicked()
+        {
+            ed.show_history = !ed.show_history;
+        }
+        ui.separator();
         ui.label(
             RichText::new("MAP")
                 .strong()
@@ -2822,7 +2900,7 @@ pub fn top_bar_ui(ui: &mut egui::Ui, ed: &mut Editor) {
                 .on_hover_text("Add a layer above the active one; the base map is kept as it is now")
                 .clicked()
             {
-                ed.push_undo();
+                ed.push_undo_labeled("New layer");
                 ed.add_layer_at_base();
                 ui.close_menu();
             }
@@ -2875,6 +2953,90 @@ impl Editor {
         self.ui_smooth_dialog(ctx);
         self.ui_scale_dialog(ctx);
         self.ui_layers_panel(ctx);
+        self.ui_history_panel(ctx);
+    }
+
+    fn ui_history_panel(&mut self, ctx: &egui::Context) {
+        if !self.show_history {
+            return;
+        }
+        let mut open = true;
+        let mut jump_to: Option<usize> = None;
+        let mut do_undo = false;
+        let mut do_redo = false;
+        let mut do_clear = false;
+        egui::Window::new("Action history")
+            .open(&mut open)
+            .anchor(egui::Align2::LEFT_TOP, [12.0, 44.0])
+            .default_width(260.0)
+            .default_height(320.0)
+            .resizable(true)
+            .collapsible(true)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(self.can_undo(), egui::Button::new("Undo"))
+                        .clicked()
+                    {
+                        do_undo = true;
+                    }
+                    if ui
+                        .add_enabled(self.can_redo(), egui::Button::new("Redo"))
+                        .clicked()
+                    {
+                        do_redo = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.undo.is_empty() || !self.redo.is_empty(),
+                            egui::Button::new("Clear"),
+                        )
+                        .clicked()
+                    {
+                        do_clear = true;
+                    }
+                });
+                ui.separator();
+                let current = self.undo.len();
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if ui
+                            .selectable_label(current == 0, "Initial state")
+                            .clicked()
+                        {
+                            jump_to = Some(0);
+                        }
+                        for (idx, snap) in self.undo.iter().enumerate() {
+                            let step = idx + 1;
+                            let label = format!("{step}. {}", snap.label);
+                            if ui.selectable_label(current == step, label).clicked() {
+                                jump_to = Some(step);
+                            }
+                        }
+                        for (r_idx, snap) in self.redo.iter().rev().enumerate() {
+                            let step = current + r_idx + 1;
+                            let text = RichText::new(format!("{step}. {} (undone)", snap.label))
+                                .color(MUTED);
+                            if ui.selectable_label(false, text).clicked() {
+                                jump_to = Some(step);
+                            }
+                        }
+                    });
+            });
+        if !open {
+            self.show_history = false;
+        }
+        if do_clear {
+            self.undo.clear();
+            self.redo.clear();
+        } else if do_undo {
+            self.undo();
+        } else if do_redo {
+            self.redo();
+        } else if let Some(target) = jump_to {
+            self.jump_to_history(target);
+        }
     }
 
     /// Create a new layer above the active one and make it active.
@@ -3570,7 +3732,7 @@ impl Editor {
     pub fn layer_act(&mut self, act: LayerPanelAct) {
         match act {
             LayerPanelAct::Add => {
-                self.push_undo();
+                self.push_undo_labeled("Add layer");
                 self.add_layer_at_base();
             }
             LayerPanelAct::Activate(i) => {
@@ -3579,7 +3741,7 @@ impl Editor {
                 }
             }
             LayerPanelAct::Duplicate(i) => {
-                self.push_undo();
+                self.push_undo_labeled("Duplicate layer");
                 if self.layers.duplicate(i).is_some() {
                     self.refresh_layers();
                     self.sync_stack_carried();
@@ -3590,7 +3752,7 @@ impl Editor {
             }
             LayerPanelAct::Remove(i) => {
                 if i < self.layers.len() {
-                    self.push_undo();
+                    self.push_undo_labeled("Remove layer");
                     self.layers.remove(i);
                     self.after_stack_edit();
                 }
@@ -3630,7 +3792,7 @@ impl Editor {
             }
             LayerPanelAct::Clear(i) => {
                 if i < self.layers.len() {
-                    self.push_undo();
+                    self.push_undo_labeled("Clear layer");
                     self.layers.clear_layer(i);
                     self.refresh_layers();
                     self.sync_stack_carried();
@@ -3644,7 +3806,7 @@ impl Editor {
                 if i == 0 {
                     self.op_merge_layer(0);
                 } else {
-                    self.push_undo();
+                    self.push_undo_labeled("Merge layer down");
                     let mut base = self.base.as_deref().unwrap_or(&self.world).clone();
                     self.layers.merge_down(i, &mut base);
                     self.refresh_layers();
@@ -3656,7 +3818,7 @@ impl Editor {
                 self.op_merge_visible_layers();
             }
             LayerPanelAct::RemoveAll => {
-                self.push_undo();
+                self.push_undo_labeled("Remove all layers");
                 self.layers.clear();
                 if let Some(base) = self.base.take() {
                     self.world = *base;
@@ -4489,82 +4651,242 @@ fn editor_tools_ui(ui: &mut egui::Ui, ed: &mut Editor, actions: &mut Vec<Act>) {
             });
         }
         Tool::Tree => {
-            ui.label(RichText::new("Painted tree").small().color(MUTED));
-            let mut codes: Vec<(u8, String, [f32; 3])> = vec![
-                (0, "Eraser".into(), [0.45, 0.45, 0.45]),
-                (1, "Oak".into(), [0.28, 0.52, 0.22]),
-                (2, "Birch".into(), [0.62, 0.72, 0.42]),
-                (3, "Spruce".into(), [0.16, 0.36, 0.24]),
-                (4, "Mixed".into(), [0.32, 0.55, 0.30]),
-            ];
-            for (i, e) in ed.world.schematics.iter().enumerate() {
-                if e.is_tree() {
-                    codes.push((5 + i as u8, e.def.label(), [0.34, 0.50, 0.30]));
-                }
+            ui.label(RichText::new("Tree area preset").small().color(MUTED));
+            let mut codes: Vec<(u8, String, [f32; 3])> =
+                vec![(0, "Eraser".into(), [0.45, 0.45, 0.45])];
+            for p in &ed.world.tree_presets {
+                codes.push((
+                    p.code,
+                    p.name.clone(),
+                    [
+                        p.color[0] as f32 / 255.0,
+                        p.color[1] as f32 / 255.0,
+                        p.color[2] as f32 / 255.0,
+                    ],
+                ));
             }
             let mut sel = ed.tree_kind;
             swatch_grid_codes(ui, &codes, &mut sel, 8);
             ed.tree_kind = sel;
 
+            let next_code = |presets: &[merna_core::meta::TreePreset]| -> Option<u8> {
+                (1u8..=255).find(|c| presets.iter().all(|p| p.code != *c))
+            };
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Trunk").small().color(MUTED));
-                ui.add(
-                    egui::DragValue::new(&mut ed.world.tree_style.trunk)
-                        .range(0..=16)
-                        .speed(1.0)
-                        .custom_formatter(|n, _| {
-                            if n <= 0.0 {
-                                "auto".into()
-                            } else {
-                                format!("{n:.0}")
+                if ui.small_button("+ New preset").clicked() {
+                    if let Some(code) = next_code(&ed.world.tree_presets) {
+                        ed.world.tree_presets.push(merna_core::meta::TreePreset {
+                            code,
+                            name: format!("Custom {code}"),
+                            color: [68, 160, 88],
+                            spacing: 4,
+                            density: 70,
+                            trunk: 0,
+                            canopy: 0,
+                            entries: vec![merna_core::meta::TreePresetEntry {
+                                kind: "oak".into(),
+                                weight: 1,
+                            }],
+                        });
+                        ed.tree_kind = code;
+                        ed.mark_dirty();
+                    }
+                }
+                let sel_idx = ed
+                    .world
+                    .tree_presets
+                    .iter()
+                    .position(|p| p.code == ed.tree_kind);
+                if ui
+                    .add_enabled(sel_idx.is_some(), egui::Button::new("Duplicate").small())
+                    .clicked()
+                {
+                    if let (Some(idx), Some(code)) = (sel_idx, next_code(&ed.world.tree_presets)) {
+                        let mut copy = ed.world.tree_presets[idx].clone();
+                        copy.code = code;
+                        copy.name = format!("{} copy", copy.name);
+                        ed.world.tree_presets.push(copy);
+                        ed.tree_kind = code;
+                        ed.mark_dirty();
+                    }
+                }
+                let can_del = sel_idx.is_some() && ed.world.tree_presets.len() > 1;
+                if ui
+                    .add_enabled(can_del, egui::Button::new("Delete").small())
+                    .clicked()
+                {
+                    if let Some(idx) = sel_idx {
+                        let removed = ed.world.tree_presets.remove(idx).code;
+                        for t in &mut ed.world.tree {
+                            if *t == removed {
+                                *t = 0;
                             }
-                        }),
-                );
-                ui.label(RichText::new("Canopy").small().color(MUTED));
-                ui.add(
-                    egui::DragValue::new(&mut ed.world.tree_style.canopy)
-                        .range(0..=3)
-                        .speed(1.0)
-                        .custom_formatter(|n, _| {
-                            if n <= 0.0 {
-                                "auto".into()
-                            } else {
-                                format!("{n:.0}")
-                            }
-                        }),
-                );
+                        }
+                        ed.tree_kind = ed.world.tree_presets[0].code;
+                        ed.mark_dirty();
+                    }
+                }
             });
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Spacing").small().color(MUTED));
-                ui.add(
-                    egui::DragValue::new(&mut ed.tree_spacing)
-                        .range(1..=16)
-                        .speed(1.0)
-                        .custom_formatter(|n, _| {
-                            if n <= 1.0 {
-                                "off".into()
-                            } else {
-                                format!("{n:.0} blocks")
-                            }
-                        }),
-                )
-                .on_hover_text(
-                    "Grid cell in blocks: one tree per cell, so 4 leaves gaps between trunks. \
-                     1 paints every column. A spaced stroke replaces the trees under the brush.",
-                );
-                ui.label(RichText::new("Density").small().color(MUTED));
-                ui.add(
-                    egui::DragValue::new(&mut ed.tree_density)
-                        .range(5..=100)
-                        .speed(1.0)
-                        .suffix("%"),
-                )
-                .on_hover_text("Share of the cells in the brush that receive a tree.");
-            });
+
+            if let Some(p_idx) = ed
+                .world
+                .tree_presets
+                .iter()
+                .position(|p| p.code == ed.tree_kind)
+            {
+                let mut tree_choices: Vec<(String, String)> = vec![
+                    ("oak".into(), "Oak".into()),
+                    ("birch".into(), "Birch".into()),
+                    ("spruce".into(), "Spruce".into()),
+                    ("mixed".into(), "Mixed (oak/birch/spruce)".into()),
+                ];
+                for e in &ed.world.schematics {
+                    if e.is_tree() {
+                        tree_choices.push((e.def.key.clone(), e.def.label()));
+                    }
+                }
+                let mut changed = false;
+                let p = &mut ed.world.tree_presets[p_idx];
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Name").small().color(MUTED));
+                    if ui
+                        .add(egui::TextEdit::singleline(&mut p.name).desired_width(120.0))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if egui::color_picker::color_edit_button_srgb(ui, &mut p.color).changed() {
+                        changed = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Spacing").small().color(MUTED));
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut p.spacing)
+                                .range(1..=16)
+                                .speed(1.0)
+                                .custom_formatter(|n, _| {
+                                    if n <= 1.0 {
+                                        "off".into()
+                                    } else {
+                                        format!("{n:.0} blocks")
+                                    }
+                                }),
+                        )
+                        .on_hover_text("Export-time grid cell in blocks between trees")
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.label(RichText::new("Density").small().color(MUTED));
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut p.density)
+                                .range(1..=100)
+                                .speed(1.0)
+                                .suffix("%"),
+                        )
+                        .on_hover_text("Share of cells inside the painted area that generate a tree on export")
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Trunk").small().color(MUTED));
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut p.trunk)
+                                .range(0..=16)
+                                .speed(1.0)
+                                .custom_formatter(|n, _| {
+                                    if n <= 0.0 {
+                                        "auto".into()
+                                    } else {
+                                        format!("{n:.0}")
+                                    }
+                                }),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.label(RichText::new("Canopy").small().color(MUTED));
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut p.canopy)
+                                .range(0..=3)
+                                .speed(1.0)
+                                .custom_formatter(|n, _| {
+                                    if n <= 0.0 {
+                                        "auto".into()
+                                    } else {
+                                        format!("{n:.0}")
+                                    }
+                                }),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                });
+                ui.label(RichText::new("Tree mix (generated on export)").small().color(MUTED));
+                let mut remove_entry: Option<usize> = None;
+                let can_remove = p.entries.len() > 1;
+                for (ei, entry) in p.entries.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        let shown = tree_choices
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(&entry.kind))
+                            .map(|(_, l)| l.clone())
+                            .unwrap_or_else(|| entry.kind.clone());
+                        egui::ComboBox::from_id_salt(("tree_preset_entry", p_idx, ei))
+                            .selected_text(shown)
+                            .width(120.0)
+                            .show_ui(ui, |ui| {
+                                for (k, l) in &tree_choices {
+                                    if ui
+                                        .selectable_value(&mut entry.kind, k.clone(), l)
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        ui.label(RichText::new("w").small().color(MUTED));
+                        if ui
+                            .add(egui::DragValue::new(&mut entry.weight).range(1..=100))
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if can_remove && ui.small_button("×").clicked() {
+                            remove_entry = Some(ei);
+                        }
+                    });
+                }
+                if let Some(ei) = remove_entry {
+                    p.entries.remove(ei);
+                    changed = true;
+                }
+                if ui.small_button("+ Add tree kind").clicked() {
+                    p.entries.push(merna_core::meta::TreePresetEntry {
+                        kind: "oak".into(),
+                        weight: 1,
+                    });
+                    changed = true;
+                }
+                if changed {
+                    ed.mark_dirty();
+                }
+            }
+
             if ui
                 .button("Import tree model…")
                 .on_hover_text(
-                    "Schematic (.schem, .nbt, .schematic, .litematic) painted like a tree",
+                    "Schematic (.schem, .nbt, .schematic, .litematic) added as a tree preset",
                 )
                 .clicked()
             {
@@ -4575,13 +4897,23 @@ fn editor_tools_ui(ui: &mut egui::Ui, ed: &mut Editor, actions: &mut Vec<Act>) {
                 {
                     match ed.import_schematic(&path, "tree") {
                         Ok(key) => {
-                            let code = 5 + ed
-                                .world
-                                .schematics
-                                .iter()
-                                .position(|e| e.def.key == key)
-                                .unwrap_or(0) as u8;
-                            ed.tree_kind = code;
+                            if let Some(code) = next_code(&ed.world.tree_presets) {
+                                ed.world.tree_presets.push(merna_core::meta::TreePreset {
+                                    code,
+                                    name: key.clone(),
+                                    color: [86, 128, 76],
+                                    spacing: 5,
+                                    density: 65,
+                                    trunk: 0,
+                                    canopy: 0,
+                                    entries: vec![merna_core::meta::TreePresetEntry {
+                                        kind: key.clone(),
+                                        weight: 1,
+                                    }],
+                                });
+                                ed.tree_kind = code;
+                            }
+                            ed.mark_dirty();
                             ed.status = Some((format!("Imported tree {key}."), false));
                         }
                         Err(e) => ed.status = Some((e, true)),
@@ -5043,33 +5375,6 @@ fn view_settings_menu(ui: &mut egui::Ui, ed: &mut Editor) {
             );
         ui.checkbox(&mut ed.view_lighting, "Lighting")
             .on_hover_text("Shade faces by direction; off draws flat, evenly lit colours");
-        ui.separator();
-        // Wide, low maps look like flat slabs at true 1:1:1 scale, so auto picks a vertical
-        // exaggeration from the relief; the slider takes over when auto is off.
-        let auto = ed.height_scale <= 0.0;
-        let auto_value = crate::view3d::auto_height_scale(&ed.world);
-        let mut auto_checked = auto;
-        if ui
-            .checkbox(&mut auto_checked, "Auto height scale")
-            .on_hover_text(
-                "Scale the height axis so the relief reads: about a fifth of the map's longer side, up to 8x",
-            )
-            .changed()
-        {
-            ed.height_scale = if auto_checked { 0.0 } else { auto_value };
-        }
-        let mut shown = if auto { auto_value } else { ed.height_scale };
-        ui.add_enabled(
-            !auto,
-            egui::Slider::new(&mut shown, 1.0..=crate::view3d::MAX_HEIGHT_SCALE)
-                .text("Height scale")
-                .fixed_decimals(1)
-                .suffix("x"),
-        )
-        .on_hover_text("Vertical exaggeration of the 3D views; 1.0 is true 1:1:1 proportions");
-        if !auto {
-            ed.height_scale = shown;
-        }
         ui.separator();
         ui.label(
             RichText::new(if ed.pack.is_some() {
@@ -7250,70 +7555,15 @@ mod tests {
         ed
     }
 
-    /// The tree brush scatters one candidate per cell, so a stroke leaves gaps instead of
-    /// painting every column under the brush.
+    /// The tree brush paints continuous preset areas (expanded at export time, not in editor).
     #[test]
-    fn tree_brush_leaves_gaps_between_trunks() {
+    fn tree_brush_paints_preset_area_and_eraser_clears() {
         let mut ed = editor(Tool::Tree);
-        ed.tree_kind = 1;
-        ed.tree_spacing = 4;
-        ed.tree_density = 100;
+        ed.tree_kind = 2;
         ed.apply_dab(32.0, 32.0, 0.0);
 
-        let trees: Vec<(i32, i32)> = (0..64)
-            .flat_map(|z| (0..64).map(move |x| (x, z)))
-            .filter(|&(x, z)| ed.world.tree[z as usize * 64 + x as usize] != 0)
-            .collect();
-        // A 12-block brush covers ~28 cells of 4x4; the falloff thins most rim cells.
-        assert!(trees.len() > 5, "only {} trees", trees.len());
-        assert!(trees.len() < 60, "{} trees is a carpet", trees.len());
-        for (i, a) in trees.iter().enumerate() {
-            for b in &trees[i + 1..] {
-                let d = (a.0 - b.0).abs().max((a.1 - b.1).abs());
-                assert!(d >= 2, "trunks at {a:?} and {b:?} are adjacent");
-            }
-        }
-    }
-
-    /// Repainting an existing dense clump with a spaced brush thins it instead of layering on top.
-    #[test]
-    fn spaced_repaint_thins_an_existing_clump() {
-        let mut ed = editor(Tool::Tree);
-        ed.tree_kind = 1;
-        ed.tree_spacing = 1;
-        ed.apply_dab(32.0, 32.0, 0.0);
-        let dense = ed.world.tree.iter().filter(|&&t| t != 0).count();
-        assert!(dense > 300, "{dense}");
-
-        ed.tree_spacing = 4;
-        ed.tree_density = 100;
-        ed.apply_dab(32.0, 32.0, 0.0);
-        let thin = ed.world.tree.iter().filter(|&&t| t != 0).count();
-        assert!(thin * 2 < dense, "{thin} vs {dense}");
-        let trees: Vec<(i32, i32)> = (0..64)
-            .flat_map(|z| (0..64).map(move |x| (x, z)))
-            .filter(|&(x, z)| ed.world.tree[z as usize * 64 + x as usize] != 0)
-            .collect();
-        for (i, a) in trees.iter().enumerate() {
-            for b in &trees[i + 1..] {
-                assert!((a.0 - b.0).abs().max((a.1 - b.1).abs()) >= 2, "{a:?} {b:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn tree_density_and_eraser() {
-        let mut ed = editor(Tool::Tree);
-        ed.tree_kind = 1;
-        ed.tree_spacing = 4;
-        ed.tree_density = 20;
-        ed.apply_dab(32.0, 32.0, 0.0);
-        let sparse = ed.world.tree.iter().filter(|&&t| t != 0).count();
-
-        ed.tree_density = 100;
-        ed.apply_dab(32.0, 32.0, 0.0);
-        let dense = ed.world.tree.iter().filter(|&&t| t != 0).count();
-        assert!(sparse > 0 && sparse < dense, "{sparse} vs {dense}");
+        let painted = ed.world.tree.iter().filter(|&&t| t == 2).count();
+        assert!(painted > 300, "expected continuous preset area, got {painted}");
 
         ed.tree_kind = 0;
         ed.apply_dab(32.0, 32.0, 0.0);
