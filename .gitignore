@@ -15,6 +15,7 @@ Cargo.lock.bak
 /scratch/
 /tmp/
 /dist/
+/script/
 *.mca
 *.mca_old
 *.world

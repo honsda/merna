@@ -10,8 +10,56 @@ impl Editor {
         self.center = egui::vec2(w * 0.5, h * 0.5);
         self.needs_fit = false;
     }
+    fn next_unit(&mut self) -> f32 {
+        let mut x = self.rng;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng = x;
+        (x >> 40) as f32 / (1u32 << 24) as f32
+    }
+
+    pub fn brush_scatter_reach(&self) -> f32 {
+        let pct = (self.brush_scatter_pct / 100.0).clamp(0.0, 1.0);
+        if pct > 0.0 || self.brush_spread <= 1 {
+            pct
+        } else {
+            1.0
+        }
+    }
+
     pub fn apply_dab(&mut self, cx: f32, cz: f32, flatten_target: f32) {
+        let copies = if self.tool == Tool::Structure {
+            1
+        } else {
+            self.brush_spread.clamp(1, 16)
+        };
+        for _ in 0..copies {
+            self.apply_dab_once(cx, cz, flatten_target);
+        }
+    }
+
+    fn apply_dab_once(&mut self, cx: f32, cz: f32, flatten_target: f32) {
         let r = self.radius.round().max(1.0);
+        let scatter = self.brush_scatter_reach();
+        let (mut cx, mut cz) = (cx, cz);
+        if scatter > 0.0 {
+            let angle = self.next_unit() * std::f32::consts::TAU;
+            let dist = self.next_unit().sqrt() * r * scatter;
+            cx += angle.cos() * dist;
+            cz += angle.sin() * dist;
+        }
+        let (rot_cos, rot_sin, flip_x, flip_z) = if self.brush_randomize {
+            let angle = self.next_unit() * std::f32::consts::TAU;
+            (
+                angle.cos(),
+                angle.sin(),
+                self.next_unit() < 0.5,
+                self.next_unit() < 0.5,
+            )
+        } else {
+            (1.0, 0.0, false, false)
+        };
         let strength = (self.strength_pct / 100.0).clamp(0.0, 1.0);
         let tool = self.tool;
         let height_mode = self.height_mode;
@@ -38,10 +86,15 @@ impl Editor {
         if ww == 0 || wh == 0 {
             return;
         }
-        let x0 = ((cx - r).floor() as i32).max(0);
-        let x1 = ((cx + r).ceil() as i32).min(ww - 1);
-        let z0 = ((cz - r).floor() as i32).max(0);
-        let z1 = ((cz + r).ceil() as i32).min(wh - 1);
+        let extent = if custom.is_some() {
+            r * (rot_cos.abs() + rot_sin.abs())
+        } else {
+            r
+        };
+        let x0 = ((cx - extent).floor() as i32).max(0);
+        let x1 = ((cx + extent).ceil() as i32).min(ww - 1);
+        let z0 = ((cz - extent).floor() as i32).max(0);
+        let z1 = ((cz + extent).ceil() as i32).min(wh - 1);
         if x0 > x1 || z0 > z1 {
             return;
         }
@@ -103,8 +156,11 @@ impl Editor {
                 }
                 Pattern::Custom(_) => {
                     let (mw, mh, ref alpha) = custom.as_ref()?;
-                    let u = (dx / r + 1.0) * 0.5;
-                    let v = (dz / r + 1.0) * 0.5;
+                    let (rx, rz) = (dx * rot_cos + dz * rot_sin, -dx * rot_sin + dz * rot_cos);
+                    let mx = if flip_x { -rx } else { rx };
+                    let mz = if flip_z { -rz } else { rz };
+                    let u = (mx / r + 1.0) * 0.5;
+                    let v = (mz / r + 1.0) * 0.5;
                     if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
                         return None;
                     }

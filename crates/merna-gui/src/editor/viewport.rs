@@ -337,6 +337,17 @@ impl MernaApp {
                 };
                 let fill = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 24);
                 let edge = egui::Stroke::new(1.5_f32, col);
+                if ed.brush_scatter_reach() > 0.0 {
+                    let reach = rpx * (1.0 + ed.brush_scatter_reach());
+                    painter.circle_stroke(
+                        c,
+                        reach,
+                        egui::Stroke::new(
+                            1.0_f32,
+                            Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 120),
+                        ),
+                    );
+                }
                 match ed.pattern {
                     Pattern::Round | Pattern::Custom(_) => {
                         painter.circle_filled(c, rpx, fill);

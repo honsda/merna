@@ -107,6 +107,35 @@ pub fn editor_tools_ui(ui: &mut egui::Ui, ed: &mut Editor, actions: &mut Vec<Act
     if let Some(p) = pick {
         ed.pattern = p;
     }
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut ed.brush_randomize, "Randomize")
+            .on_hover_text("Randomly rotate and mirror custom brush masks on each dab");
+        ui.label(RichText::new("Scatter").small().color(MUTED));
+        ui.add(
+            egui::Slider::new(&mut ed.brush_scatter_pct, 0.0..=100.0)
+                .suffix(" %")
+                .show_value(false),
+        )
+        .on_hover_text("Randomly offset each dab within this percentage of the brush radius");
+        if ed.brush_scatter_pct > 0.0 {
+            ui.label(
+                RichText::new(format!("{:.0} %", ed.brush_scatter_pct))
+                    .small()
+                    .color(MUTED),
+            );
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Spread").small().color(MUTED));
+        ui.add(
+            egui::Slider::new(&mut ed.brush_spread, 1..=16)
+                .integer()
+                .suffix(" x"),
+        )
+        .on_hover_text(
+            "How many copies of the brush are stamped per dab, scattered around the cursor",
+        );
+    });
     if ui
         .small_button("Reload brushes")
         .on_hover_text(

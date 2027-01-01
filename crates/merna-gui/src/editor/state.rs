@@ -54,6 +54,14 @@ impl Editor {
             tree_kind: 1,
             pattern: Pattern::Round,
             brushes,
+            brush_randomize: false,
+            brush_scatter_pct: 0.0,
+            brush_spread: 1,
+            rng: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0x9E37_79B9_7F4A_7C15)
+                | 1,
             structure_sel,
             structure_offset: 0,
             structure_dir: None,
@@ -426,8 +434,11 @@ pub fn brush_dirs(scene: Option<&Path>) -> Vec<PathBuf> {
         dirs.push(cwd.join("brushes"));
     }
     if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            dirs.push(parent.join("brushes"));
+        let mut dir = exe.parent().map(Path::to_path_buf);
+        for _ in 0..4 {
+            let Some(d) = dir else { break };
+            dirs.push(d.join("brushes"));
+            dir = d.parent().map(Path::to_path_buf);
         }
     }
     dirs

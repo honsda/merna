@@ -651,3 +651,187 @@ fn layer_merge_and_duplicate_round_trip() {
     assert!(ed.undo());
     assert_eq!(ed.layers.len(), 2);
 }
+
+#[test]
+fn custom_mask_limits_painted_area() {
+    let path = std::env::temp_dir().join(format!("merna_custom_{}.png", std::process::id()));
+    let px = [255u8, 0, 255, 0];
+    merna_core::png::write_gray_png(&path, 2, 2, &px).unwrap();
+    let mask = crate::brush::load_mask(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let mut ed = editor(Tool::Height);
+    ed.brushes = vec![mask];
+    ed.radius = 16.0;
+    ed.height_step = 1.0;
+    ed.pattern = Pattern::Custom(0);
+    let before = ed.world.heights.clone();
+    ed.apply_dab(32.0, 32.0, 0.0);
+    let mut left = 0;
+    let mut right = 0;
+    for z in 16..48 {
+        for x in 16..48 {
+            let i = z * 64 + x;
+            let changed = (ed.world.heights[i] - before[i]).abs() > 1e-4;
+            if changed && x < 32 {
+                left += 1;
+            }
+            if changed && x >= 32 {
+                right += 1;
+            }
+        }
+    }
+    assert!(left > 100, "masked half should paint, got {left}");
+    assert_eq!(right, 0, "empty half must stay untouched, got {right}");
+}
+
+#[test]
+fn randomize_rotates_custom_mask_orientation() {
+    let path = std::env::temp_dir().join(format!("merna_half_{}.png", std::process::id()));
+    let w = 8usize;
+    let mut px = vec![0u8; w * w];
+    for y in 0..w {
+        for x in 0..w {
+            if x < w / 2 {
+                px[y * w + x] = 255;
+            }
+        }
+    }
+    merna_core::png::write_gray_png(&path, w as u32, w as u32, &px).unwrap();
+    let plain = crate::brush::load_mask(&path).unwrap();
+    let rotated = crate::brush::load_mask(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+
+    let mut ed = editor(Tool::Height);
+    ed.brushes = vec![plain];
+    ed.radius = 16.0;
+    ed.height_step = 1.0;
+    ed.pattern = Pattern::Custom(0);
+    let before = ed.world.heights.clone();
+    ed.brush_randomize = false;
+    ed.apply_dab(32.0, 32.0, 0.0);
+    let right_plain = (16..48)
+        .flat_map(|z| (32..48).map(move |x| z * 64 + x))
+        .filter(|&i| (ed.world.heights[i] - before[i]).abs() > 1e-4)
+        .count();
+    assert_eq!(
+        right_plain, 0,
+        "left-half mask must stay left when not randomized"
+    );
+
+    let mut ed = editor(Tool::Height);
+    ed.brushes = vec![rotated];
+    ed.radius = 16.0;
+    ed.height_step = 1.0;
+    ed.pattern = Pattern::Custom(0);
+    ed.brush_randomize = true;
+    ed.rng = 1;
+    let before = ed.world.heights.clone();
+    ed.apply_dab(32.0, 32.0, 0.0);
+    let right_rot = (16..48)
+        .flat_map(|z| (32..48).map(move |x| z * 64 + x))
+        .filter(|&i| (ed.world.heights[i] - before[i]).abs() > 1e-4)
+        .count();
+    assert!(
+        right_rot > 0,
+        "randomized mask should rotate across the centre"
+    );
+}
+
+#[test]
+fn scatter_offsets_dabs_within_radius() {
+    let mut ed = editor(Tool::Height);
+    ed.radius = 12.0;
+    ed.height_step = 1.0;
+    ed.pattern = Pattern::Round;
+    ed.brush_scatter_pct = 100.0;
+    ed.rng = 1;
+    let before = ed.world.heights.clone();
+    ed.apply_dab(32.0, 32.0, 0.0);
+    let (mut sx, mut sy, mut n) = (0.0f32, 0.0f32, 0.0f32);
+    for z in 0..64 {
+        for x in 0..64 {
+            let i = z * 64 + x;
+            let changed = (ed.world.heights[i] - before[i]).abs() > 1e-4;
+            if changed {
+                sx += x as f32 + 0.5;
+                sy += z as f32 + 0.5;
+                n += 1.0;
+            }
+        }
+    }
+    assert!(n > 0.0, "scattered dab should paint");
+    let (cx, cy) = (sx / n, sy / n);
+    let offset = ((cx - 32.0).powi(2) + (cy - 32.0).powi(2)).sqrt();
+    assert!(
+        offset > 1.0,
+        "scattered dab should shift away from centre, got {offset}"
+    );
+    let far = (cx - 32.0).abs().max((cy - 32.0).abs());
+    assert!(
+        far <= 24.0,
+        "scatter must stay within the brush radius reach"
+    );
+}
+
+#[test]
+fn spread_stamps_multiple_copies_per_dab() {
+    let mut ed = editor(Tool::Height);
+    ed.radius = 8.0;
+    ed.height_step = 1.0;
+    ed.pattern = Pattern::Round;
+    ed.brush_scatter_pct = 100.0;
+    ed.rng = 7;
+    let before = ed.world.heights.clone();
+    ed.brush_spread = 1;
+    ed.apply_dab(32.0, 32.0, 0.0);
+    let single: f32 = ed
+        .world
+        .heights
+        .iter()
+        .zip(&before)
+        .map(|(a, b)| (a - b).abs())
+        .sum();
+
+    let mut ed = editor(Tool::Height);
+    ed.radius = 8.0;
+    ed.height_step = 1.0;
+    ed.pattern = Pattern::Round;
+    ed.brush_scatter_pct = 100.0;
+    ed.rng = 7;
+    ed.brush_spread = 8;
+    ed.apply_dab(32.0, 32.0, 0.0);
+    let spread: f32 = ed
+        .world
+        .heights
+        .iter()
+        .zip(&before)
+        .map(|(a, b)| (a - b).abs())
+        .sum();
+    assert!(
+        spread > single * 2.0,
+        "spread should stamp more paint per dab: single={single} spread={spread}"
+    );
+}
+
+#[test]
+fn spread_without_scatter_spreads_over_the_brush_area() {
+    let mut ed = editor(Tool::Height);
+    ed.radius = 8.0;
+    ed.height_step = 1.0;
+    ed.pattern = Pattern::Round;
+    ed.rng = 3;
+    ed.brush_spread = 8;
+    ed.brush_scatter_pct = 0.0;
+    let before = ed.world.heights.clone();
+    ed.apply_dab(32.0, 32.0, 0.0);
+    let max_dx = (0..64)
+        .flat_map(|z| (0..64).map(move |x| (x, z)))
+        .filter(|&(x, z)| (ed.world.heights[z * 64 + x] - before[z * 64 + x]).abs() > 1e-4)
+        .map(|(x, _)| (x as i32 - 32).abs())
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_dx > 8,
+        "spread copies should land outside the plain radius, max dx={max_dx}"
+    );
+}

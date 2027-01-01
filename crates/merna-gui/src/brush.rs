@@ -1,8 +1,17 @@
 use eframe::egui;
-use merna_core::png::RowReader;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 pub const MAX_MASK: usize = 256;
+
+const SHIPPED: &[(&str, &str, &[u8])] = &[
+    (
+        "splatter",
+        "png",
+        include_bytes!("../../../brushes/splatter.png"),
+    ),
+    ("star", "svg", include_bytes!("../../../brushes/star.svg")),
+];
 
 pub struct Mask {
     pub name: String,
@@ -71,30 +80,52 @@ pub fn load_dirs(dirs: &[PathBuf]) -> Vec<Mask> {
             if seen.contains(&canon) {
                 continue;
             }
+            let name = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "brush".into());
+            if out.iter().any(|m| m.name.eq_ignore_ascii_case(&name)) {
+                continue;
+            }
             if let Ok(mask) = load_mask(&path) {
                 seen.push(canon);
                 out.push(mask);
             }
         }
     }
+    for (name, ext, data) in SHIPPED {
+        if out.iter().any(|m| m.name.eq_ignore_ascii_case(name)) {
+            continue;
+        }
+        if let Ok(mask) = load_mask_data(name, ext, data) {
+            out.push(mask);
+        }
+    }
     out
 }
 
 pub fn load_mask(path: &Path) -> Result<Mask, String> {
+    let name = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "brush".into());
     let ext = path
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
+    let data =
+        std::fs::read(path).map_err(|e| format!("brush: cannot read {}: {e}", path.display()))?;
+    load_mask_data(&name, &ext, &data)
+}
+
+fn load_mask_data(name: &str, ext: &str, data: &[u8]) -> Result<Mask, String> {
     let (width, height, alpha) = if ext == "svg" || ext == "svgz" {
-        load_svg(path)?
+        load_svg_data(data, name)?
     } else {
-        load_png(path)?
+        load_png_data(data, name)?
     };
     Ok(Mask {
-        name: path
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "brush".into()),
+        name: name.to_string(),
         width,
         height,
         alpha,
@@ -102,48 +133,59 @@ pub fn load_mask(path: &Path) -> Result<Mask, String> {
     })
 }
 
-fn load_png(path: &Path) -> Result<(usize, usize, Vec<u8>), String> {
-    let mut r = RowReader::open(path)?;
-    let w = r.width() as usize;
-    let h = r.height() as usize;
-    if w == 0 || h == 0 {
-        return Err(format!("brush: {} is empty", path.display()));
+fn load_png_data(data: &[u8], name: &str) -> Result<(usize, usize, Vec<u8>), String> {
+    let mut dec = png::Decoder::new(Cursor::new(data));
+    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = dec.read_info().map_err(|e| format!("brush: {name}: {e}"))?;
+    let (ct, bd) = reader.output_color_type();
+    if bd != png::BitDepth::Eight {
+        return Err(format!("brush: {name}: unsupported bit depth {bd:?}"));
     }
-    let channels = r.channels();
-    let mut row = vec![0u8; w * channels];
+    let channels = match ct {
+        png::ColorType::Grayscale => 1,
+        png::ColorType::GrayscaleAlpha => 2,
+        png::ColorType::Rgb => 3,
+        png::ColorType::Rgba => 4,
+        png::ColorType::Indexed => {
+            return Err(format!("brush: {name}: palette could not be expanded"))
+        }
+    };
+    let w = reader.info().width as usize;
+    let h = reader.info().height as usize;
+    if w == 0 || h == 0 {
+        return Err(format!("brush: {name} is empty"));
+    }
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let frame = reader
+        .next_frame(&mut buf)
+        .map_err(|e| format!("brush: {name}: {e}"))?;
+    let row = &buf[..frame.buffer_size()];
+    if row.len() < w * h * channels {
+        return Err(format!("brush: {name} ended early"));
+    }
     let mut alpha = vec![0u8; w * h];
-    for y in 0..h {
-        if !r.read_row_into(&mut row)? {
-            return Err(format!("brush: {} ended early", path.display()));
-        }
-        for x in 0..w {
-            let o = x * channels;
-            let v = match channels {
-                1 => row[o],
-                2 => {
-                    let a = row[o + 1] as u16;
-                    ((row[o] as u16 * a) / 255) as u8
-                }
-                3 => {
-                    ((row[o] as u16 * 299 + row[o + 1] as u16 * 587 + row[o + 2] as u16 * 114)
-                        / 1000) as u8
-                }
-                _ => row[o + 3],
-            };
-            alpha[y * w + x] = v;
-        }
+    for i in 0..w * h {
+        let o = i * channels;
+        alpha[i] = match channels {
+            1 => row[o],
+            2 => ((row[o] as u16 * row[o + 1] as u16) / 255) as u8,
+            3 => luminance(row[o], row[o + 1], row[o + 2]),
+            _ => row[o + 3],
+        };
     }
     let (w, h, alpha) = downscale(w, h, alpha);
     Ok((w, h, alpha))
 }
 
-fn load_svg(path: &Path) -> Result<(usize, usize, Vec<u8>), String> {
-    let data =
-        std::fs::read(path).map_err(|e| format!("brush: cannot read {}: {e}", path.display()))?;
+fn luminance(r: u8, g: u8, b: u8) -> u8 {
+    ((r as u32 * 299 + g as u32 * 587 + b as u32 * 114) / 1000) as u8
+}
+
+fn load_svg_data(data: &[u8], name: &str) -> Result<(usize, usize, Vec<u8>), String> {
     let opt = resvg::usvg::Options::default();
     let resolvers = resvg::usvg::Resolvers::default();
-    let tree = resvg::usvg::Tree::from_data(&data, &opt, &resolvers)
-        .map_err(|e| format!("brush: {} is not valid SVG: {e}", path.display()))?;
+    let tree = resvg::usvg::Tree::from_data(data, &opt, &resolvers)
+        .map_err(|e| format!("brush: {name} is not valid SVG: {e}"))?;
     let size = tree.size();
     let (sw, sh) = (size.width().max(1.0), size.height().max(1.0));
     let scale = (MAX_MASK as f32 / sw.max(sh)).min(1.0);
@@ -234,10 +276,58 @@ mod tests {
         let _ = std::fs::remove_file(&p);
     }
 
+    fn write_png(name: &str, color: png::ColorType, w: u32, h: u32, px: &[u8]) -> PathBuf {
+        let p = temp(name);
+        let file = std::fs::File::create(&p).unwrap();
+        let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+        enc.set_color(color);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut wr = enc.write_header().unwrap();
+        wr.write_image_data(px).unwrap();
+        p
+    }
+
     #[test]
-    fn missing_folders_are_ignored() {
+    fn missing_folders_still_offer_shipped_brushes() {
         let dirs = vec![temp("no-such-folder")];
-        assert!(load_dirs(&dirs).is_empty());
+        let names: Vec<String> = load_dirs(&dirs).into_iter().map(|m| m.name).collect();
+        assert!(names.iter().any(|n| n == "star"), "{names:?}");
+        assert!(names.iter().any(|n| n == "splatter"), "{names:?}");
+    }
+
+    #[test]
+    fn rgba_png_mask_uses_alpha() {
+        let mut px = vec![0u8; 8 * 8 * 4];
+        for y in 0..8 {
+            for x in 0..8 {
+                let o = (y * 8 + x) * 4;
+                px[o..o + 4].copy_from_slice(&[255, 255, 255, if x < 4 { 255 } else { 0 }]);
+            }
+        }
+        let p = write_png("rgba.png", png::ColorType::Rgba, 8, 8, &px);
+        let m = load_mask(&p).unwrap();
+        assert!(m.sample(0.1, 0.5) > 0.9, "opaque half must paint");
+        assert!(m.sample(0.9, 0.5) < 0.1, "transparent half must not paint");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn rgb_png_mask_uses_luminance() {
+        let mut px = vec![0u8; 8 * 8 * 3];
+        for y in 0..8 {
+            for x in 0..8 {
+                let o = (y * 8 + x) * 3;
+                let v = if x < 4 { 255 } else { 0 };
+                px[o] = v;
+                px[o + 1] = v;
+                px[o + 2] = v;
+            }
+        }
+        let p = write_png("rgb.png", png::ColorType::Rgb, 8, 8, &px);
+        let m = load_mask(&p).unwrap();
+        assert!(m.sample(0.1, 0.5) > 0.9);
+        assert!(m.sample(0.9, 0.5) < 0.1);
+        let _ = std::fs::remove_file(&p);
     }
 
     #[test]
