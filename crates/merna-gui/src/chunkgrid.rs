@@ -62,6 +62,8 @@ pub struct ChunkGridState {
     pub pan: Vec2,
     /// Bounding-box drag in progress, if any.
     drag: Option<BoxDrag>,
+    /// "Add to selection" checkbox: drags add the box instead of replacing the selection.
+    pub add: bool,
     /// Right/middle button pan in progress.
     panning: bool,
 }
@@ -72,6 +74,7 @@ impl Default for ChunkGridState {
             zoom: 1.0,
             pan: Vec2::ZERO,
             drag: None,
+            add: false,
             panning: false,
         }
     }
@@ -272,7 +275,7 @@ pub fn grid_ui(
         if let Some(p) = pointer {
             if view_rect.contains(p) {
                 if let Some((cx, cy)) = cell_of_pointer(p) {
-                    let mode = if shift_held {
+                    let mode = if shift_held || state.add {
                         DragMode::Add
                     } else if ctrl_held {
                         DragMode::Remove
@@ -315,10 +318,15 @@ pub fn grid_ui(
             }
         }
     } else if let Some(drag) = state.drag.take() {
-        // Released: a plain click (no movement) toggles the single chunk under the cursor.
-        if !drag.moved && drag.mode == DragMode::Replace {
+        // Released: a plain click (no movement) toggles the single chunk under the cursor;
+        // in Add mode a click selects it, in Remove mode (Ctrl) it deselects it.
+        if !drag.moved {
             let mut next = drag.base.clone();
-            next.toggle(drag.anchor.0, drag.anchor.1);
+            match drag.mode {
+                DragMode::Replace => next.toggle(drag.anchor.0, drag.anchor.1),
+                DragMode::Add => next.set(drag.anchor.0, drag.anchor.1, true),
+                DragMode::Remove => next.set(drag.anchor.0, drag.anchor.1, false),
+            }
             if next != *sel {
                 *sel = next;
                 changed = true;
@@ -525,6 +533,12 @@ pub fn grid_ui(
             sel.invert();
             changed = true;
         }
+        ui.checkbox(&mut state.add, "Add to selection")
+            .on_hover_text(
+                "When checked, dragging a box keeps the current selection and adds the box to it \
+                 (same as holding Shift); clicking adds a single chunk. Unchecked, a drag replaces \
+                 the selection.",
+            );
         let count = sel.count();
         ui.label(
             RichText::new(format!("{count} of {} chunks selected", sel.total()))
