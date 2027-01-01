@@ -1,14 +1,3 @@
-//! Review tab: a rotatable textured 3D view of an imported structure or tree.
-//!
-//! Loads any format [`merna_core::schem`] understands (`.schem`, `.nbt`, `.schematic`,
-//! `.litematic`) with the viewer's looser size caps, so a build far too large to stamp into a scene
-//! can still be reviewed. Very large models are drawn at a reduced detail (one cell per `N` blocks)
-//! so a 3.4-million-block build stays interactive; the cell size is shown in the overlay.
-//!
-//! Faces are hidden-face culled once at load; the per-frame work is projecting the remaining quads
-//! and drawing them through a resource-pack atlas. Without a pack the blocks fall back to the flat
-//! colours from [`crate::world::block_color`].
-
 use crate::textures::{self, FaceTex, TexturePack};
 use crate::view3d::{self, Basis, Camera3d, Quad, V3};
 use eframe::egui::{self, Align2, Color32, FontId, Rect, RichText, Sense, Shape, Vec2};
@@ -17,63 +6,40 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 
-/// Coarse cells a model is decimated towards before rendering (higher = sharper, slower).
 const CELL_TARGET: i64 = 240_000;
-/// Hard cap on visible faces so a pathological model cannot stall the frame.
 const MAX_FACES: usize = 900_000;
 
-/// One visible voxel face, in coarse-cell coordinates.
 #[derive(Clone, Copy)]
 pub struct Face {
     pub cell: [i32; 3],
     pub block: u16,
-    /// Box index within the palette block's [`Geom::boxes`].
     pub sub: u16,
-    /// 0 = up, 1 = down, 2 = +x, 3 = -x, 4 = +z, 5 = -z; 6/7 = the two crossed quads.
     pub dir: u8,
 }
 
-/// A unit-cube box: minimum and maximum corners in `0..1` cell space.
 pub type Box3 = ([f32; 3], [f32; 3]);
 
-/// How a palette block is drawn. Non-cube blocks are approximations of the vanilla block model so
-/// lanterns, plants, slabs and stairs do not appear as solid cubes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BlockShape {
-    /// A full opaque cube (the default).
     Cube,
-    /// A full cube with alpha cutout (leaves, azalea): drawn double-sided and not culled against
-    /// other cutout blocks, so the canopy shows depth through the transparent pixels.
     Cutout,
-    /// Two crossed quads (grass, ferns, flowers, saplings, chains, torches).
     Cross,
-    /// A small centred box (lanterns, candles).
     Lantern,
-    /// A thin floor layer (carpets, lily pads).
     Carpet,
-    /// A half-height slab (bottom, top or double).
     Slab,
-    /// A stair: the lower half plus an upper half on one side.
     Stairs,
-    /// A thin full-height post (walls, fences).
     Post,
-    /// A thin box (closed trapdoors).
     Trapdoor,
 }
 
-/// Per-palette drawing geometry: the shape and its boxes in unit-cube coordinates.
 #[derive(Clone)]
 pub struct Geom {
     pub shape: BlockShape,
     pub boxes: Vec<Box3>,
-    /// Optional per-box face UV rectangles (`[u0, v0, u1, v1]` in `0..1` texture space), indexed by
-    /// box then by direction (0 = up, 1 = down, 2 = +x, 3 = -x, 4 = +z, 5 = -z). Used by blocks
-    /// whose texture packs several parts into one image (the lantern). `None` = the whole tile.
     pub uvs: Option<Vec<[[f32; 4]; 6]>>,
 }
 
 impl Geom {
-    /// Classify a block state name and its properties into drawable geometry.
     fn for_block(name: &str, props: &[(String, String)]) -> Geom {
         let n = strip_ns(name);
         let shape = shape_of(&n, props);
@@ -85,10 +51,6 @@ impl Geom {
             }
             BlockShape::Cube | BlockShape::Cutout => vec![([0.0, 0.0, 0.0], [1.0, 1.0, 1.0])],
             BlockShape::Lantern => {
-                // Vanilla `template_lantern`: a 6x7x6 body, a 4x2 cap and a small hook, each face
-                // sampling its own region of the lantern texture (the texture packs the body, the
-                // cap and the hook into one 16x16 image). A hanging lantern sits one pixel higher
-                // and its hook reaches up to the ceiling.
                 let s = 1.0 / 16.0;
                 let side_body = [0.0, 2.0 * s, 6.0 * s, 9.0 * s];
                 let end_body = [0.0, 9.0 * s, 6.0 * s, 15.0 * s];
@@ -144,43 +106,34 @@ impl Geom {
         Geom { shape, boxes, uvs }
     }
 
-    /// Leaves and crossed quads are drawn from both sides.
     fn double_sided(&self) -> bool {
         matches!(self.shape, BlockShape::Cutout | BlockShape::Cross)
     }
 
-    /// The atlas sub-rectangle for one box face, when the block's texture packs several parts into
-    /// one image (the lantern). `None` = sample the whole tile.
     fn face_uv(&self, sub: usize, dir: u8) -> Option<[f32; 4]> {
         let uvs = self.uvs.as_ref()?;
         uvs.get(sub).map(|faces| faces[(dir as usize).min(5)])
     }
 
-    /// Full cubes are the only blocks that hide their neighbours' faces.
     fn opaque(&self) -> bool {
         self.shape == BlockShape::Cube
     }
 }
 
-/// A model prepared for drawing: decimated face list plus the info the overlay shows.
 pub struct RenderModel {
     pub name: String,
     pub size: [i32; 3],
     pub blocks: usize,
-    /// Blocks per render cell (1 = full detail).
     pub stride: i32,
     pub center: [f32; 3],
     pub half: f32,
-    /// Block name per palette entry (used to look up pack textures).
     pub palette: Vec<String>,
-    /// Drawing geometry per palette entry (parallel to `palette`).
     pub geom: Vec<Geom>,
     pub faces: Vec<Face>,
     pub truncated: bool,
 }
 
 impl RenderModel {
-    /// Decimate and face-cull a parsed blueprint once, so the frame loop only projects quads.
     fn build(bp: Blueprint) -> RenderModel {
         let [w, h, l] = bp.size;
         let mut stride = 1i32;
@@ -267,8 +220,6 @@ impl RenderModel {
                     if boundary {
                         if let Some(&nblk) = occ.get(&(x + d[0], y + d[1], z + d[2])) {
                             let nc = class[nblk as usize];
-                            // Cull behind opaque cubes, and between two cutout blocks (avoids
-                            // doubled interior faces while letting leaves show depth).
                             if nc == 1 || (c == 2 && nc == 2) {
                                 continue;
                             }
@@ -305,7 +256,6 @@ impl RenderModel {
     }
 }
 
-/// Strip `minecraft:` and any block-state suffix.
 fn strip_ns(name: &str) -> String {
     name.split('[')
         .next()
@@ -315,7 +265,6 @@ fn strip_ns(name: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// A block-state property value (`""` when absent).
 fn prop<'a>(props: &'a [(String, String)], key: &str) -> &'a str {
     props
         .iter()
@@ -324,7 +273,6 @@ fn prop<'a>(props: &'a [(String, String)], key: &str) -> &'a str {
         .unwrap_or("")
 }
 
-/// Classify a base block name (no namespace) into a drawable shape.
 fn shape_of(n: &str, props: &[(String, String)]) -> BlockShape {
     if n.ends_with("_leaves")
         || n.ends_with("_wart_block")
@@ -361,7 +309,6 @@ fn shape_of(n: &str, props: &[(String, String)]) -> BlockShape {
     BlockShape::Cube
 }
 
-/// Plants and other blocks drawn as two crossed quads.
 fn is_cross(n: &str) -> bool {
     matches!(
         n,
@@ -404,7 +351,6 @@ fn is_cross(n: &str) -> bool {
         || n.ends_with("_petals")
 }
 
-/// The two boxes of a stair: a full lower half and an upper half on one side (`half=top` flips it).
 fn stairs_boxes(props: &[(String, String)]) -> Vec<Box3> {
     // (x0, x1, z0, z1) of the tall half, opposite the facing direction.
     let (x0, x1, z0, z1) = match prop(props, "facing") {
@@ -426,7 +372,6 @@ fn stairs_boxes(props: &[(String, String)]) -> Vec<Box3> {
     }
 }
 
-/// State of the Models review tab.
 pub struct ModelViewer {
     pub model: Option<RenderModel>,
     model_rx: Option<Receiver<Result<RenderModel, String>>>,
@@ -437,9 +382,7 @@ pub struct ModelViewer {
     pack_rx: Option<Receiver<Result<TexturePack, String>>>,
     pub pack_error: Option<String>,
     pub pack_source: Option<PathBuf>,
-    /// Try the installed vanilla client jar once, on first use of the tab.
     vanilla_tried: bool,
-    /// Show a vanilla-loading failure (set only for a manual "Use vanilla", not the auto try).
     vanilla_report: bool,
     atlas: Option<egui::TextureHandle>,
     face_tex: Vec<FaceTex>,
@@ -496,7 +439,6 @@ impl ModelViewer {
         self.vanilla_report = false;
     }
 
-    /// Load the installed vanilla client textures (they are not shipped with merna).
     fn begin_vanilla(&mut self, report: bool) {
         let (tx, rx) = channel();
         std::thread::spawn(move || {
@@ -537,10 +479,7 @@ impl ModelViewer {
         }
     }
 
-    /// Drain the background loaders and upload a freshly decoded pack as a nearest-sampled atlas.
     fn poll(&mut self, ctx: &egui::Context) {
-        // Vanilla textures are the default: try the installed client jar once, when this tab is
-        // first drawn. If none is found, the flat colours stay and no error is shown.
         if !self.vanilla_tried && self.pack.is_none() && self.pack_rx.is_none() {
             self.vanilla_tried = true;
             self.begin_vanilla(false);
@@ -587,7 +526,6 @@ impl ModelViewer {
         }
     }
 
-    /// Resolve each palette entry to a pack texture (or a flat fallback colour).
     fn rebuild_faces(&mut self) {
         let Some(m) = &self.model else {
             self.face_tex.clear();
@@ -603,7 +541,6 @@ impl ModelViewer {
             .collect();
     }
 
-    /// Draw the tab: toolbar, then the rotatable viewport.
     pub fn ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         self.poll(ctx);
         self.accept_drops(ctx);
@@ -798,8 +735,6 @@ impl ModelViewer {
                 let (corners, normal) = face_quad(f.dir, lo, hi, cell);
                 (corners, normal, geom.is_some_and(|g| g.double_sided()))
             };
-            // Backface culling: drop faces whose outward normal points away from the camera.
-            // Leaves and crossed plants are double-sided, so they are kept from either side.
             if !double {
                 let c = V3::new(
                     (corners[0].x + corners[1].x + corners[2].x + corners[3].x) * 0.25,
@@ -858,7 +793,6 @@ impl ModelViewer {
     }
 }
 
-/// The four corners and outward normal of one box face inside `cell` (`[x0,y0,z0,x1,y1,z1]`).
 fn face_quad(dir: u8, lo: [f32; 3], hi: [f32; 3], cell: [f32; 6]) -> ([V3; 4], V3) {
     let sx = cell[3] - cell[0];
     let sy = cell[4] - cell[1];
@@ -927,7 +861,6 @@ fn face_quad(dir: u8, lo: [f32; 3], hi: [f32; 3], cell: [f32; 6]) -> ([V3; 4], V
     }
 }
 
-/// The two diagonal quads of a crossed plant, drawn double-sided.
 fn crossed_quad(dir: u8, cell: [f32; 6]) -> ([V3; 4], V3, bool) {
     let (x0, y0, z0, x1, y1, z1) = (cell[0], cell[1], cell[2], cell[3], cell[4], cell[5]);
     if dir == 6 {
@@ -955,7 +888,6 @@ fn crossed_quad(dir: u8, cell: [f32; 6]) -> ([V3; 4], V3, bool) {
     }
 }
 
-/// Flat fallback when no pack is loaded.
 fn flat_face(name: &str) -> FaceTex {
     let c = crate::world::block_color(name);
     FaceTex {

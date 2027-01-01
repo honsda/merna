@@ -1,32 +1,15 @@
-//! GPU acceleration for the 2D map preview.
-//!
-//! When eframe runs on a real (discrete) GPU with OpenGL 4.3 or newer, the top-down map preview
-//! is shaded by a compute shader into an OpenGL texture that is registered with egui via
-//! `eframe::Frame::register_native_glow_texture`; nothing is read back to the CPU. Integrated
-//! GPUs, older drivers, software rasterisers and any shader failure fall back to the CPU path in
-//! `editor::sync_preview` (state [`Gpu::Off`]).
-//!
-//! The shader is a line-for-line copy of `world::render_preview_region` (materials, biome tint,
-//! water depth, tree colour, hillshade) so CPU and GPU previews look the same.
-
 use crate::world::WorldMap;
 use eframe::egui;
 use eframe::glow;
 use eframe::glow::HasContext;
 use std::sync::Arc;
 
-/// Largest side of the preview texture (matches `editor::PREVIEW_MAX_SIDE`).
 pub const TEX_MAX: u32 = 2048;
-/// Work group edge of the compute shader (`local_size_x`/`local_size_y`).
 const WG: u32 = 8;
 
-/// State of the GPU preview accelerator, kept in the editor.
 pub enum Gpu {
-    /// Not probed yet; the first frame with a GL context decides.
     Pending,
-    /// CPU fallback; the string says why.
     Off(String),
-    /// Compute-shader preview active.
     On(GpuPreview),
 }
 
@@ -37,7 +20,6 @@ impl Default for Gpu {
 }
 
 impl Gpu {
-    /// Short one-line status shown at the bottom of the editor side panel.
     pub fn label(&self) -> String {
         match self {
             Gpu::Pending => "2D preview: CPU (GPU not checked yet)".into(),
@@ -51,8 +33,6 @@ impl Gpu {
     }
 }
 
-/// The GPU-rendered preview currently on screen: egui texture id, preview texel size and the
-/// full texture size (the preview lives in its top-left corner).
 #[derive(Clone, Copy, Debug)]
 pub struct PreviewTex {
     pub id: egui::TextureId,
@@ -63,7 +43,6 @@ pub struct PreviewTex {
 }
 
 impl PreviewTex {
-    /// Upper-right UV corner sampling exactly the `pw` x `ph` preview texels.
     pub fn uv_max(&self) -> egui::Pos2 {
         egui::pos2(
             self.pw as f32 / self.tw.max(1) as f32,
@@ -72,11 +51,6 @@ impl PreviewTex {
     }
 }
 
-/// True when `(vendor, renderer)` names a discrete (non-integrated) GPU worth using.
-///
-/// Integrated GPUs (Intel HD/UHD/Iris, AMD "Radeon(TM) Graphics" / Vega / 680M-class APUs,
-/// Apple silicon, Qualcomm), software rasterisers and unknown renderers return `false`, so the
-/// CPU path is kept on machines without a real GPU.
 pub fn is_discrete_gpu(vendor: &str, renderer: &str) -> bool {
     let v = vendor.to_ascii_lowercase();
     let r = renderer.to_ascii_lowercase();
@@ -96,8 +70,6 @@ pub fn is_discrete_gpu(vendor: &str, renderer: &str) -> bool {
     if v.contains("nvidia") || r.contains("nvidia") {
         return true;
     }
-    // AMD: only the Radeon RX / Pro / VII / HD / R9 / R7 families, FirePro and Instinct are
-    // discrete; "AMD Radeon(TM) Graphics", "Radeon Vega 8", "Radeon 680M" etc. are APU graphics.
     if v.contains("amd") || r.contains("amd") || r.contains("radeon") || v.contains("ati") {
         const DISCRETE: [&str; 15] = [
             "radeon rx",
@@ -118,8 +90,6 @@ pub fn is_discrete_gpu(vendor: &str, renderer: &str) -> bool {
         ];
         return DISCRETE.iter().any(|s| r.contains(s));
     }
-    // Intel: discrete Arc A/B series and Arc Pro; "Intel(R) Arc(TM) Graphics" is the Meteor Lake
-    // iGPU, and HD/UHD/Iris are integrated as well.
     if v.contains("intel") || r.contains("intel") {
         const DISCRETE: [&str; 6] = [
             "arc(tm) a",
@@ -134,7 +104,6 @@ pub fn is_discrete_gpu(vendor: &str, renderer: &str) -> bool {
     false
 }
 
-/// Compute shader: same maths as `world::render_preview_region`.
 const SHADER: &str = r#"#version 430
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -249,7 +218,6 @@ fn pack_bytes(v: &[u8]) -> Vec<u32> {
     out
 }
 
-/// Compute-shader preview renderer bound to one OpenGL context.
 pub struct GpuPreview {
     gl: Arc<glow::Context>,
     renderer: String,
@@ -258,14 +226,11 @@ pub struct GpuPreview {
     uploaded: Option<(u32, u32)>,
     max_block: usize,
     tint_count: i32,
-    /// Owned by egui once registered; the value is kept for image binding (`Copy`).
     tex: glow::Texture,
     tex_id: egui::TextureId,
 }
 
 impl GpuPreview {
-    /// Probe the current OpenGL context and set up the compute preview. `register` hands the new
-    /// texture to egui and returns the id [egui::Painter::image] can draw.
     pub fn new(
         gl: Arc<glow::Context>,
         register: &mut dyn FnMut(glow::Texture) -> egui::TextureId,
@@ -306,10 +271,6 @@ impl GpuPreview {
             if max_block == 0 {
                 return Err("no shader storage blocks".into());
             }
-            // egui_glow decodes sampled textures from sRGB when the context supports it
-            // (`SRGB_TEXTURES`), so the preview texture uses sRGB storage too. `imageStore`
-            // writes the bytes unchanged; sampling decodes them and egui's shader re-encodes,
-            // which reproduces the CPU colours exactly.
             let srgb = gl
                 .supported_extensions()
                 .iter()
@@ -357,8 +318,6 @@ impl GpuPreview {
                 TEX_MAX as i32,
                 TEX_MAX as i32,
             );
-            // Same sampling as the CPU preview's `PIXELATED` egui options: nearest magnification,
-            // linear minification, clamped edges.
             gl.tex_parameter_i32(
                 glow::TEXTURE_2D,
                 glow::TEXTURE_MIN_FILTER,
@@ -398,14 +357,10 @@ impl GpuPreview {
         }
     }
 
-    /// Renderer name for the status label (e.g. "NVIDIA GeForce RTX 3050 Laptop GPU").
     pub fn renderer(&self) -> &str {
         &self.renderer
     }
 
-    /// Render the block region `[x0, x1) x [z0, z1)` of `world` at `stride` blocks per texel into
-    /// the GPU texture and return the texture id + size to draw. `content_changed` re-uploads the
-    /// map rasters to the GPU (pan/zoom refreshes skip the upload).
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
@@ -490,8 +445,6 @@ impl GpuPreview {
         })
     }
 
-    /// Upload the map rasters (heights, water, material, biome, tree, biome tints) as shader
-    /// storage buffers. Done only when the map content changes, not on pan/zoom.
     fn upload(&mut self, world: &WorldMap, width: u32, height: u32) -> Result<(), String> {
         let n = width as usize * height as usize;
         if world.heights.len() < n
@@ -533,8 +486,6 @@ impl GpuPreview {
 }
 
 impl Drop for GpuPreview {
-    /// Free the compute program and storage buffers. The output texture was handed to egui on
-    /// registration and egui_glow's painter deletes it, so it is not deleted here.
     fn drop(&mut self) {
         unsafe {
             for b in self.bufs {

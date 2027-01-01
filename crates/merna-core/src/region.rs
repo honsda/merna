@@ -1,13 +1,9 @@
-//! Anvil region files (`.mca`): writing and reading.
-
 use std::fs;
 use std::io::Write;
 use std::path::Path;
 
 pub const SECTOR: usize = 4096;
 
-/// Build the bytes of a region file from compressed chunk payloads `(local_index, zlib_bytes)`.
-/// `local_index = (chunk_x & 31) + (chunk_z & 31) * 32` (0..1023).
 pub fn build_region_bytes(chunks: &[(u16, Vec<u8>)], now_secs: u32) -> Result<Vec<u8>, String> {
     let mut sorted: Vec<&(u16, Vec<u8>)> = chunks.iter().collect();
     sorted.sort_by_key(|(idx, _)| *idx);
@@ -44,7 +40,6 @@ pub fn build_region_bytes(chunks: &[(u16, Vec<u8>)], now_secs: u32) -> Result<Ve
     Ok(buf)
 }
 
-/// Write a region file atomically (temp file + rename).
 pub fn write_region(path: &Path, chunks: &[(u16, Vec<u8>)], now_secs: u32) -> Result<u64, String> {
     let bytes = build_region_bytes(chunks, now_secs)?;
     if let Some(parent) = path.parent() {
@@ -65,14 +60,12 @@ pub fn write_region(path: &Path, chunks: &[(u16, Vec<u8>)], now_secs: u32) -> Re
     Ok(bytes.len() as u64)
 }
 
-/// One raw chunk entry from a region file.
 pub struct RawChunk {
     pub local_index: u16,
     pub compression: u8,
     pub payload: Vec<u8>,
 }
 
-/// Read all chunk entries (compressed payloads) from a region file.
 pub fn read_region_raw(path: &Path) -> Result<Vec<RawChunk>, String> {
     let data = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     if data.len() < 2 * SECTOR {

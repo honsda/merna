@@ -1,10 +1,3 @@
-//! Seeded 3D generation preview for one biome.
-//!
-//! A small 64 x 64 plot is generated from the biome's ground mix and baked features, using the
-//! same deterministic scatter helpers as the exporter. The plot is rendered with the editor's 3D
-//! pipeline: terrain columns, water, patch blocks, trees and schematic models are all one
-//! read-only mesh. Changing the seed regenerates the plot; looping cycles the seed every 1.5 s.
-
 use crate::view3d::{Camera3d, RenderOpts};
 use crate::world::{self, BiomeRow, SchematicEntry, WorldMap};
 use eframe::egui;
@@ -12,30 +5,20 @@ use merna_core::feature::{self, FeatureDef, FeatureKind};
 use merna_core::meta::{BiomeStyle, GroundMode};
 use std::collections::HashMap;
 
-/// Blocks per side of the preview plot.
 pub const PLOT_SIZE: u32 = 64;
-/// Water surface (world Y) in the preview; columns below it are flooded.
 const WATER_LEVEL: f32 = 60.0;
-/// Cap on decoration voxels in one plot, so a dense catalog cannot stall the preview.
 const MAX_VOXELS: usize = 40_000;
-/// Cap on structure voxels in the single-structure preview. Structures can be far larger than a
-/// scattered decoration, but the mesh is still rebuilt each frame, so this stays bounded.
 const MAX_STRUCTURE_VOXELS: usize = 150_000;
-/// Largest preview pad built around a structure, in blocks (keeps the preview mesh bounded).
 const MAX_STRUCTURE_PAD: i32 = 512;
-/// Seconds between seed changes while looping.
 const LOOP_SECS: f32 = 1.5;
 
-/// One generated plot, ready to draw.
 pub struct Plot {
     pub world: WorldMap,
     pub vox: HashMap<(i32, i32, i32), [f32; 3]>,
     pub top_tint: Vec<Option<[f32; 3]>>,
-    /// World Y the camera should orbit around (middle of the terrain).
     pub center_y: f32,
 }
 
-/// Preview state owned by the editor: camera, seed, loop flag and the cached plot.
 pub struct BiomePreview {
     pub cam: Camera3d,
     pub seed: u64,
@@ -62,8 +45,6 @@ impl Default for BiomePreview {
 }
 
 impl BiomePreview {
-    /// Draw the seed controls and the 3D plot. Falls back to a message when the biome list is
-    /// empty (the caller normally guarantees a selection).
     pub fn ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -135,17 +116,12 @@ impl BiomePreview {
         );
     }
 
-    /// Advance to a new deterministic seed and force a rebuild.
     pub fn new_seed(&mut self) {
         self.seed = feature::mix64(self.seed) | 1;
         self.signature = 0;
     }
 }
 
-/// Single-structure preview state owned by the editor: camera, cache key and the cached plot.
-///
-/// The Structures tab reuses the top biome viewport to show the selected model on a small flat
-/// pad, so it can be inspected before being wired into the biome.
 pub struct StructurePreview {
     pub cam: Camera3d,
     signature: u64,
@@ -166,8 +142,6 @@ impl Default for StructurePreview {
 }
 
 impl StructurePreview {
-    /// Draw the selected structure in the viewport, rebuilding the plot when the selection,
-    /// model or custom texture colours change.
     pub fn ui(
         &mut self,
         ui: &mut egui::Ui,
@@ -217,7 +191,6 @@ impl StructurePreview {
     }
 }
 
-/// Split the top editor pane into a top-down map on the left and the 3D preview on the right.
 #[allow(clippy::too_many_arguments)]
 fn split_plot(
     ui: &mut egui::Ui,
@@ -252,7 +225,6 @@ fn split_plot(
     crate::view3d::ui_plot(ui, ctx, plot, cam, pack, title, hint, plot_h, opts, atlas);
 }
 
-/// FNV-1a hash of the selected structure and the colours that affect its preview.
 fn structure_signature(source: &WorldMap, entry: &SchematicEntry) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut add = |bytes: &[u8]| {
@@ -276,7 +248,6 @@ fn structure_signature(source: &WorldMap, entry: &SchematicEntry) -> u64 {
     h
 }
 
-/// FNV-1a hash of everything that changes what the plot looks like.
 fn signature(style: &BiomeStyle, source: &WorldMap, seed: u64) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut add = |bytes: &[u8]| {
@@ -302,7 +273,6 @@ fn signature(style: &BiomeStyle, source: &WorldMap, seed: u64) -> u64 {
     h
 }
 
-/// Build the seeded 64 x 64 plot for `style`.
 pub fn build_plot(style: &BiomeStyle, source: &WorldMap, seed: u64) -> Plot {
     let size = PLOT_SIZE;
     let n = (size * size) as usize;
@@ -521,10 +491,6 @@ pub fn build_plot(style: &BiomeStyle, source: &WorldMap, seed: u64) -> Plot {
     }
 }
 
-/// Build a flat pad with one structure centred on it, for the Structures tab viewport.
-///
-/// The pad is a neutral ground so the model reads clearly; it is sized to fit the model plus a
-/// margin (up to [`MAX_STRUCTURE_PAD`]) so small models are not lost in a 64 x 64 plot.
 pub fn build_structure_plot(source: &WorldMap, entry: &SchematicEntry) -> Plot {
     let sx = entry.bp.size[0].max(1);
     let sy = entry.bp.size[1].max(1);
@@ -576,7 +542,6 @@ pub fn build_structure_plot(source: &WorldMap, entry: &SchematicEntry) -> Plot {
     }
 }
 
-/// Insert one decoration voxel when it is inside the plot and the budget allows.
 fn put(
     vox: &mut HashMap<(i32, i32, i32), [f32; 3]>,
     x: i32,
@@ -591,7 +556,6 @@ fn put(
     vox.entry((x, y, z)).or_insert(color);
 }
 
-/// Pick one ground block by weight (smooth noise or per-column hash).
 fn pick_ground(style: &BiomeStyle, x: i32, z: i32, seed: u64) -> Option<usize> {
     let blocks = &style.ground.blocks;
     let total: u32 = blocks.iter().map(|b| b.weight as u32).sum();
@@ -619,8 +583,6 @@ fn pick_ground(style: &BiomeStyle, x: i32, z: i32, seed: u64) -> Option<usize> {
     None
 }
 
-/// Colour and terrain index for one ground/feature block name. Custom blocks use their painted
-/// average colour; known terrain materials feed the mesa strata ramp.
 fn ground_color(source: &WorldMap, name: &str, y: i32) -> ([f32; 3], u8) {
     if let Some(c) = source.custom_color(name) {
         return (c, 0);
@@ -640,8 +602,6 @@ fn ground_color(source: &WorldMap, name: &str, y: i32) -> ([f32; 3], u8) {
     (world::block_color(name), 0)
 }
 
-/// Does the chosen ground satisfy a feature's `surfaces` filter? Approximates the material
-/// profile from its name.
 fn surface_ok(def: &FeatureDef, ground: &str) -> bool {
     let n = ground.trim().to_ascii_lowercase();
     let profile = if n.contains("grass") || n.contains("podzol") {
@@ -666,7 +626,6 @@ fn surface_ok(def: &FeatureDef, ground: &str) -> bool {
     feature::surface_matches(&def.surfaces, ground, profile, bare, mesa)
 }
 
-/// Trunk and leaf colours for a tree feature (`def.tree`, weighted `mixed`).
 fn tree_palette(def: &FeatureDef, roll: u64) -> ([f32; 3], [f32; 3]) {
     let kind = match def.tree.to_ascii_lowercase().as_str() {
         "birch" => "birch",
@@ -687,7 +646,6 @@ fn tree_palette(def: &FeatureDef, roll: u64) -> ([f32; 3], [f32; 3]) {
     }
 }
 
-/// Stable per-feature scatter salt, matching the exporter's derivation.
 fn feature_salt(def: &FeatureDef) -> u32 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in def.id.bytes() {

@@ -1,11 +1,3 @@
-//! Ordered material / biome rules.
-//!
-//! A rule is `when = "<expression>"` plus any of `material`, `biome`, `water`.
-//! Rules run in file order; the first match wins unless `continue = true` is
-//! set, so the file reads like a decision list. Expressions use the same
-//! language as vector filters (see [`crate::expr`]) and see the per-cell
-//! variables below plus every named mask.
-
 use crate::descriptor::SceneFile;
 use crate::expr::{Env, Expr, Value};
 use std::collections::HashMap;
@@ -27,42 +19,29 @@ pub struct RuleSet {
     pub blanket_biome: u8,
 }
 
-/// Per-cell inputs available to rules.
 pub struct CellEnv<'a> {
     pub x: f64,
     pub z: f64,
     pub lon: f64,
     pub lat: f64,
-    /// Terrain elevation in metres (after the DEM scale/offset).
     pub elev_m: f64,
-    /// DEM terrain elevation in metres *before* carving.
     pub terrain_m: f64,
-    /// Encoded grid Y (before `hoff`).
     pub y: f64,
-    /// Slope in metres per block (horizontal).
     pub slope: f64,
     pub water: bool,
     pub sea: bool,
     pub river: bool,
     pub lake: bool,
-    /// Water depth in blocks (0 on dry cells).
     pub depth: f64,
     pub nodata: bool,
-    /// Dry cell of the shore ring around the sea.
     pub shore: bool,
-    /// Dry bank shelf of a river channel (walkable terrace at the water level).
     pub bank: bool,
-    /// Deterministic 0..1 value noise (the builder's terrain noise).
     pub noise: f64,
-    /// Relief: max-min encoded height in a 7x7 window.
     pub relief: f64,
-    /// Steps to the nearest water cell (0 = water, capped at 3).
     pub dd: f64,
-    /// Encoded water surface of the nearest water cell (NaN when none).
     pub wwi: f64,
     pub material: u8,
     pub biome: u8,
-    /// Mask rasters, sampled at `cell`.
     pub masks: &'a HashMap<String, Vec<u8>>,
     pub cell: usize,
 }
@@ -163,11 +142,6 @@ impl RuleSet {
         })
     }
 
-    /// Apply the rule stack to one cell. Returns the final water flag.
-    ///
-    /// Two passes: materials and water are settled first, then biomes are
-    /// chosen against the final material. Each pass is first-match-wins unless
-    /// the rule sets `continue = true`.
     #[inline]
     pub fn apply(&self, env: &mut CellEnv<'_>, water: &mut bool) {
         for r in &self.rules {
@@ -205,8 +179,6 @@ impl RuleSet {
     }
 }
 
-/// Named per-cell variables (and keywords) that must never be replaced by the
-/// material / biome constants.
 const RULE_VARS: [&str; 36] = [
     "x",
     "z",
@@ -246,9 +218,6 @@ const RULE_VARS: [&str; 36] = [
     "or",
 ];
 
-/// Replace bare material / biome names with their numeric indices, so a rule can
-/// read `material == MESA` or `biome == badlands`. Unknown identifiers are left
-/// alone: they are masks (or a typo the expression parser will report).
 fn substitute_names(src: &str, scene: &SceneFile) -> String {
     let mut out = String::with_capacity(src.len() + 8);
     let bytes = src.as_bytes();

@@ -1,16 +1,5 @@
-//! 16x16 pixel-art GUI icons.
-//!
-//! Every tool and brush icon is an explicit 16-row bitmap written out as ASCII art, drawn as 16x16
-//! coloured squares so it stays crisp at any UI scale (no anti-aliased vector strokes). The palette
-//! below is shared by all icons.
-//!
-//! * `.` / space: transparent
-//! * `k` outline, `w` snow/white, `s`/`S` stone, `g`/`G` grass, `b`/`B` wood, `c`/`C` water,
-//!   `y` gold, `r` red, `o` orange, `p` purple, `t` teal, `a` accent blue.
-
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
 
-/// A 16x16 icon, one string per row.
 pub type Bitmap = &'static [&'static str; 16];
 
 fn palette(c: u8) -> Option<Color32> {
@@ -36,7 +25,6 @@ fn palette(c: u8) -> Option<Color32> {
     Some(Color32::from_rgb(rgb.0, rgb.1, rgb.2))
 }
 
-/// Draw a bitmap centred in `rect`, 16x16 cells large.
 pub fn draw(p: &egui::Painter, rect: Rect, rows: Bitmap) {
     let cell = (rect.width().min(rect.height()) / 16.0).max(0.25);
     let ox = rect.center().x - 8.0 * cell;
@@ -57,7 +45,6 @@ pub fn draw(p: &egui::Painter, rect: Rect, rows: Bitmap) {
     }
 }
 
-/// Draw a two-tone mask bitmap: `#` is filled with `fg`, everything else is transparent.
 pub fn draw_mask(p: &egui::Painter, rect: Rect, rows: Bitmap, fg: Color32) {
     let cell = (rect.width().min(rect.height()) / 16.0).max(0.25);
     let ox = rect.center().x - 8.0 * cell;
@@ -78,7 +65,6 @@ pub fn draw_mask(p: &egui::Painter, rect: Rect, rows: Bitmap, fg: Color32) {
     }
 }
 
-/// Height / terrain tool: a snowy peak over a grassy base.
 pub static HEIGHT: [&str; 16] = [
     "                ",
     "                ",
@@ -98,7 +84,6 @@ pub static HEIGHT: [&str; 16] = [
     "                ",
 ];
 
-/// Water tool: a droplet and ripples.
 pub static WATER: [&str; 16] = [
     "                ",
     "                ",
@@ -118,7 +103,6 @@ pub static WATER: [&str; 16] = [
     "                ",
 ];
 
-/// Material tool: a paint brush.
 pub static MATERIAL: [&str; 16] = [
     "                ",
     "           kk   ",
@@ -138,7 +122,6 @@ pub static MATERIAL: [&str; 16] = [
     "                ",
 ];
 
-/// Biome tool: a leafy world.
 pub static BIOME: [&str; 16] = [
     "     kkkkkk     ",
     "   kkcccccckk   ",
@@ -158,7 +141,6 @@ pub static BIOME: [&str; 16] = [
     "                ",
 ];
 
-/// Tree tool: a round canopy over a trunk.
 pub static TREE: [&str; 16] = [
     "                ",
     "       kk       ",
@@ -178,7 +160,6 @@ pub static TREE: [&str; 16] = [
     "                ",
 ];
 
-/// Structure tool: a small roofed building.
 pub static STRUCTURE: [&str; 16] = [
     "                ",
     "       kk       ",
@@ -198,7 +179,6 @@ pub static STRUCTURE: [&str; 16] = [
     "                ",
 ];
 
-/// Brush mask: round.
 pub static ROUND: [&str; 16] = [
     "                ",
     "                ",
@@ -218,7 +198,6 @@ pub static ROUND: [&str; 16] = [
     "                ",
 ];
 
-/// Brush mask: square.
 pub static SQUARE: [&str; 16] = [
     "                ",
     "  ############  ",
@@ -238,7 +217,6 @@ pub static SQUARE: [&str; 16] = [
     "                ",
 ];
 
-/// Brush mask: diamond.
 pub static DIAMOND: [&str; 16] = [
     "                ",
     "       ##       ",
@@ -258,11 +236,6 @@ pub static DIAMOND: [&str; 16] = [
     "                ",
 ];
 
-// ---------------------------------------------------------------------------
-// Layers panel icons
-// ---------------------------------------------------------------------------
-
-/// Layer visible: an open eye.
 pub static EYE: [&str; 16] = [
     "                ",
     "                ",
@@ -282,7 +255,6 @@ pub static EYE: [&str; 16] = [
     "                ",
 ];
 
-/// Layer hidden: a greyed-out eye with a red slash.
 pub static EYE_OFF: [&str; 16] = [
     "                ",
     "              r ",
@@ -302,7 +274,6 @@ pub static EYE_OFF: [&str; 16] = [
     "                ",
 ];
 
-/// New layer: a green plus.
 pub static LAYER_ADD: [&str; 16] = [
     "                ",
     "                ",
@@ -322,7 +293,6 @@ pub static LAYER_ADD: [&str; 16] = [
     "                ",
 ];
 
-/// Duplicate layer: two overlapping sheets.
 pub static DUPLICATE: [&str; 16] = [
     "                ",
     "  kkkkkkkk      ",
@@ -342,7 +312,6 @@ pub static DUPLICATE: [&str; 16] = [
     "                ",
 ];
 
-/// Merge down: an arrow dropping onto one layer.
 pub static MERGE_DOWN: [&str; 16] = [
     "                ",
     "       yy       ",
@@ -362,7 +331,6 @@ pub static MERGE_DOWN: [&str; 16] = [
     "                ",
 ];
 
-/// Merge all: an arrow dropping through a stack of layers.
 pub static MERGE_ALL: [&str; 16] = [
     "                ",
     "       kk       ",
@@ -382,7 +350,6 @@ pub static MERGE_ALL: [&str; 16] = [
     "                ",
 ];
 
-/// Make active / confirm: a green check mark.
 pub static CHECK: [&str; 16] = [
     "                ",
     "                ",
@@ -402,7 +369,6 @@ pub static CHECK: [&str; 16] = [
     "                ",
 ];
 
-/// Move layer up: an upward arrow.
 pub static ARROW_UP: [&str; 16] = [
     "                ",
     "       ww       ",
@@ -422,7 +388,6 @@ pub static ARROW_UP: [&str; 16] = [
     "                ",
 ];
 
-/// Move layer down: a downward arrow.
 pub static ARROW_DOWN: [&str; 16] = [
     "                ",
     "                ",
@@ -442,7 +407,6 @@ pub static ARROW_DOWN: [&str; 16] = [
     "                ",
 ];
 
-/// Undo: a left arrow.
 pub static LEFT_ARROW: [&str; 16] = [
     "                ",
     "                ",
@@ -462,7 +426,6 @@ pub static LEFT_ARROW: [&str; 16] = [
     "                ",
 ];
 
-/// Redo: a right arrow.
 pub static RIGHT_ARROW: [&str; 16] = [
     "                ",
     "                ",
@@ -482,7 +445,6 @@ pub static RIGHT_ARROW: [&str; 16] = [
     "                ",
 ];
 
-/// Clear layer: a broom.
 pub static BROOM: [&str; 16] = [
     "                ",
     "           bb   ",
@@ -502,7 +464,6 @@ pub static BROOM: [&str; 16] = [
     "                ",
 ];
 
-/// Delete layer: a trash can.
 pub static TRASH: [&str; 16] = [
     "                ",
     "      kkkk      ",

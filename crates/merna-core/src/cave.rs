@@ -1,12 +1,3 @@
-//! Deterministic cave carving.
-//!
-//! Caves are computed per block from the scene seed and world coordinates, so the exporter needs
-//! no extra memory and two runs of the same scene produce identical chunks. Three styles mirror
-//! vanilla's cave types: cheese (blob chambers), spaghetti (tunnels) and noodle (thin tubes).
-//!
-//! Carving never touches the surface: the caller only carves `y <= h - 2`, keeps bedrock, and
-//! skips decoration overlays, so heightmaps, the walkable top layer and structures stay intact.
-
 use crate::meta::{CaveSettings, CaveStyle};
 use crate::terrain::{B_CAVE_AIR, B_LAVA};
 
@@ -22,11 +13,10 @@ fn mix(mut h: u64) -> u64 {
 
 #[inline]
 fn lattice(seed: u64, x: i32, y: i32, z: i32) -> f32 {
-    let h = mix(
-        seed ^ (x as i64 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-            ^ (y as i64 as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f)
-            ^ (z as i64 as u64).wrapping_mul(0x1656_67b1_9e37_79f9),
-    );
+    let h = mix(seed
+        ^ (x as i64 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (y as i64 as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f)
+        ^ (z as i64 as u64).wrapping_mul(0x1656_67b1_9e37_79f9));
     (h >> 40) as f32 / 16_777_216.0
 }
 
@@ -35,7 +25,6 @@ fn smooth(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Trilinear, smoothly interpolated value noise in `[0, 1]`.
 fn noise3(seed: u64, x: f32, y: f32, z: f32) -> f32 {
     let (xf, yf, zf) = (x.floor(), y.floor(), z.floor());
     let (xi, yi, zi) = (xf as i32, yf as i32, zf as i32);
@@ -57,7 +46,6 @@ fn noise3(seed: u64, x: f32, y: f32, z: f32) -> f32 {
     y0 + (y1 - y0) * tz
 }
 
-/// Two-octave field in `[0, 1]`.
 #[inline]
 fn fbm3(seed: u64, x: f32, y: f32, z: f32, sx: f32, sy: f32, sz: f32) -> f32 {
     let a = noise3(seed, x / sx, y / sy, z / sz);
@@ -71,12 +59,6 @@ fn fbm3(seed: u64, x: f32, y: f32, z: f32, sx: f32, sy: f32, sz: f32) -> f32 {
 }
 
 impl CaveSettings {
-    /// Whether the block at world `(wx, y, wz)` is carved out. The caller is responsible for the
-    /// surface/bedrock/decoration guards; this only evaluates the cave fields inside the range.
-    ///
-    /// The fields are smooth value noise sampled at roughly 10-25 block scales, so the result
-    /// reads as chambers and tunnels instead of scattered holes. `density` moves the thresholds
-    /// (never the noise), which keeps carving stable when the slider moves.
     pub fn carves(&self, seed: u64, wx: i32, y: i32, wz: i32) -> bool {
         if !self.active() || y < self.min_y || y > self.max_y {
             return false;
@@ -114,7 +96,6 @@ impl CaveSettings {
         }
     }
 
-    /// Replacement block for a carved position: `cave_air`, or lava at/below the lava level.
     #[inline]
     pub fn carved_block(&self, y: i32) -> u16 {
         if self.lava_level != CaveSettings::NO_LAVA && y <= self.lava_level {
@@ -125,7 +106,6 @@ impl CaveSettings {
     }
 }
 
-/// Deterministic share check for cave-surface decoration (`floor` on floors/ceilings).
 #[inline]
 pub fn covers(seed: u64, wx: i32, y: i32, wz: i32, percent: u8) -> bool {
     if percent == 0 {
@@ -134,11 +114,10 @@ pub fn covers(seed: u64, wx: i32, y: i32, wz: i32, percent: u8) -> bool {
     if percent >= 100 {
         return true;
     }
-    let h = mix(
-        seed ^ (wx as i64 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-            ^ (y as i64 as u64).wrapping_mul(0x85eb_ca6b)
-            ^ (wz as i64 as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f),
-    );
+    let h = mix(seed
+        ^ (wx as i64 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (y as i64 as u64).wrapping_mul(0x85eb_ca6b)
+        ^ (wz as i64 as u64).wrapping_mul(0xc2b2_ae3d_27d4_eb4f));
     (h % 100) < percent as u64
 }
 
@@ -204,7 +183,8 @@ mod tests {
     }
 
     #[test]
-    fn coverage_is_deterministic_and_roughly_percent() {        let mut hits = 0;
+    fn coverage_is_deterministic_and_roughly_percent() {
+        let mut hits = 0;
         for x in 0..100 {
             for z in 0..100 {
                 if covers(9, x, -20, z, 30) {
@@ -216,5 +196,3 @@ mod tests {
         assert!((18.0..42.0).contains(&pct), "coverage was {pct}%");
     }
 }
-
-

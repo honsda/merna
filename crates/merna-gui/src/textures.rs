@@ -1,77 +1,44 @@
-//! Minecraft resource-pack textures for the 3D preview.
-//!
-//! A pack is a folder or a `.zip` (the usual resource-pack format) holding
-//! `assets/minecraft/textures/block/*.png`. We decode every block texture once, average its colour
-//! and pack the images into one atlas; the model viewer then samples the atlas with per-face UVs,
-//! so a build is drawn with the pack's real textures instead of flat colours.
-//!
-//! Block states are mapped to textures heuristically ([`TexturePack::face`]): logs get a `_top`
-//! texture on their top face, stairs/slabs/walls fall back to their base material, grass uses
-//! `grass_block_top` on top and `grass_block_side` on the sides. Anything the pack does not contain
-//! falls back to the flat colour from [`crate::world::block_color`], so a partial pack still works.
-
 use egui::{Color32, ColorImage, Pos2, Rect};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-/// Which texture a voxel face uses.
 #[derive(Clone, Copy)]
 pub struct FaceTex {
-    /// Atlas slot for the top/bottom faces (`u32::MAX` = draw flat).
     pub top: u32,
-    /// Atlas slot for the four side faces.
     pub side: u32,
-    /// Flat colour to use when the pack has no texture for the block.
     pub avg: [u8; 3],
 }
 
 impl FaceTex {
-    /// Atlas slot for a face whose outward normal is `normal` (`up` if `normal.y != 0`).
     pub fn slot(&self, up: bool) -> Option<u32> {
         let s = if up { self.top } else { self.side };
         (s != u32::MAX).then_some(s)
     }
 }
 
-/// A loaded resource pack: an atlas plus the block-name → face cache.
 pub struct TexturePack {
     pub name: String,
-    /// Tiles per atlas row.
     pub per_row: usize,
-    /// The packed atlas (RGBA), with the default plains tint baked into greyscale tiles.
     pub atlas: ColorImage,
-    /// The same atlas with untinted (raw) pixels, for runtime biome tinting in the viewport.
     pub atlas_raw: ColorImage,
-    /// Per-slot runtime tint colour for greyscale-tintable tiles (grass, leaves, water);
-    /// `None` for tiles vanilla leaves untinted.
     pub tint_by_slot: Vec<Option<[u8; 3]>>,
-    /// Normalised rectangle of the atlas's reserved pure-white tile. Flat-coloured quads sample
-    /// it so they can share one depth-sorted mesh with the textured terrain.
     white: Rect,
-    /// Texture name (file stem, no `minecraft:`) → atlas slot.
     by_name: HashMap<String, u32>,
-    /// Average colour of each slot (flat fallback).
     avg_by_slot: Vec<[u8; 3]>,
-    /// Cached block → face mapping (strategies are tried once per block name).
     cache: RefCell<HashMap<String, FaceTex>>,
 }
 
 impl TexturePack {
-    /// Normalised atlas rectangle for one slot, inset by a hair so nearest sampling cannot bleed
-    /// a neighbouring tile into the edge.
     pub fn tile_rect(&self, slot: u32) -> Rect {
         slot_rect(self.per_row, slot)
     }
 
-    /// The atlas rectangle of the reserved pure-white tile (white, opaque, at every corner).
     pub fn white_rect(&self) -> Rect {
         self.white
     }
 
-    /// Like [`tile_rect`], but for a sub-rectangle of one tile given in `0..1` tile space. Used by
-    /// blocks whose texture packs several parts into one image (the lantern's body, cap and hook).
     pub fn tile_sub_rect(&self, slot: u32, uv: [f32; 4]) -> Rect {
         let per = self.per_row.max(1) as f32;
         let tile = 1.0 / per;
@@ -88,7 +55,6 @@ impl TexturePack {
         )
     }
 
-    /// Resolve a block state name (e.g. `minecraft:oak_stairs[facing=north]`) to its textures.
     pub fn face(&self, name: &str) -> FaceTex {
         if let Some(f) = self.cache.borrow().get(name) {
             return *f;
@@ -130,7 +96,6 @@ impl TexturePack {
     }
 }
 
-/// Strip `minecraft:` and any block-state properties.
 fn base_name(name: &str) -> String {
     name.split('[')
         .next()
@@ -140,11 +105,7 @@ fn base_name(name: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// Ordered `(side, top)` texture-name pairs to try for a block. The first pair whose side texture
-/// is present in the pack wins; the top falls back to the side when the top texture is absent.
 fn texture_candidates(base: &str) -> Vec<(String, String)> {
-    // Blocks whose top and side need different textures (grass-like tops, pillars, oriented
-    // blocks). Minecraft has no single texture for these, so spell the pair out.
     const SPECIAL: &[(&str, &str, &str)] = &[
         ("grass_block", "grass_block_side", "grass_block_top"),
         ("podzol", "podzol_side", "podzol_top"),
@@ -246,8 +207,6 @@ fn texture_candidates(base: &str) -> Vec<(String, String)> {
             out.push((format!("{stem}_wool"), format!("{stem}_wool")));
             return out;
         }
-        // The material, best first: an exact name, a distinct top, a `_block` variant (quartz,
-        // bone, hay, ...), plural brick/tile names, then planks for wood shapes.
         out.push((stem.to_string(), format!("{stem}_top")));
         out.push((stem.to_string(), stem.to_string()));
         out.push((format!("{stem}_block_side"), format!("{stem}_block_top")));
@@ -263,7 +222,6 @@ fn texture_candidates(base: &str) -> Vec<(String, String)> {
     vec![(base.to_string(), base.to_string())]
 }
 
-/// True for the wood species whose shapes name their planks `<stem>_planks`.
 fn is_wood(stem: &str) -> bool {
     matches!(
         stem,
@@ -282,9 +240,6 @@ fn is_wood(stem: &str) -> bool {
     )
 }
 
-/// The default vanilla tint baked into a greyscale block texture (the plains-biome grass, foliage
-/// and water colours). Minecraft multiplies these at runtime; we bake them into the atlas so the
-/// preview looks right. `None` for textures vanilla leaves untinted.
 fn tint_for(stem: &str) -> Option<[u8; 3]> {
     const GRASS: [u8; 3] = [0x91, 0xBD, 0x59];
     const FOLIAGE: [u8; 3] = [0x77, 0xAB, 0x2F];
@@ -303,14 +258,12 @@ fn tint_for(stem: &str) -> Option<[u8; 3]> {
     })
 }
 
-/// True when a colour is (nearly) greyscale, so a vanilla tint should be applied to it.
 fn greyscale(c: [u8; 3]) -> bool {
     let mx = c[0].max(c[1]).max(c[2]);
     let mn = c[0].min(c[1]).min(c[2]);
     mx - mn <= 12
 }
 
-/// Average RGB over the opaque pixels of a texture's first frame.
 fn frame_avg(rgba: &[u8], w: usize, h: usize) -> [u8; 3] {
     let frame_h = if h > w && h % w == 0 { w } else { h };
     let mut sum = [0u64; 3];
@@ -330,7 +283,6 @@ fn frame_avg(rgba: &[u8], w: usize, h: usize) -> [u8; 3] {
     }
 }
 
-/// Load a resource pack from a folder or a `.zip`.
 pub fn load_pack(path: &Path) -> Result<TexturePack, String> {
     let name = path
         .file_stem()
@@ -405,8 +357,6 @@ pub fn load_pack(path: &Path) -> Result<TexturePack, String> {
     let mut max_dim = 16usize;
     for (stem, (_is_mc, bytes)) in files {
         if let Some((w, h, rgba)) = decode_png_rgba(&bytes) {
-            // Size tiles from the frame width, so an animated vertical strip (e.g. water,
-            // 16x512) does not blow the atlas up to 64 px tiles.
             max_dim = max_dim.max(w.min(64));
             decoded.push((stem, w, h, rgba));
         }
@@ -415,8 +365,6 @@ pub fn load_pack(path: &Path) -> Result<TexturePack, String> {
         return Err("pack: none of the block textures could be decoded".into());
     }
     let tile = max_dim.clamp(16, 64);
-    // One slot is reserved for a pure-white tile (flat-coloured quads sample it), so the atlas
-    // always has a known-white texel whatever the pack contains.
     let white_slot = decoded.len();
     let per_row = ((decoded.len() + 1) as f64).sqrt().ceil() as usize;
     let atlas_side = (per_row * tile).max(tile);
@@ -433,8 +381,6 @@ pub fn load_pack(path: &Path) -> Result<TexturePack, String> {
         let (cx, cy) = (slot % per_row, slot / per_row);
         let ox = cx * tile;
         let oy = cy * tile;
-        // Bake the vanilla tint into greyscale textures (leaves, grass, water) so the preview
-        // matches the game instead of showing grey.
         let tint = tint_for(stem).filter(|_| greyscale(frame_avg(rgba, w, h)));
         let mut sum = [0u64; 3];
         let mut n = 0u64;
@@ -500,8 +446,6 @@ pub fn load_pack(path: &Path) -> Result<TexturePack, String> {
     })
 }
 
-/// Normalised atlas rectangle for one slot, inset so nearest sampling cannot bleed a
-/// neighbouring tile into the edge.
 fn slot_rect(per_row: usize, slot: u32) -> Rect {
     let per = per_row.max(1) as f32;
     let (cx, cy) = (
@@ -516,19 +460,12 @@ fn slot_rect(per_row: usize, slot: u32) -> Rect {
     Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1))
 }
 
-/// Load the user's vanilla Minecraft block textures from the newest installed client jar.
-///
-/// Looks for `%APPDATA%\.minecraft` (Windows), `~/.minecraft` (Linux) or
-/// `~/Library/Application Support/minecraft` (macOS), then opens the newest release version jar
-/// whose `assets/minecraft/textures/block` folder has PNGs. Returns a pack named
-/// `vanilla <version>` so the UI can show where the textures came from.
 pub fn load_vanilla() -> Result<TexturePack, String> {
     let root = minecraft_dir()
         .ok_or_else(|| "no Minecraft folder found; load a resource pack instead".to_string())?;
     load_vanilla_from(&root)
 }
 
-/// `load_vanilla` against an explicit Minecraft folder (also used by the tests).
 pub fn load_vanilla_from(root: &Path) -> Result<TexturePack, String> {
     let jars = vanilla_jars(root);
     if jars.is_empty() {
@@ -554,7 +491,6 @@ pub fn load_vanilla_from(root: &Path) -> Result<TexturePack, String> {
     }
 }
 
-/// The platform Minecraft folder, if it exists.
 fn minecraft_dir() -> Option<PathBuf> {
     let candidates = [
         std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join(".minecraft")),
@@ -566,8 +502,6 @@ fn minecraft_dir() -> Option<PathBuf> {
     candidates.into_iter().flatten().find(|p| p.is_dir())
 }
 
-/// Release version jars under `<root>/versions`, newest first. Snapshots and modded loaders are
-/// skipped, since their jars are not plain vanilla.
 fn vanilla_jars(root: &Path) -> Vec<PathBuf> {
     let Ok(rd) = std::fs::read_dir(root.join("versions")) else {
         return Vec::new();
@@ -607,7 +541,6 @@ fn vanilla_jars(root: &Path) -> Vec<PathBuf> {
     found.into_iter().map(|(_, jar)| jar).collect()
 }
 
-/// `1.21.11` -> `(1, 21, 11)`, `26.3` -> `(26, 3, 0)`; `None` for a non-numeric name.
 fn version_key(name: &str) -> Option<(u32, u32, u32)> {
     let mut parts = name.split('.').map(|p| p.parse::<u32>().ok());
     let a = parts.next()??;
@@ -616,7 +549,6 @@ fn version_key(name: &str) -> Option<(u32, u32, u32)> {
     Some((a, b, c))
 }
 
-/// True if the jar has at least one `textures/block/*.png` entry.
 fn jar_has_block_textures(path: &Path) -> bool {
     let Ok(f) = std::fs::File::open(path) else {
         return false;
@@ -631,7 +563,6 @@ fn jar_has_block_textures(path: &Path) -> bool {
     })
 }
 
-/// `assets/minecraft/textures/block/oak_planks.png` → `oak_planks`, for zip entries.
 fn block_texture_stem(name: &str) -> Option<String> {
     let lower = name.replace('\\', "/").to_ascii_lowercase();
     if !lower.ends_with(".png") || !lower.contains("/textures/block/") {
@@ -641,7 +572,6 @@ fn block_texture_stem(name: &str) -> Option<String> {
     Some(file.trim_end_matches(".png").to_string())
 }
 
-/// Locate the `textures/block` folder inside a pack directory (handles `assets/minecraft/...` too).
 fn find_block_dir(path: &Path) -> Option<std::path::PathBuf> {
     for rel in [
         "assets/minecraft/textures/block",
@@ -675,7 +605,6 @@ fn find_block_dir(path: &Path) -> Option<std::path::PathBuf> {
     None
 }
 
-/// Decode a PNG to RGBA8, returning `(w, h, pixels)`.
 fn decode_png_rgba(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
     let mut dec = png::Decoder::new(std::io::Cursor::new(bytes));
     dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
@@ -722,7 +651,6 @@ fn decode_png_rgba(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
     Some((w, h, out))
 }
 
-/// Colour of a `FaceTex` for a normal, as a flat fallback when the pack has no texture.
 pub fn flat_color(f: &FaceTex, shade: f32) -> Color32 {
     let c = |v: u8| (v as f32 * shade).clamp(0.0, 255.0) as u8;
     Color32::from_rgb(c(f.avg[0]), c(f.avg[1]), c(f.avg[2]))
@@ -911,8 +839,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let block = dir.join("assets/minecraft/textures/block");
         std::fs::create_dir_all(&block).unwrap();
-        // Greyscale grass: the baked atlas turns it vanilla plains green, but the raw atlas keeps
-        // it grey so the editor can multiply it by any biome's grass colour at draw time.
         std::fs::write(
             block.join("grass_block_top.png"),
             png_bytes([140, 140, 140, 255]),
@@ -972,8 +898,6 @@ mod tests {
 
     #[test]
     fn white_tile_is_opaque_white_in_both_atlases() {
-        // Flat-coloured quads sample this tile so they can share the atlas mesh with textured
-        // terrain; it must stay pure white even when the pack has only a few textures.
         let dir = std::env::temp_dir().join(format!("merna_white_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let block = dir.join("assets/minecraft/textures/block");

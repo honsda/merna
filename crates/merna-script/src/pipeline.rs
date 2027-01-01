@@ -1,7 +1,3 @@
-//! The canonical scene pipeline: a versioned list of steps that is the single source of truth for
-//! every frontend. The Rhai API builds one of these, `merna script show` prints it as TOML and the
-//! WorldPainter emitter walks the same list, so all three always agree.
-
 use crate::scene::{clamp_u8, Scene};
 use merna_core::feature::{FeatureDef, FeatureKind, FeatureUse};
 use merna_core::job::{export, ExportOptions, ExportReport};
@@ -11,11 +7,8 @@ use merna_core::{write_datapack_with, DatapackOptions, DatapackReport, Palette};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// Version of the step vocabulary. Bump when a step changes meaning; unknown versions are refused.
 pub const PIPELINE_VERSION: u32 = 1;
 
-/// A half-open block rectangle `[x0, z0, x1, z1)`. Written as `"x0,z0,x1,z1"` so the canonical
-/// pipeline stays one line per field and stays hand-editable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rect {
     pub x0: i32,
@@ -49,12 +42,10 @@ impl Rect {
         Rect { x0, z0, x1, z1 }
     }
 
-    /// The whole scene.
     pub fn full(width: u32, height: u32) -> Rect {
         Rect::new(0, 0, width as i32, height as i32)
     }
 
-    /// Clip to the scene and return the clamped bounds (empty when the two do not overlap).
     pub fn clip(&self, width: u32, height: u32) -> (i32, i32, i32, i32) {
         (
             self.x0.max(0).min(width as i32),
@@ -95,33 +86,38 @@ impl std::fmt::Display for Rect {
     }
 }
 
-/// One entry of the pipeline.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Step {
-    /// Set an absolute world height across a rectangle.
-    HeightSet { rect: Rect, height: i32 },
-    /// Raise (positive) or lower (negative) the terrain by `delta` blocks.
-    HeightAdd { rect: Rect, delta: i32 },
-    /// Add fractal value noise, in blocks, seeded so the result is reproducible.
+    HeightSet {
+        rect: Rect,
+        height: i32,
+    },
+    HeightAdd {
+        rect: Rect,
+        delta: i32,
+    },
     Noise {
         rect: Rect,
         #[serde(default)]
         seed: u64,
-        /// Peak deviation in blocks.
         amplitude: i32,
-        /// Base wavelength in blocks.
         scale: f64,
         #[serde(default = "default_octaves")]
         octaves: u32,
     },
-    /// Paint a material over a rectangle.
-    Terrain { rect: Rect, material: String },
-    /// Set the water level (`null` drains the rectangle).
-    Water { rect: Rect, level: Option<i32> },
-    /// Paint a biome over a rectangle.
-    Biome { rect: Rect, biome: String },
-    /// WorldPainter-style filter: pick columns by height and material, then change them.
+    Terrain {
+        rect: Rect,
+        material: String,
+    },
+    Water {
+        rect: Rect,
+        level: Option<i32>,
+    },
+    Biome {
+        rect: Rect,
+        biome: String,
+    },
     Filter {
         #[serde(default)]
         above: Option<i32>,
@@ -134,8 +130,6 @@ pub enum Step {
         #[serde(default)]
         add_height: Option<i32>,
     },
-    /// Paint the tree layer (`kind` is a `trees.png` code). `spacing` is the cell size in blocks
-    /// (1 = every column) and `density` the share of cells that get a tree.
     Tree {
         rect: Rect,
         kind: u8,
@@ -150,7 +144,6 @@ pub enum Step {
         )]
         density: u8,
     },
-    /// Place a schematic from `meta.schematics` (bottom-centre at `x, z`).
     Stamp {
         key: String,
         x: i32,
@@ -158,11 +151,12 @@ pub enum Step {
         #[serde(default)]
         offset: i32,
     },
-    /// A line in the run report. Useful when a script loops over a data table.
-    Note { message: String },
-    /// Add or replace a reusable feature in the scene's feature catalog.
-    Feature { def: FeatureDef },
-    /// Attach a catalog feature to one biome, with optional overrides.
+    Note {
+        message: String,
+    },
+    Feature {
+        def: FeatureDef,
+    },
     UseFeature {
         biome: String,
         feature: String,
@@ -175,8 +169,6 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         offset: Option<i32>,
     },
-    /// Declare a custom block texture (`custom:<name>` in feature blocks). A solid 16x16 PNG is
-    /// generated from `color` when no `file` is given; `file` points at an existing PNG.
     Texture {
         name: String,
         #[serde(default = "texture_base_default")]
@@ -186,12 +178,12 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         file: Option<PathBuf>,
     },
-    /// Write the maps and `meta.json` into a folder.
-    Save { dir: PathBuf },
-    /// Write a Minecraft Java 1.18.2 worldgen datapack (plus `resourcepack/` for custom blocks)
-    /// from the saved scene.
-    Datapack { dir: PathBuf },
-    /// Export the saved scene into a Minecraft world (optionally verifying it).
+    Save {
+        dir: PathBuf,
+    },
+    Datapack {
+        dir: PathBuf,
+    },
     Export {
         out: PathBuf,
         #[serde(default)]
@@ -231,11 +223,9 @@ fn texture_color_default() -> [u8; 3] {
     [128, 128, 128]
 }
 
-/// Where the scene comes from before the first step runs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SceneSource {
-    /// A fresh flat scene.
     New {
         id: String,
         #[serde(default)]
@@ -247,8 +237,9 @@ pub enum SceneSource {
         #[serde(default = "default_base")]
         base: i32,
     },
-    /// An existing scene folder.
-    Open { dir: PathBuf },
+    Open {
+        dir: PathBuf,
+    },
 }
 
 fn default_hoff() -> i32 {
@@ -259,7 +250,6 @@ fn default_base() -> i32 {
     64
 }
 
-/// A complete script: where the rasters come from plus the steps to apply.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Pipeline {
     pub version: u32,
@@ -268,10 +258,8 @@ pub struct Pipeline {
     pub steps: Vec<Step>,
 }
 
-/// What a run did.
 #[derive(Debug, Default)]
 pub struct Report {
-    /// One human-readable line per step.
     pub lines: Vec<String>,
     pub saved: Vec<PathBuf>,
     pub export: Option<ExportReport>,
@@ -281,9 +269,7 @@ pub struct Report {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    /// Apply everything, including `save` and `export`.
     Run,
-    /// Apply the raster steps only; `save` and `export` are recorded but not performed.
     Simulate,
 }
 
@@ -301,7 +287,6 @@ impl Pipeline {
         self
     }
 
-    /// Canonical TOML form (what `merna script show` prints).
     pub fn to_toml(&self) -> String {
         toml::to_string_pretty(self).unwrap_or_else(|e| format!("# cannot render pipeline: {e}\n"))
     }
@@ -317,12 +302,10 @@ impl Pipeline {
         Ok(p)
     }
 
-    /// Apply the raster steps and keep the result in memory (no `save`, no `export`).
     pub fn simulate(&self, base: &Path) -> Result<Scene, String> {
         self.execute(base, Mode::Simulate).map(|(scene, _)| scene)
     }
 
-    /// Apply every step, including `save` and `export`.
     pub fn run(&self, base: &Path) -> Result<(Scene, Report), String> {
         self.execute(base, Mode::Run)
     }
@@ -693,8 +676,6 @@ impl Pipeline {
                 if mode == Mode::Run {
                     scene.save(&dir)?;
                 } else {
-                    // Simulating still has to answer "where would this live?", because `export`
-                    // needs a folder to read the maps back from.
                     scene.dir = Some(dir.clone());
                 }
                 report.lines.push(format!("save -> {}", dir.display()));
@@ -810,10 +791,6 @@ fn resolve(base: &Path, p: &Path) -> PathBuf {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Deterministic value noise
-// ---------------------------------------------------------------------------
-
 fn hash01(x: i32, z: i32, seed: u64) -> f64 {
     let mut h = seed
         ^ (x as i64 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
@@ -844,7 +821,6 @@ fn value_noise(x: f64, z: f64, seed: u64) -> f64 {
     ab + (cd - ab) * fz
 }
 
-/// Signed fractal noise in `[-1, 1]`, one octave per doubling of detail.
 pub fn fractal(x: f64, z: f64, seed: u64, scale: f64, octaves: u32) -> f64 {
     let mut sum = 0.0;
     let mut amp = 1.0;

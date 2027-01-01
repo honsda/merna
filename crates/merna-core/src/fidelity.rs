@@ -1,18 +1,3 @@
-//! Painted-scene summary used to make generated datapack dimensions resemble the map.
-//!
-//! A merna scene is painted column by column, while a vanilla noise dimension is generated from
-//! noise settings and surface rules. We cannot reproduce the exact painted heightmap with a
-//! datapack, but we can approximate three things from the painted rasters:
-//!
-//! * the water/sea level (most common painted water surface);
-//! * the dominant surface materials of each biome (and their painted shares);
-//! * the ground blend: secondary materials are placed by `noise_threshold` surface-rule
-//!   conditions, using the painted shares as thresholds.
-//!
-//! The summary is computed either from a scene folder (`height.png`, `water.png`,
-//! `materials.png`, `biomes.png`) or directly from the editor's in-memory rasters, so both the
-//! CLI/script and the GUI can feed the datapack emitter.
-
 use crate::meta::SceneMeta;
 use crate::palette::{BlockDef, Palette};
 use crate::png::RowReader;
@@ -20,51 +5,36 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::Path;
 
-/// One column sampled from the painted map (world coordinates, not PNG offsets).
 #[derive(Debug, Clone, Copy)]
 pub struct ColumnSample {
-    /// Index into the material table (`materials.png`).
     pub mat: u8,
-    /// Index into `meta.biomes` (`biomes.png`).
     pub biome: u8,
-    /// Surface world Y.
     pub height: i32,
-    /// Water surface world Y, or `None` when the column is dry.
     pub water: Option<i32>,
 }
 
-/// Surface composition of one biome.
 #[derive(Debug, Clone, Default)]
 pub struct BiomeFidelity {
-    /// Top surface block states (e.g. `minecraft:grass_block`) with their sampled shares,
-    /// dominant first. At most four entries.
     pub materials: Vec<(String, f32)>,
-    /// Filler block placed below the top layer and on submerged ground.
     pub subsurface: String,
 }
 
-/// Painted-scene summary for the whole map.
 #[derive(Debug, Clone, Default)]
 pub struct Fidelity {
-    /// Estimated sea/water level in world Y.
     pub sea_level: i32,
-    /// Per biome key (`meta.biomes[i].key`) surface summary.
     pub biomes: HashMap<String, BiomeFidelity>,
 }
 
 impl Fidelity {
-    /// True when at least one biome was sampled.
     pub fn has_data(&self) -> bool {
         !self.biomes.is_empty()
     }
 
-    /// Summary for one biome key, if sampled.
     pub fn biome(&self, key: &str) -> Option<&BiomeFidelity> {
         self.biomes.get(key)
     }
 }
 
-/// Block state text (`minecraft:name[prop=value,...]`) for a resolved palette block.
 fn block_state_text(def: &BlockDef) -> String {
     if def.props.is_empty() {
         def.name.clone()
@@ -74,8 +44,6 @@ fn block_state_text(def: &BlockDef) -> String {
     }
 }
 
-/// Sample a painted map through `column` and summarize it. `column(x, z)` is called on a sparse
-/// grid (at most about 64 x 64 samples) in row-major order.
 pub fn sample_fidelity<F>(
     meta: &SceneMeta,
     palette: &Palette,
@@ -163,7 +131,6 @@ where
     out
 }
 
-/// Sample a scene folder's PNG rasters into a [`Fidelity`] summary.
 pub fn fidelity_from_scene(
     dir: &Path,
     meta: &SceneMeta,
@@ -221,7 +188,6 @@ pub fn fidelity_from_scene(
     Ok(fid)
 }
 
-/// JSON block state (`{"Name": ..., "Properties": ...}`) from a vanilla block state string.
 pub fn block_state_json(raw: &str) -> Value {
     match crate::palette::parse_block(raw) {
         Ok(def) => {
@@ -266,16 +232,11 @@ fn stone_depth(offset: i32, add_surface_depth: bool) -> Value {
     })
 }
 
-/// Noise threshold for a secondary material covering roughly `share` of the biome floor.
 fn blend_threshold(share: f32) -> f64 {
-    // The `minecraft:surface` noise is roughly centred on zero; this linear guess is tuned so a
-    // 30% share blends fairly often and a 5% share is rare.
     let t = (0.5 - share.clamp(0.0, 1.0)) as f64;
     (t * 1.05).clamp(-0.54, 0.54)
 }
 
-/// 1.18.2 surface rule that places the painted top materials (blended by noise) and the filler
-/// block, keeping the vanilla bedrock floor and stone fallback.
 pub fn surface_rule(fid: &BiomeFidelity) -> Value {
     let mats = &fid.materials;
     let dominant = mats
@@ -349,12 +310,8 @@ pub fn surface_rule(fid: &BiomeFidelity) -> Value {
     })
 }
 
-/// Base 1.18.2 overworld noise settings (verified against `misode/mcmeta` `1.18.2-data`) with the
-/// router and terrain noise kept from vanilla.
 const OVERWORLD_NOISE: &str = include_str!("data/overworld_118.json");
 
-/// Build a 1.18.2 `noise_settings` JSON document: vanilla overworld terrain noise and router,
-/// with the painted sea level and surface rule in place.
 pub fn noise_settings(sea_level: i32, rule: Value) -> Result<Value, String> {
     let mut value: Value = serde_json::from_str(OVERWORLD_NOISE)
         .map_err(|e| format!("fidelity: bad built-in overworld noise settings: {e}"))?;

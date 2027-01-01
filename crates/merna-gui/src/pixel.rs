@@ -1,15 +1,8 @@
-//! 16 x 16 custom block texture editor.
-//!
-//! The editor paints RGBA pixels into a texture that is stored in the scene as
-//! `textures/<name>.png` plus a `meta.textures` entry (`custom:<name>` in feature patches).
-//! It lives in its own floating window opened from the biome editor.
-
 use crate::editor::Editor;
 use crate::world::{average_color, TextureEntry, TEXTURE_SIZE};
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Vec2};
 use std::time::Duration;
 
-/// Painting tool in the pixel editor.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PixelTool {
     Pencil,
@@ -18,7 +11,6 @@ pub enum PixelTool {
     Picker,
 }
 
-/// Saved palette shown under the canvas.
 const PALETTE: [[u8; 3]; 24] = [
     [255, 255, 255],
     [190, 190, 190],
@@ -46,20 +38,16 @@ const PALETTE: [[u8; 3]; 24] = [
     [240, 140, 170],
 ];
 
-/// Pixel-editor state owned by the editor.
 pub struct PixelEditor {
     pub open: bool,
-    /// Index into `world.textures` being edited; `None` means an unsaved new texture.
     pub editing: Option<usize>,
     pub name: String,
     pub base: String,
     pub color: [u8; 3],
     pub tool: PixelTool,
-    /// `16 * 16 * 4` RGBA bytes.
     pub pixels: Vec<u8>,
     message: Option<(String, bool)>,
     undo: Vec<Vec<u8>>,
-    /// Last painted cell of the current stroke (for continuous drag painting).
     last_cell: Option<(i32, i32)>,
     texture: Option<egui::TextureHandle>,
     texture_dirty: bool,
@@ -84,7 +72,6 @@ impl Default for PixelEditor {
     }
 }
 
-/// Start a new blank texture in the pixel editor.
 pub fn open_new(ed: &mut Editor) {
     let name = next_name(&ed.world.textures);
     let pe = &mut ed.pixel;
@@ -101,7 +88,6 @@ pub fn open_new(ed: &mut Editor) {
     pe.texture_dirty = true;
 }
 
-/// Load an existing custom texture into the pixel editor.
 pub fn open_existing(ed: &mut Editor, idx: usize) {
     let Some(entry) = ed.world.textures.get(idx) else {
         return;
@@ -127,7 +113,6 @@ pub fn open_existing(ed: &mut Editor, idx: usize) {
     pe.texture_dirty = true;
 }
 
-/// Pick a fresh `block_N` name not used by any existing texture.
 fn next_name(textures: &[TextureEntry]) -> String {
     for n in 1..10_000u32 {
         let candidate = format!("block_{n}");
@@ -138,7 +123,6 @@ fn next_name(textures: &[TextureEntry]) -> String {
     "block".into()
 }
 
-/// Normalise a texture name to a safe file/location slug. Returns `None` when empty.
 fn slug_name(raw: &str) -> Option<String> {
     let mut s: String = raw
         .trim()
@@ -165,8 +149,6 @@ fn slug_name(raw: &str) -> Option<String> {
     }
 }
 
-/// Save the pixel editor's current texture into the scene. Returns false with a message on
-/// validation errors.
 fn save(ed: &mut Editor) -> bool {
     let Some(name) = slug_name(&ed.pixel.name) else {
         ed.pixel.message = Some(("Give the block a name first.".into(), true));
@@ -230,7 +212,6 @@ fn save(ed: &mut Editor) -> bool {
     true
 }
 
-/// The floating pixel editor window.
 pub fn window(ctx: &egui::Context, ed: &mut Editor) {
     if !ed.pixel.open {
         return;
@@ -406,7 +387,6 @@ fn body(ui: &mut egui::Ui, ctx: &egui::Context, ed: &mut Editor) {
     canvas(ui, ctx, ed);
 }
 
-/// Paint the 16 x 16 canvas and handle pointer input.
 fn canvas(ui: &mut egui::Ui, ctx: &egui::Context, ed: &mut Editor) {
     if ed.pixel.texture_dirty || ed.pixel.texture.is_none() {
         let img = egui::ColorImage::from_rgba_unmultiplied(
@@ -537,7 +517,6 @@ fn canvas(ui: &mut egui::Ui, ctx: &egui::Context, ed: &mut Editor) {
     }
 }
 
-/// Apply one pointer event at cell `(cx, cz)`, connecting from the previous cell of the stroke.
 fn apply_pointer(pe: &mut PixelEditor, tool: PixelTool, erase: bool, cell: (i32, i32)) {
     let in_bounds = |c: (i32, i32)| {
         (0..TEXTURE_SIZE as i32).contains(&c.0) && (0..TEXTURE_SIZE as i32).contains(&c.1)
@@ -596,7 +575,6 @@ fn set_pixel(pe: &mut PixelEditor, x: i32, z: i32, rgba: [u8; 4]) {
     }
 }
 
-/// Flood-fill the connected region whose pixels match the start cell.
 fn flood_fill(pe: &mut PixelEditor, start: (i32, i32), rgba: [u8; 4]) {
     let target = pixel_at(&pe.pixels, start.0, start.1);
     if target == rgba {

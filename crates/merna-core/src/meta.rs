@@ -1,5 +1,3 @@
-//! Scene metadata (`meta.js` / `meta.json`) produced by the scene builder.
-
 use crate::feature::{FeatureDef, FeatureUse};
 use crate::tree::TreeStyle;
 use serde::{Deserialize, Serialize};
@@ -7,13 +5,10 @@ use std::path::{Path, PathBuf};
 
 pub use crate::feature::{FeatureBlock, FeatureKind, WaterRule};
 
-/// How a biome's ground mix is arranged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GroundMode {
-    /// Clumped value noise: patches of one block a few blocks across, blending into the next.
     Smooth,
-    /// Per-column weighted randomness: a rough, speckled mix.
     Rough,
 }
 
@@ -23,8 +18,6 @@ impl Default for GroundMode {
     }
 }
 
-/// One weighted block in a biome ground mix (`name` is a scene terrain material key such as
-/// `GRASS`, or a `minecraft:` block id resolved by the exporter).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GroundBlock {
@@ -41,14 +34,11 @@ impl Default for GroundBlock {
     }
 }
 
-/// A biome's surface composition.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GroundMix {
     pub mode: GroundMode,
-    /// Feature size in blocks: the smooth-noise cell, or the rough-mix speckle scale.
     pub scale: u8,
-    /// Weighted block list; weights are relative (0 disables a block).
     pub blocks: Vec<GroundBlock>,
 }
 
@@ -65,17 +55,12 @@ impl Default for GroundMix {
     }
 }
 
-/// Shape of the deterministic cave fields written by the exporter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CaveStyle {
-    /// One low-frequency blob field: wide, rounded chambers (vanilla "cheese" caves).
     Cheese,
-    /// Two fields that both have to be near their threshold: long winding tunnels ("spaghetti").
     Spaghetti,
-    /// Narrow, twisting tubes carved from one field ("noodle").
     Noodle,
-    /// Cheese chambers plus spaghetti tunnels; the closest single setting to vanilla caves.
     Mix,
 }
 
@@ -103,29 +88,20 @@ impl CaveStyle {
     }
 }
 
-/// How caves are carved into the exported chunks. Off by default, so scenes that never touch the
-/// setting keep byte-identical output.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CaveSettings {
     pub enabled: bool,
     pub style: CaveStyle,
-    /// Cave size/threshold, percent: higher carves more.
     pub density: u8,
-    /// Deepest world Y a cave may reach (never below the bedrock layer).
     pub min_y: i32,
-    /// Shallowest world Y a cave may reach (caves never break the surface).
     pub max_y: i32,
-    /// Carved blocks at or below this Y become lava, like vanilla's lava aquifers.
-    /// `i32::MIN` disables lava (air everywhere).
     pub lava_level: i32,
 }
 
 impl CaveSettings {
-    /// `lava_level` value that fills caves with air instead of lava.
     pub const NO_LAVA: i32 = i32::MIN;
 
-    /// True when carving would do anything.
     pub fn active(&self) -> bool {
         self.enabled
             && self.max_y > self.min_y
@@ -147,22 +123,14 @@ impl Default for CaveSettings {
     }
 }
 
-/// Underground placement for a biome: the exporter writes this biome's id only into the chunk
-/// sections inside `min_y..=max_y`, and `above` (or the scene's first surface biome) everywhere
-/// above it. Vanilla lush caves and dripstone caves are multi-noise biomes that behave this way;
-/// the deep dark (1.19+) is limited to the deepslate layer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UndergroundStyle {
     pub enabled: bool,
     pub min_y: i32,
     pub max_y: i32,
-    /// Cave floor/ceiling material: a terrain key (`MOSS_BLOCK`, `DRIPSTONE_BLOCK`, `SCULK`, ...)
-    /// or a `minecraft:` block id. Empty leaves cave surfaces as stone/deepslate.
     pub floor: String,
-    /// Share of carved cave surfaces that get `floor`, percent.
     pub coverage: u8,
-    /// Biome key used above `max_y`; empty picks the scene's first non-underground biome.
     pub above: String,
 }
 
@@ -180,8 +148,6 @@ impl Default for UndergroundStyle {
 }
 
 impl UndergroundStyle {
-    /// Vanilla 1.18.2 cave-biome placement, plus a 1.19-style deep dark preset. Empty for surface
-    /// biomes.
     pub fn for_key(key: &str) -> UndergroundStyle {
         let k = key.to_ascii_lowercase();
         let k = k.strip_prefix("minecraft:").unwrap_or(&k);
@@ -201,8 +167,6 @@ impl UndergroundStyle {
                 u.coverage = 45;
             }
             "deep_dark" => {
-                // The deep dark stays in the deepslate layer (1.19+); sculk is only valid in
-                // 1.19+, so the 1.18.2-safe default leaves the stone untouched.
                 u.min_y = -64;
                 u.max_y = -8;
                 u.floor = String::new();
@@ -218,9 +182,6 @@ impl UndergroundStyle {
     }
 }
 
-/// Minecraft-style presentation and decoration for one biome. Colours are sRGB bytes; the feature
-/// densities are percentages (0 = off) used when scattering trees and when a datapack is generated
-/// from the scene.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BiomeStyle {
@@ -230,20 +191,12 @@ pub struct BiomeStyle {
     pub water_fog: [u8; 3],
     pub fog: [u8; 3],
     pub sky: [u8; 3],
-    /// Ground plants / grasses, percent.
     pub plants: u8,
-    /// Flowers, percent.
     pub flowers: u8,
-    /// Small (1-2 block) trees, percent.
     pub small_trees: u8,
-    /// Full trees, percent.
     pub trees: u8,
     pub ground: GroundMix,
-    /// Baked features scattered in this biome (catalog ids with optional overrides). Empty means
-    /// no baked vegetation; the legacy densities above are presets the editor can expand into
-    /// this list.
     pub features: Vec<FeatureUse>,
-    /// Underground placement (enabled for cave biomes such as lush caves / dripstone caves).
     pub under: UndergroundStyle,
 }
 
@@ -254,8 +207,6 @@ impl Default for BiomeStyle {
 }
 
 impl BiomeStyle {
-    /// The editor style for a vanilla 1.18.2 biome: exact vanilla colours and preview densities
-    /// and ground mix derived from the biome's climate/key.
     pub fn for_vanilla(v: &crate::vanilla::VanillaBiome) -> BiomeStyle {
         let k = v.key.to_ascii_lowercase();
         // Preview-only hints for biomes whose key alone does not describe their surface.
@@ -282,7 +233,6 @@ impl BiomeStyle {
         s
     }
 
-    /// True for keys that name barren dimensions (Nether, The End, the void).
     fn is_barren_key(k: &str) -> bool {
         k.contains("nether")
             || k.contains("crimson")
@@ -294,8 +244,6 @@ impl BiomeStyle {
             || k.contains("void")
     }
 
-    /// Sensible Minecraft-like defaults for a biome key (`plains`, `desert`, ...). Vanilla 1.18.2
-    /// keys resolve to the exact vanilla biome definition; other keys use heuristics.
     pub fn for_key(key: &str) -> BiomeStyle {
         let k = key.to_ascii_lowercase();
         let bare = k.strip_prefix("minecraft:").unwrap_or(&k);
@@ -310,8 +258,6 @@ impl BiomeStyle {
         s
     }
 
-    /// A 1.19-style deep dark: dark colours, no vegetation, sculk/deepslate floor, deep placement.
-    /// Minecraft 1.18.2 has no sculk, so the block choice is left to the editor.
     pub fn deep_dark() -> BiomeStyle {
         let mut s = BiomeStyle::heuristic("deep_dark_caves", false);
         s.grass = [84, 110, 92];
@@ -416,7 +362,6 @@ impl BiomeStyle {
         }
     }
 
-    /// Grass colour as normalised floats, for tinting previews.
     pub fn grass_rgb(&self) -> [f32; 3] {
         [
             self.grass[0] as f32 / 255.0,
@@ -427,13 +372,6 @@ impl BiomeStyle {
 }
 
 impl GroundMix {
-    /// Ground for a vanilla 1.18.2 biome key, or `None` when the generic heuristic already fits.
-    ///
-    /// This is the block you actually see on top: vanilla's surface rule (in the
-    /// `minecraft:overworld` noise settings) plus the biome's own features. Snowy biomes keep a
-    /// snow layer in vanilla, so their visible surface is snow even though the surface rule
-    /// places grass underneath. Podzol only appears in old-growth taiga (surface rule) and
-    /// bamboo jungle (the bamboo feature); nowhere else in the overworld.
     fn for_vanilla_key(k: &str) -> Option<GroundMix> {
         let b = |name: &str, weight: u8| GroundBlock {
             name: name.into(),
@@ -482,7 +420,6 @@ impl GroundMix {
         })
     }
 
-    /// Generic ground for a biome key (used for user-made biomes and as the vanilla fallback).
     fn for_key(k: &str, barren: bool) -> GroundMix {
         let blocks: Vec<GroundBlock> = if barren {
             vec![GroundBlock {
@@ -568,8 +505,6 @@ impl GroundMix {
                 },
             ]
         } else {
-            // Plains, forest, taiga, jungle, savanna, meadow and friends are grass over dirt in
-            // vanilla; podzol is not a surface block anywhere else in the overworld.
             vec![GroundBlock {
                 name: "GRASS".into(),
                 weight: 100,
@@ -590,44 +525,32 @@ pub struct BiomeDef {
     pub id: u16,
     #[serde(default)]
     pub name: String,
-    /// Presentation / decoration settings; absent in older scenes, where they are derived from
-    /// `key` on load.
     #[serde(default)]
     pub style: Option<BiomeStyle>,
 }
 
-/// One `meta.palette` entry: a material override or an extra material.
 #[derive(Debug, Clone, Serialize, serde::Deserialize, Default)]
 pub struct PaletteDef {
-    /// Material name (`GRASS`, `MESA`, or a new name).
     #[serde(default)]
     pub name: String,
-    /// Top block id, e.g. `minecraft:moss_block` (empty = keep the built-in one).
     #[serde(default)]
     pub top: String,
-    /// Layer block under the top (empty = same as `top`).
     #[serde(default)]
     pub sub: Option<String>,
-    /// Profile hint: `grass`, `stone`/`bare`, `sand`, `snow`, `gravel`, `mud`, `mesa`.
     #[serde(default)]
     pub profile: Option<String>,
 }
 
-/// One custom model the scene can plant: a schematic used as a tree or as a structure.
 #[derive(Debug, Clone, Serialize, serde::Deserialize, Default)]
 pub struct SchematicDef {
-    /// Display name (falls back to the file stem).
     #[serde(default)]
     pub key: String,
-    /// Path relative to the scene directory, e.g. `schematics/hut.schem`.
     pub file: String,
-    /// `tree` (painted from `trees.png`) or `structure` (placed from `meta.structures`).
     #[serde(default)]
     pub kind: String,
 }
 
 impl SchematicDef {
-    /// Resolve `file` inside `dir`, refusing absolute paths and `..` escapes.
     pub fn resolve(&self, dir: &Path) -> Result<PathBuf, String> {
         let p = Path::new(&self.file);
         if p.is_absolute() {
@@ -656,37 +579,26 @@ impl SchematicDef {
     }
 }
 
-/// One custom block texture painted in the editor's pixel editor.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct TextureDef {
-    /// Logical block name, referenced from feature patches as `custom:<name>`.
     pub name: String,
-    /// File relative to the scene directory, e.g. `textures/mossy_rock.png`.
     pub file: String,
-    /// Average RGB colour, used to tint the block in editor previews.
     pub color: [u8; 3],
-    /// Vanilla block state used when the scene is exported (custom blocks only show their
-    /// painted texture in game with a resource pack). Empty means `minecraft:stone`.
     pub base: String,
 }
 
-/// One stamped structure placement (bottom-centre at `x, z` on the surface).
 #[derive(Debug, Clone, Serialize, serde::Deserialize, Default)]
 pub struct StructureDef {
-    /// References [`SchematicDef::key`].
     pub key: String,
     pub x: i32,
     pub z: i32,
-    /// Extra vertical offset in blocks (negative sinks the model into the ground).
     #[serde(default)]
     pub offset: i32,
 }
 
-/// One weighted entry inside a [`TreePreset`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TreePresetEntry {
-    /// `"oak"`, `"birch"`, `"spruce"`, `"mixed"`, or a schematic key in `meta.schematics`.
     pub kind: String,
     #[serde(default = "default_preset_weight")]
     pub weight: u16,
@@ -696,11 +608,8 @@ fn default_preset_weight() -> u16 {
     1
 }
 
-/// WorldPainter-style tree brush preset: paints an area code (`trees.png`), and `merna-core`
-/// scatters trees inside that area at export time using these rules.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TreePreset {
-    /// Non-zero code stored in `trees.png` (1..=255; 0 is empty/eraser).
     pub code: u8,
     pub name: String,
     #[serde(default = "default_preset_color")]
@@ -803,11 +712,8 @@ pub struct SceneMeta {
     pub id: String,
     #[serde(default)]
     pub title: String,
-    /// Map width in blocks (pixels).
     pub width: u32,
-    /// Map height in blocks (pixels).
     pub height: u32,
-    /// Offset that keeps the 8-bit map values positive: `worldY = png - hoff`.
     pub hoff: i32,
     #[serde(default)]
     pub hmin: i32,
@@ -817,38 +723,27 @@ pub struct SceneMeta {
     pub terrain: Vec<String>,
     #[serde(default)]
     pub biomes: Vec<BiomeDef>,
-    /// Optional material/block overrides (gap 7): resolved by `palette::Palette`.
     #[serde(default)]
     pub palette: Vec<PaletteDef>,
-    /// Trunk/canopy overrides for the built-in trees (0 = automatic).
     #[serde(default)]
     pub tree_style: TreeStyle,
-    /// WorldPainter-style tree area presets referenced by `trees.png` codes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tree_presets: Vec<TreePreset>,
-    /// Custom schematic models usable as trees and structures.
     #[serde(default)]
     pub schematics: Vec<SchematicDef>,
-    /// Stamped structure placements.
     #[serde(default)]
     pub structures: Vec<StructureDef>,
-    /// Reusable feature catalog (patches, schematic models, trees); biomes list uses in
-    /// `BiomeStyle::features`.
     #[serde(default)]
     pub features: Vec<FeatureDef>,
-    /// Custom block textures painted in the editor (`textures/<name>.png`).
     #[serde(default)]
     pub textures: Vec<TextureDef>,
-    /// Deterministic cave carving (off by default).
     #[serde(default)]
     pub caves: CaveSettings,
-    /// `waterCells` etc. are kept out of the struct on purpose.
     #[serde(skip)]
     pub extra: serde_json::Value,
 }
 
 impl SceneMeta {
-    /// Parse the JSON object inside `meta.js` (`var WP_SCENE = {...};`) or `meta.json`.
     pub fn parse(text: &str) -> Result<SceneMeta, String> {
         let start = text
             .find('{')
@@ -872,8 +767,6 @@ impl SceneMeta {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        // `size` is a single number in the current scenes; accept [w, h] as well, and fall back to
-        // explicit `width` / `height` keys for non-square scenes written by newer builders.
         let wh = |key: &str| value.get(key).and_then(|v| v.as_u64()).map(|v| v as u32);
         let (width, height) = match value.get("size") {
             Some(serde_json::Value::Number(n)) => {
@@ -954,7 +847,6 @@ impl SceneMeta {
         })
     }
 
-    /// Load `meta.json` or `meta.js` from a maps directory.
     pub fn load(dir: &Path) -> Result<SceneMeta, String> {
         for name in ["meta.json", "meta.js"] {
             let p = dir.join(name);
@@ -1001,8 +893,6 @@ mod tests {
         w.len() == 1 && w[0].0 == block && w[0].1 > 0
     }
 
-    /// Podzol is a vanilla surface block only in old-growth taiga (the surface rule) and bamboo
-    /// jungle (the bamboo feature). Every other biome must be podzol-free.
     #[test]
     fn only_vanilla_podzol_biomes_have_podzol() {
         let expected = [
@@ -1022,7 +912,6 @@ mod tests {
         }
     }
 
-    /// Grass-biome surfaces are grass over dirt; no stray stone or gravel.
     #[test]
     fn grassy_vanilla_biomes_are_plain_grass() {
         for key in [
@@ -1051,7 +940,6 @@ mod tests {
         }
     }
 
-    /// Sandy biomes are sand; no gravel or stone.
     #[test]
     fn sandy_vanilla_biomes_are_sand() {
         for key in ["desert", "beach"] {
@@ -1060,7 +948,6 @@ mod tests {
         assert!(has("snowy_beach", "SAND"), "snowy beach is sand under snow");
     }
 
-    /// Snowy biomes show snow; they must not sprinkle stone across a flat surface.
     #[test]
     fn snowy_vanilla_biomes_are_snowy() {
         for key in [
@@ -1082,7 +969,6 @@ mod tests {
         assert!(only("snowy_plains", "DEEP_SNOW"));
     }
 
-    /// Badlands are red sand and terracotta; wooded badlands keep a grass cover.
     #[test]
     fn badlands_vanilla_ground() {
         for key in ["badlands", "eroded_badlands"] {
@@ -1095,7 +981,6 @@ mod tests {
         assert!(has("wooded_badlands", "GRASS"), "wooded badlands is grassy");
     }
 
-    /// Stone biomes are stone and gravel, never grass.
     #[test]
     fn stony_vanilla_biomes_are_stone() {
         for key in ["stony_peaks", "stony_shore"] {

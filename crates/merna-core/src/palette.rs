@@ -1,27 +1,7 @@
-//! Runtime block / material table built from `meta.terrain` and `meta.palette`.
-//!
-//! The exporter ships with ten built-in materials (`GRASS … RED_SAND`) and a
-//! fixed block profile for each. A scene can override any of them, or add new
-//! materials, from `meta`:
-//!
-//! ```json
-//! "terrain": ["GRASS", "PODZOL", "STONE", "SAND", "DEEP_SNOW",
-//!             "GRAVEL", "MUD", "DESERT", "MESA", "RED_SAND", "MOSS"],
-//! "palette": [
-//!   {"name": "GRASS", "top": "minecraft:moss_block", "sub": "minecraft:dirt", "profile": "grass"},
-//!   {"name": "MOSS",  "top": "minecraft:moss_block", "profile": "bare"}
-//! ]
-//! ```
-//!
-//! `materials.png` stores the material *index*: the first ten indices keep their
-//! WorldPainter meaning, extra palette entries follow in file order. The palette
-//! is resolved once per export, so the writer never guesses.
-
 use crate::meta::SceneMeta;
 use crate::terrain::*;
 use std::collections::HashMap;
 
-/// Built-in material names, in `materials.png` index order.
 pub const DEFAULT_MATERIAL_NAMES: [&str; 10] = [
     "GRASS",
     "PODZOL",
@@ -35,34 +15,26 @@ pub const DEFAULT_MATERIAL_NAMES: [&str; 10] = [
     "RED_SAND",
 ];
 
-/// One block state: resource name plus sorted properties.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockDef {
     pub name: String,
     pub props: Vec<(String, String)>,
 }
 
-/// One column material: what the top block and the layer below it are.
 #[derive(Debug, Clone)]
 pub struct Material {
     pub name: String,
     pub top: u16,
     pub sub: u16,
-    /// Bare rock: no soil layer, the top block is stone (or the palette's top).
     pub bare: bool,
-    /// Draw WorldPainter's layered terracotta strata for this material.
     pub mesa: bool,
-    /// Profile hint from the descriptor (`grass`, `sand`, `bare`, ...).
     pub profile: String,
 }
 
-/// The resolved block + material table for one export.
 #[derive(Debug, Clone)]
 pub struct Palette {
     pub blocks: Vec<BlockDef>,
     pub materials: Vec<Material>,
-    /// Editor custom blocks: `custom:<name>` resolves to the vanilla block state used when the
-    /// scene is exported (custom blocks need a resource pack to show their painted texture).
     pub custom: HashMap<String, BlockDef>,
 }
 
@@ -108,7 +80,6 @@ pub fn parse_block(raw: &str) -> Result<BlockDef, String> {
 }
 
 impl Palette {
-    /// The compiled table: 20 built-in blocks and ten materials.
     pub fn builtin() -> Palette {
         let mut blocks = Vec::with_capacity(BLOCK_COUNT + 8);
         for (name, props) in BLOCKS.iter() {
@@ -139,11 +110,6 @@ impl Palette {
         }
     }
 
-    /// Resolve `meta.terrain` + `meta.palette` into a table.
-    ///
-    /// Unknown block names are appended; materials beyond the ten built-ins are
-    /// appended in palette order. More than 64 distinct blocks cannot be encoded
-    /// in one section palette, so that is rejected with a clear message.
     pub fn from_meta(meta: &SceneMeta) -> Result<Palette, String> {
         let mut pal = Palette::builtin();
         // Custom blocks painted in the editor: `custom:<name>` stands in for the chosen base.
@@ -252,9 +218,6 @@ impl Palette {
         self.add(parse_block(raw)?)
     }
 
-    /// Add a block state to the table (or return its existing id). The table may hold
-    /// [`MAX_BLOCKS`] entries; trees and structures intern their blocks through this.
-    /// Custom block names (`custom:<name>` from `meta.textures`) resolve to their base block.
     pub fn add(&mut self, mut def: BlockDef) -> Result<u16, String> {
         if def.props.is_empty() {
             if let Some(base) = self.custom.get(&def.name.to_ascii_lowercase()) {
@@ -308,7 +271,6 @@ impl Palette {
         self.material(mat).map(|m| m.mesa).unwrap_or(false)
     }
 
-    /// Top-layer depth in blocks, keeping WorldPainter's 3D-noise rule for soil.
     #[inline]
     pub fn layer_depth(&self, mat: u8, wx: i32, wz: i32, h: i32) -> i32 {
         if self.is_bare(mat) {

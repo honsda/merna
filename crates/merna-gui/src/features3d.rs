@@ -1,32 +1,14 @@
-//! Baked feature voxels for the main 3D viewport.
-//!
-//! The 3D preview of a painted map shows its terrain, painted trees and stamped structures. This
-//! module adds the biome features (patches, trees and schematic models) that a datapack/export would
-//! place, using the same deterministic scatter helpers and eligibility rules as the exporter, so
-//! the map can be reviewed with its generated decoration before saving.
-//!
-//! The result is cached by the editor (building it is O(map area) per feature), and the voxel
-//! count is capped so a dense catalog cannot stall the viewport.
-
 use crate::world::{self, WorldMap};
 use merna_core::feature::{self, FeatureDef, FeatureKind, FeatureUse, WaterRule};
 use merna_core::palette::Palette;
 use merna_core::tree::{self, TreeKind, TreeStyle};
 use std::collections::HashMap;
 
-/// Cap on feature voxels in the main 3D view (shared budget across all biomes).
 pub const MAX_FEATURE_VOXELS: usize = 40_000;
-/// Cap on visited scatter candidates per feature, so a huge map cannot stall the preview.
 const MAX_CANDIDATES: usize = 2_000_000;
 
-/// One block-sized feature cube: world block coordinate -> average colour.
 pub type FeatureVoxels = HashMap<(i32, i32, i32), [f32; 3]>;
 
-/// Build the feature voxels for every biome in `world`.
-///
-/// `seed` should be stable for the scene (the editor derives it from the scene id), and `pack` is
-/// currently unused: feature blocks are coloured from their block names and custom textures, the
-/// same way painted trees are, so they match the rest of the read-only preview.
 pub fn build_feature_voxels(world: &WorldMap, seed: u64) -> FeatureVoxels {
     let mut vox = FeatureVoxels::new();
     let (width, height) = (world.width as i32, world.height as i32);
@@ -220,8 +202,6 @@ pub fn build_feature_voxels(world: &WorldMap, seed: u64) -> FeatureVoxels {
     vox
 }
 
-/// Approximate colour of a feature block: custom textures first, then the scene's terrain ramp,
-/// then the built-in block colour table.
 fn block_color(world: &WorldMap, name: &str, y: i32) -> [f32; 3] {
     if let Some(c) = world.custom_color(name) {
         return c;
@@ -240,7 +220,6 @@ fn block_color(world: &WorldMap, name: &str, y: i32) -> [f32; 3] {
     world::block_color(name)
 }
 
-/// Feature `tree` name to a built-in tree kind (`jungle` falls back to oak, like the exporter).
 fn tree_kind(raw: &str) -> TreeKind {
     match raw.trim().to_ascii_lowercase().as_str() {
         "birch" => TreeKind::Birch,

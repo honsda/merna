@@ -1,36 +1,20 @@
-//! Data-driven world decoration ("features"): scattered patches (grass, flowers), schematic
-//! models (boulders, ruins, custom trees) and built-in trees, driven by a scene-level catalog and
-//! a per-biome list of uses.
-//!
-//! Everything here is deterministic: a feature's candidate cells depend only on the scene seed,
-//! the feature salt and the cell coordinates, so neighbouring chunks agree on every placement and
-//! re-exporting the same scene always produces the same world.
-
 use serde::{Deserialize, Serialize};
 
-/// What a feature stamps into the world.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FeatureKind {
-    /// A schematic model from `meta.schematics` (boulder, ruin, custom tree, ...).
     Model,
-    /// A weighted list of single blocks placed on the surface (grass, flowers, snow, ...).
     #[default]
     Patch,
-    /// A built-in tree (`oak`, `birch`, `spruce` or `mixed`).
     Tree,
 }
 
-/// How water affects a placement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WaterRule {
-    /// Dry ground only (no water above the terrain top).
     #[default]
     Dry,
-    /// Any column, including shallow water.
     Any,
-    /// Only columns covered by water.
     Submerged,
 }
 
@@ -38,7 +22,6 @@ fn one_u16() -> u16 {
     1
 }
 
-/// One weighted choice: a block state string (patch) or a schematic key (model).
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(default)]
 pub struct FeatureBlock {
@@ -47,54 +30,30 @@ pub struct FeatureBlock {
     pub weight: u16,
 }
 
-/// A reusable feature definition: what to stamp and how it is scattered. Biomes reference it by
-/// `id` through [`FeatureUse`] and may override its density, spacing, weight and vertical offset.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct FeatureDef {
-    /// Stable id referenced by per-biome feature lists.
     pub id: String,
-    /// Display label (falls back to `id`).
     pub label: String,
-    /// What kind of thing the feature stamps.
     pub kind: FeatureKind,
-    /// `model` kind: weighted schematic variants (schematic key or label).
     pub models: Vec<FeatureBlock>,
-    /// `patch` kind: weighted block states placed on the surface.
     pub blocks: Vec<FeatureBlock>,
-    /// `tree` kind: `oak`, `birch`, `spruce` or `mixed`.
     pub tree: String,
-    /// `tree` kind: trunk height override (0 = automatic / scene style).
     pub trunk: u8,
-    /// `tree` kind: canopy radius override (0 = automatic / scene style).
     pub canopy: u8,
-    /// Percent chance that an eligible candidate is placed.
     pub density: u8,
-    /// Spacing grid in blocks (1 = every column is a candidate).
     pub spacing: u8,
-    /// Vertical offset in blocks; negative sinks models into the ground.
     pub offset: i32,
-    /// Priority weight when features compete for the same spot (higher wins).
     pub weight: u16,
-    /// `model` kind: randomly rotate in 90-degree steps.
     pub rotate: bool,
-    /// `model` kind: randomly mirror.
     pub mirror: bool,
-    /// Allowed surface materials by name or profile (`GRASS`, `grass`, `stone`, ...);
-    /// empty or `any` = every surface.
     pub surfaces: Vec<String>,
-    /// Maximum height difference to the four neighbours (0 = no limit).
     pub max_slope: u8,
-    /// Optional world-Y range for the root column (terrain top).
     pub y_min: Option<i32>,
     pub y_max: Option<i32>,
-    /// Water rule for the root column.
     pub water: WaterRule,
-    /// Noise gate (0 = off): cluster cell size in blocks.
     pub cluster_scale: u8,
-    /// Cluster threshold percent (only used when `cluster_scale > 0`).
     pub cluster_threshold: u8,
-    /// Extra hash salt so two features with the same settings still decorrelate.
     pub salt: u32,
 }
 
@@ -128,7 +87,6 @@ impl Default for FeatureDef {
 }
 
 impl FeatureDef {
-    /// Display label, falling back to the id.
     pub fn label(&self) -> String {
         if self.label.trim().is_empty() {
             self.id.clone()
@@ -154,31 +112,20 @@ impl FeatureDef {
     }
 }
 
-/// One biome's use of a catalog feature, with optional per-biome overrides.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct FeatureUse {
-    /// `FeatureDef::id` (or label) to place in this biome.
     pub feature: String,
-    /// Override the catalog density (percent).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub density: Option<u8>,
-    /// Override the spacing grid (blocks).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spacing: Option<u8>,
-    /// Override the priority weight.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weight: Option<u16>,
-    /// Override the vertical offset (blocks, negative sinks).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset: Option<i32>,
 }
 
-// ---------------------------------------------------------------------------
-// Deterministic helpers
-// ---------------------------------------------------------------------------
-
-/// SplitMix64 finalizer: a fast, well-distributed 64-bit mix.
 pub fn mix64(mut z: u64) -> u64 {
     z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -186,7 +133,6 @@ pub fn mix64(mut z: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Stable hash of a candidate coordinate for one feature salt.
 pub fn cell_hash(seed: u64, salt: u32, x: i32, z: i32) -> u64 {
     let mut h = seed
         ^ (salt as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93)
@@ -197,16 +143,10 @@ pub fn cell_hash(seed: u64, salt: u32, x: i32, z: i32) -> u64 {
     mix64(h)
 }
 
-/// Derive an independent decision value from a candidate hash.
 pub fn hash_bits(h: u64, k: u32) -> u64 {
     mix64(h ^ (k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
 }
 
-/// Call `f(x, z, hash)` for every candidate position of a `spacing`-block grid inside the
-/// inclusive rectangle `(x0..=x1, z0..=z1)`.
-///
-/// `spacing = 1` makes every column a candidate. Larger spacings use one jittered candidate per
-/// grid cell (the same scheme as the painted-tree brush), so roots do not line up in rows.
 #[allow(clippy::too_many_arguments)]
 pub fn each_candidate(
     seed: u64,
@@ -224,10 +164,6 @@ pub fn each_candidate(
     });
 }
 
-/// [`each_candidate`] with early exit: `f` returns `false` to stop iterating.
-///
-/// The stop is checked between candidates, so a caller that tracks a work budget can return
-/// `false` once the budget is spent even on very large maps.
 #[allow(clippy::too_many_arguments)]
 pub fn each_candidate_while(
     seed: u64,
@@ -271,7 +207,6 @@ pub fn each_candidate_while(
     }
 }
 
-/// True when a candidate hash passes a percent density (`0..=100`).
 pub fn accepted(h: u64, density: u8) -> bool {
     if density >= 100 {
         return true;
@@ -283,7 +218,6 @@ pub fn accepted(h: u64, density: u8) -> bool {
     v * 100 < density as u32 * 256
 }
 
-/// Smooth 2D value noise in `0..=1`, used for `cluster_scale` gates.
 pub fn value_noise(x: i32, z: i32, scale: i32, seed: u64) -> f32 {
     let s = scale.max(1) as f32;
     let fx = x as f32 / s;
@@ -310,7 +244,6 @@ pub fn value_noise(x: i32, z: i32, scale: i32, seed: u64) -> f32 {
     ab + (cd - ab) * sz
 }
 
-/// Pick a weighted item from `items` using hash `h`; `None` for an empty or all-zero list.
 pub fn pick_weighted<T>(items: &[T], weight: impl Fn(&T) -> u32, h: u64) -> Option<&T> {
     let total: u32 = items.iter().map(&weight).sum();
     if total == 0 {
@@ -327,8 +260,6 @@ pub fn pick_weighted<T>(items: &[T], weight: impl Fn(&T) -> u32, h: u64) -> Opti
     None
 }
 
-/// Does a terrain material satisfy a feature's `surfaces` filter? Empty or `any` accepts every
-/// surface; otherwise the material name or profile hint (plus a few friendly aliases) is matched.
 pub fn surface_matches(
     surfaces: &[String],
     mat_name: &str,
@@ -368,8 +299,6 @@ pub fn surface_matches(
     })
 }
 
-/// Scatter salt derived from the feature id, so two features with the default `salt = 0` still
-/// decorrelate instead of sharing candidate columns.
 pub fn feature_salt(def: &FeatureDef) -> u32 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in def.id.bytes() {
@@ -384,8 +313,6 @@ pub fn feature_salt(def: &FeatureDef) -> u32 {
     }
 }
 
-/// Built-in catalog presets used by the biome window's "Add from densities" action. Block ids
-/// target the chunk format's base version (1.18.2); newer games upgrade them on load.
 pub fn builtin_features() -> Vec<FeatureDef> {
     vec![
         FeatureDef {
@@ -465,7 +392,6 @@ pub fn builtin_features() -> Vec<FeatureDef> {
     ]
 }
 
-/// Make sure `catalog` contains the built-in preset `id`, returning its index.
 pub fn ensure_builtin(catalog: &mut Vec<FeatureDef>, id: &str) -> usize {
     if let Some(i) = catalog.iter().position(|f| f.id == id) {
         return i;

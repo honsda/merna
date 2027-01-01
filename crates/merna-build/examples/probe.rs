@@ -1,4 +1,3 @@
-//! Probe a GeoTIFF: `cargo run -p merna-build --example probe -- <file> [x0 y0 x1 y1]`
 use merna_build::tiff::{Resample, TiffReader};
 use std::path::Path;
 

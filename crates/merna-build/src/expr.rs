@@ -1,12 +1,3 @@
-//! A small SQL-flavoured expression language for vector filters and rules.
-//!
-//! Supported: numbers, strings, booleans and `null`; identifiers; `+ - * / % ^`;
-//! comparisons (`= == != <> < <= > >=`); `AND OR NOT` (also `&& || !`); `IN
-//! (...)`, `NOT IN`, `BETWEEN a AND b`, `IS [NOT] NULL`; function calls
-//! (`abs`, `min`, `max`, `clamp`, `sqrt`, `pow`, `log`, `exp`, `floor`, `ceil`,
-//! `round`, `if`). Missing fields evaluate to `null`, so an old dataset without
-//! a column does not fail a filter that guards it with `IS NOT NULL`.
-
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -75,7 +66,6 @@ pub trait Env {
     fn get(&self, name: &str) -> Value;
 }
 
-/// A fixed set of variables (used by tests and by coarse per-feature filters).
 #[derive(Debug, Default, Clone)]
 pub struct MapEnv(pub std::collections::HashMap<String, Value>);
 
@@ -447,8 +437,6 @@ impl Expr {
         self.eval(env).truthy()
     }
 
-    /// Collect the identifiers referenced by the expression (for validating
-    /// rules and for only loading the columns a filter needs).
     pub fn vars(&self, out: &mut Vec<String>) {
         match self {
             Expr::Var(v) => {

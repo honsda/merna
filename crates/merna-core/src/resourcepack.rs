@@ -1,17 +1,3 @@
-//! Best-effort resource pack for custom 16x16 block textures painted in the editor.
-//!
-//! Minecraft cannot register new blocks from a plain resource pack, so a custom block exported to
-//! a world/datapack is its chosen vanilla `base` block. This module writes a 1.18.x resource pack
-//! (pack_format 8) that overrides the block textures of that base block with the painted PNG:
-//!
-//! * `resourcepack/pack.mcmeta`
-//! * `resourcepack/assets/minecraft/textures/block/<block>.png`
-//!
-//! Simple cube blocks map directly (`minecraft:moss_block` -> `moss_block.png`); a small table
-//! covers blocks whose top/side textures have their own names (`grass_block`, `podzol`, logs).
-//! Textures are read from in-memory pixels when the editor has them, otherwise from `t.file`
-//! relative to the scene directory.
-
 use crate::meta::{SceneMeta, TextureDef};
 use crate::palette::parse_block;
 use crate::png::{write_rgba_png, RowReader};
@@ -19,19 +5,13 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::path::Path;
 
-/// What [`write_resource_pack`] produced.
 #[derive(Debug, Clone, Default)]
 pub struct ResourcePackReport {
-    /// Custom textures whose pixels were found and written.
     pub textures: usize,
-    /// Number of PNG files written into `assets/`.
     pub files: usize,
-    /// Textures that could not be written (missing PNG, unusable base block, ...).
     pub skipped: Vec<String>,
 }
 
-/// Write a resource pack for the custom textures in `meta` into `dir` (normally
-/// `<datapack>/resourcepack`). Does nothing when there are no custom textures.
 pub fn write_resource_pack(
     dir: &Path,
     meta: &SceneMeta,
@@ -116,9 +96,6 @@ pub fn write_resource_pack(
     Ok(report)
 }
 
-/// Texture file names (relative to `assets/<namespace>/textures/block/`) overridden for a base
-/// block. Most blocks share the block id as their texture name; the multi-texture exceptions
-/// listed here get their top and side textures overwritten as well.
 pub fn block_texture_files(ns: &str, path: &str) -> Vec<String> {
     let _ = ns;
     let p = path.to_ascii_lowercase();
@@ -136,7 +113,6 @@ pub fn block_texture_files(ns: &str, path: &str) -> Vec<String> {
     }
 }
 
-/// Look up RGBA pixels for a custom texture: in-memory pixels first, then `scene_dir/t.file`.
 fn read_pixels(
     tex: &TextureDef,
     scene_dir: Option<&Path>,

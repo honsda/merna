@@ -1,7 +1,3 @@
-//! Generic export/verify tests on synthetic scenes: arbitrary (non-square, unaligned) map
-//! sizes, every material, water columns and multiple regions — nothing here depends on any
-//! particular dataset or on WorldPainter reference worlds.
-
 use merna_core::{export, verify, ExportOptions, VerifyOptions};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -24,7 +20,6 @@ fn write_png(path: &Path, w: u32, h: u32, data: &[u8]) {
 
 const HOFF: i32 = 64;
 
-/// Build a synthetic scene of any size: all ten materials, water on some columns, three biomes.
 fn make_scene(dir: &Path, id: &str, w: u32, h: u32) {
     fs::create_dir_all(dir).unwrap();
     let (wu, hu) = (w as usize, h as usize);
@@ -163,8 +158,6 @@ fn exports_multi_region_scene_and_region_filter() {
     let _ = fs::remove_dir_all(&root);
 }
 
-/// `meta.title` names the world and `meta.spawn` pins the spawn point (the surface height is
-/// resolved from `height.png`).
 #[test]
 fn honours_meta_title_and_spawn() {
     let root = scratch("spawn");
@@ -203,7 +196,6 @@ fn honours_meta_title_and_spawn() {
     let _ = fs::remove_dir_all(&root);
 }
 
-/// Read `(DataVersion, Version.Name)` from an exported `level.dat`.
 fn level_tag(out: &Path) -> (i32, String) {
     use merna_core::nbt::Value;
     let raw = fs::read(out.join("level.dat")).unwrap();
@@ -450,8 +442,6 @@ fn custom_models_export_and_verify() {
             post_found = true;
         }
         if (cx, cz) == (1, 1) {
-            // Painted `cairn` tree at world (20, 20): 2x1x2, bottom-centre -> local (3, 65, 3)
-            // and (4, 65, 4) inside chunk (1, 1).
             assert_eq!(cv.block(3, 65, 3), "minecraft:diamond_block");
             assert_eq!(cv.block(4, 65, 4), "minecraft:diamond_block");
             assert_eq!(cv.block(3, 66, 3), "minecraft:air");
@@ -466,8 +456,6 @@ fn custom_models_export_and_verify() {
     let _ = fs::remove_dir_all(&root);
 }
 
-/// The whole supported-version table, end to end: every target must tag `level.dat` with its own
-/// `DataVersion`/`Version.Name`, keep chunk DataVersion at the 1.18 layout, and still verify.
 #[test]
 fn every_listed_version_tags_the_world_and_verifies() {
     let root = scratch("all-versions");
@@ -898,8 +886,6 @@ fn fixed_mtime_makes_exports_byte_reproducible() {
     let maps = root.join("maps");
     make_scene(&maps, "repro", 64, 64);
 
-    // Two exports of the same scene with the same fixed timestamp must be identical byte for
-    // byte, including level.dat (no wall-clock time leaks into the output).
     let a = root.join("a");
     let b = root.join("b");
     let mut oa = ExportOptions::new(&maps, &a);

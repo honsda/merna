@@ -1,9 +1,3 @@
-//! Scene inspection and map preview for the GUI.
-//!
-//! Everything here reads the maps through `merna_core::png::RowReader`, so the preview is
-//! streaming and bounded in memory no matter how large the map is: rows are sampled with a
-//! stride so the preview is at most `PREVIEW_MAX` pixels on its longest side.
-
 use crate::world::material_color;
 use merna_core::png::RowReader;
 use merna_core::SceneMeta;
@@ -40,7 +34,6 @@ pub struct SceneInfo {
     pub regions: u64,
 }
 
-/// Load the scene descriptor and check that the four PNGs exist and agree on their size.
 pub fn load_scene(dir: &Path) -> Result<SceneInfo, String> {
     let meta = SceneMeta::load(dir).map_err(|e| e.to_string())?;
     let mut files = Vec::new();
@@ -93,14 +86,12 @@ pub fn load_scene(dir: &Path) -> Result<SceneInfo, String> {
     })
 }
 
-/// RGBA8 image, row-major.
 pub struct Preview {
     pub width: usize,
     pub height: usize,
     pub pixels: Vec<u8>,
 }
 
-/// Build a small shaded preview: material colours, water depth, hillshading from the heights.
 pub fn build_preview(dir: &Path, hoff: i32) -> Result<Preview, String> {
     let mut rh = RowReader::open(&dir.join("height.png"))?;
     let mut rw = RowReader::open(&dir.join("water.png"))?;

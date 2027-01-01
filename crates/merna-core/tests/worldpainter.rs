@@ -1,15 +1,12 @@
-//! Bit-exact checks for the WorldPainter mesa port.
-//!
-//! Expected values come from `MesaOracle.java`, a small Java program run against the installed
-//! WorldPainter jars (`WPCore.jar` + `Utils.jar`) that calls `Terrain.MESA.getMaterial(...)` and
-//! dumps its `LAYERS` table. Both use the WorldPainter world seed 0.
-
 use merna_core::terrain::{
     mesa_offset, mesa_strata, profile, top_layer_depth, BLOCKS, B_TERRACOTTA, MAT_MESA,
 };
 
 fn name(b: u16) -> &'static str {
-    BLOCKS[b as usize].0.strip_prefix("minecraft:").unwrap_or(BLOCKS[b as usize].0)
+    BLOCKS[b as usize]
+        .0
+        .strip_prefix("minecraft:")
+        .unwrap_or(BLOCKS[b as usize].0)
 }
 
 #[test]

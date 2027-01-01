@@ -1,15 +1,3 @@
-//! Chunk encoder: column data -> 1.18 chunk NBT (chunk `DataVersion` 2860), written directly as
-//! bytes. The chunk layout has not changed since 1.18; `level.dat` carries the target release.
-//!
-//! Layout written (matching the WorldPainter reference chunks):
-//! * 24 sections, Y = -4..19, each with `biomes` (4x4x4 cells, 2D biome replicated over Y) and
-//!   `block_states` (paletted, non-straddling longs, no `data` for single-entry palettes);
-//! * no light arrays, `isLightOn = 0` (singleplayer relights on load);
-//! * `Heightmaps` with MOTION_BLOCKING / OCEAN_FLOOR / WORLD_SURFACE (9 bits, 37 longs each);
-//! * `block_entities` empty; `fluid_ticks` holds a water tick for the surface block of every
-//!   water column (rivers, streams, lakes and sea), so the game starts all generated water
-//!   flowing as soon as the chunk is loaded.
-
 use crate::meta::CaveSettings;
 use crate::nbt::*;
 use crate::palette::Palette;
@@ -18,36 +6,21 @@ use crate::tree::{DECO_DY, SUB_DY};
 
 pub const DATA_VERSION: i32 = 2860;
 
-/// Per-chunk column inputs. Heights/water are world Y values (`png - hoff`).
 #[derive(Clone)]
 pub struct ChunkColumns {
     pub h: [i32; 256],
     pub w: [i32; 256],
     pub mat: [u8; 256],
-    /// Top-layer depth in blocks (0 = bare rock), from `terrain::layer_depth`.
     pub depth: [i8; 256],
-    /// Mesa strata noise offset (0 for non-mesa columns).
     pub mesa_off: [f32; 256],
-    /// 4x4 biome cells (index `z4 * 4 + x4`), numeric Minecraft biome ids.
     pub biome_cell: [u16; 16],
-    /// Underground biome id per 4x4 cell (0 = no cave biome in the cell). Written only inside the
-    /// biome's Y range; `biome_cell` stays in use above it.
     pub under_cell: [u16; 16],
-    /// Cave floor/ceiling block per 4x4 cell (0 = leave cave surfaces alone) and coverage percent.
     pub under_floor: [u16; 16],
     pub under_cov: [u8; 16],
-    /// Decoration overlay (trees, structures): column-major `[ci * DECO_DY + dy]`,
-    /// dy = `y - max(h, w) - 1` (0 = empty).
     pub deco: [u16; 256 * DECO_DY],
-    /// Highest world Y written by the overlay (`i32::MIN` when there are no trees).
     pub deco_top: i32,
-    /// Sunk decoration overlay (half-buried models, submerged patches): column-major
-    /// `[ci * SUB_DY + d]`, d = `max(h, w) - y` (0 = surface, 0 = empty).
     pub sub: [u16; 256 * SUB_DY],
-    /// Lowest world Y written by the sunk overlay (`i32::MAX` when empty).
     pub sub_bottom: i32,
-    /// Column is water (`w > h`): the exporter schedules a water fluid tick on its
-    /// surface block so the game starts every generated water column flowing on load.
     pub fluid_tick: [bool; 256],
 }
 
@@ -72,7 +45,6 @@ impl Default for ChunkColumns {
     }
 }
 
-/// Reusable per-thread scratch for chunk encoding.
 pub struct ChunkScratch {
     blocks: Box<[u16; 4096]>,
     longs: Vec<i64>,
@@ -153,7 +125,6 @@ pub fn block_at(
     }
 }
 
-/// Blocks caves are allowed to carve through: the natural stone/dirt layers only.
 #[inline]
 pub fn is_carvable(b: u16) -> bool {
     matches!(
@@ -222,8 +193,6 @@ fn write_section_biomes(out: &mut Vec<u8>, cols: &ChunkColumns, biomes: &BiomeTa
         for cell in 0..16 {
             local[cell] = ids.binary_search(&cell_ids[cell]).unwrap() as u64;
         }
-        // 64 cells: index = (y4 << 4) | (z4 << 2) | x4; the biome id is constant per 4x4 cell
-        // (underground biomes already resolved for this section's Y), so every y4 slice matches.
         let mut li = 0usize;
         let mut sh = 0u32;
         for i in 0..64 {
@@ -360,8 +329,6 @@ fn write_section_blocks(
                         under
                     } else {
                         let mut b = block_at(y, h, w, top, sub, depth, sc.mesa[ci] != 0, mesa_off);
-                        // Caves: keep the top layer and the block below it solid, never carve
-                        // bedrock/water/decoration, and stay inside the configured Y range.
                         if caves.active()
                             && y <= h - 2
                             && y >= cave_lo
@@ -378,8 +345,6 @@ fn write_section_blocks(
                 mask[(b >> 6) as usize] |= 1u64 << (b & 63);
             }
 
-            // Underground biome surfaces: moss/dripstone/sculk on solid blocks touching a carved
-            // cave, deterministically chosen by the coverage percentage.
             let cell = ((lz >> 2) << 2) | (lx >> 2);
             let floor = floors[cell];
             if floor != 0 {
@@ -482,7 +447,6 @@ fn write_heightmap(out: &mut Vec<u8>, name: &str, cols: &ChunkColumns, use_water
     }
 }
 
-/// Encode one chunk (16x16 columns) into `out` as a root compound named "".
 pub fn build_chunk_nbt(
     cx: i32,
     cz: i32,
@@ -505,8 +469,6 @@ pub fn build_chunk_nbt(
         let mat = cols.mat[ci];
         let (top, sub) = pal.profile(mat);
         let mesa = pal.is_mesa(mat);
-        // Depth and mesa offsets are precomputed per *clamped* map column in `fill_columns`
-        // (the padding columns of a partial edge chunk replicate the edge pixel).
         let depth = cols.depth[ci] as i32;
         sc.top[ci] = top;
         sc.sub[ci] = sub;
@@ -523,8 +485,6 @@ pub fn build_chunk_nbt(
         }
     }
     max_top = max_top.max(cols.deco_top);
-    // Sections holding sunk decoration must take the general path instead of the deepslate fast
-    // path (which triggers for sections entirely below `min_layer_bottom`).
     if cols.sub_bottom != i32::MAX {
         min_layer_bottom = min_layer_bottom.min(cols.sub_bottom);
     }
@@ -577,9 +537,6 @@ pub fn build_chunk_nbt(
     out.push(TAG_END);
     w_i32(out, 0);
 
-    // Scheduled fluid ticks for every water column's surface block: the game
-    // normally leaves generated water static until a block update reaches it, so
-    // each column gets a pending water tick that starts its flow on chunk load.
     let n_ticks = cols.fluid_tick.iter().filter(|&&t| t).count();
     w_tag(out, TAG_LIST, "fluid_ticks");
     out.push(TAG_COMPOUND);

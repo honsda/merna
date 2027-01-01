@@ -1,46 +1,27 @@
-//! `merna install` / `merna uninstall`: put merna on the user's PATH.
-//!
-//! `merna install` copies the CLI, the desktop app and the example assets into a per-user
-//! directory (`%LOCALAPPDATA%\Programs\merna` on Windows), prepends that directory to the user
-//! `PATH` in `HKCU\Environment` (so a new terminal resolves `merna` to this build), adds a Start
-//! Menu shortcut and registers an "Apps & features" uninstall entry. `merna uninstall` reverses
-//! all of it. No administrator rights and no third-party installer runtime are needed.
-
 use clap::Args;
 use std::path::{Path, PathBuf};
 
-/// Registry key holding the per-user environment (including `Path`).
 #[cfg(windows)]
 const ENV_KEY: &str = r"Environment";
-/// Registry key of the "Apps & features" entry.
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\merna";
 
 #[derive(Args, Debug)]
 pub struct InstallArgs {
-    /// Install directory (default: %LOCALAPPDATA%\Programs\merna)
     #[arg(long, value_name = "DIR")]
     pub dir: Option<PathBuf>,
-    /// Do not add the install directory to the user PATH
     #[arg(long)]
     pub no_path: bool,
-    /// Do not create a Start Menu shortcut
     #[arg(long)]
     pub no_shortcut: bool,
 }
 
 #[derive(Args, Debug)]
 pub struct UninstallArgs {
-    /// Installation directory to remove (default: the recorded install location)
     #[arg(long, value_name = "DIR")]
     pub dir: Option<PathBuf>,
-    /// Leave the user PATH unchanged
     #[arg(long)]
     pub keep_path: bool,
 }
-
-// ---------------------------------------------------------------------------
-// Commands
-// ---------------------------------------------------------------------------
 
 pub fn cmd_install(a: InstallArgs) -> Result<(), String> {
     let cur_exe = std::env::current_exe()
@@ -231,7 +212,6 @@ fn binary_names() -> (&'static str, &'static str) {
         ("merna", "merna-gui")
     }
 }
-
 /// Default per-user install directory.
 pub fn default_install_dir() -> PathBuf {
     #[cfg(windows)]
@@ -275,7 +255,6 @@ fn absolute(p: &Path) -> Result<PathBuf, String> {
     };
     Ok(normalize_path(&p))
 }
-
 /// Resolve `.` and `..` lexically without touching the filesystem.
 fn normalize_path(p: &Path) -> PathBuf {
     use std::path::Component;
@@ -293,7 +272,6 @@ fn normalize_path(p: &Path) -> PathBuf {
     }
     out
 }
-
 /// Locate a resource shipped next to the executable. Also checks the repository root when
 /// running from `target\release` and the current directory.
 fn find_resource(src_dir: &Path, name: &str) -> Option<PathBuf> {
@@ -413,7 +391,6 @@ fn path_separator() -> char {
         ':'
     }
 }
-
 /// Expand `%NAME%` references against the current process environment. Unknown names are left
 /// untouched. (On Windows environment names are case-insensitive, which `var_os` honours.)
 fn expand_percent_vars(s: &str) -> String {
@@ -441,7 +418,6 @@ fn expand_percent_vars(s: &str) -> String {
     out.push_str(rest);
     out
 }
-
 /// Canonical form used only for comparisons: forward slashes, no trailing slash, and lowercase
 /// on Windows.
 fn norm_entry(s: &str) -> String {
@@ -463,7 +439,6 @@ fn entry_matches(entry: &str, dir: &str) -> bool {
     }
     e == d || norm_entry(&expand_percent_vars(entry)) == norm_entry(&expand_percent_vars(dir))
 }
-
 /// Put `dir` first on a PATH string, removing other occurrences of it. Returns `None` when `dir`
 /// is already the first entry (nothing to write back).
 fn prepend_to_path(path: &str, dir: &str) -> Option<String> {
@@ -478,7 +453,6 @@ fn prepend_to_path(path: &str, dir: &str) -> Option<String> {
     out.extend(entries.into_iter().filter(|e| !entry_matches(e, dir)));
     Some(out.join(&sep.to_string()))
 }
-
 /// Remove every occurrence of `dir` from a PATH string. `None` when nothing matched.
 fn remove_from_path(path: &str, dir: &str) -> Option<String> {
     let sep = path_separator();

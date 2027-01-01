@@ -1,9 +1,3 @@
-//! The Rhai frontend: a script builds a [`Pipeline`] with a few builder methods and nothing else.
-//!
-//! Scripts never touch the filesystem, the clock or the network. Every call appends a step, the
-//! whole pipeline runs once at the end, so a script is a declaration and can be printed, diffed or
-//! translated before anything is written.
-
 use crate::pipeline::{Pipeline, SceneSource, Step, PIPELINE_VERSION};
 use merna_core::feature::{FeatureBlock, FeatureDef, FeatureKind, WaterRule};
 use rhai::{Array, Dynamic, Engine, EvalAltResult, Map, Position, Scope};
@@ -11,19 +5,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-/// A script may loop over data tables, but never indefinitely.
 const MAX_OPERATIONS: u64 = 20_000_000;
 const MAX_CALL_LEVELS: usize = 32;
 
-/// Handle handed to the script; mutations go through the mutex so Rhai can clone it freely.
 pub type SceneHandle = Arc<Mutex<Pipeline>>;
 
-/// The result of evaluating one script.
 #[derive(Debug, Clone)]
 pub struct Run {
-    /// One pipeline per `scene_new` / `scene_open` call, in script order.
     pub pipelines: Vec<Pipeline>,
-    /// Everything the script printed.
     pub prints: Vec<String>,
 }
 
@@ -35,8 +24,6 @@ pub fn run_file(file: &Path) -> Result<Run, String> {
     run_source(&src, &base, &file.display().to_string())
 }
 
-/// Make a base directory absolute (against the current directory) so paths resolved while
-/// building the pipeline stay put when the pipeline is later executed with the same base.
 fn absolute(base: &Path) -> PathBuf {
     if base.is_absolute() {
         return base.to_path_buf();
@@ -387,10 +374,6 @@ fn resolve(base: &Path, p: &str) -> PathBuf {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Option helpers
-// ---------------------------------------------------------------------------
-
 fn err(msg: impl Into<String>) -> Box<EvalAltResult> {
     Box::new(EvalAltResult::ErrorRuntime(
         msg.into().into(),
@@ -429,7 +412,6 @@ fn need_text(opts: &Map, key: &str) -> Result<String, Box<EvalAltResult>> {
     text(opts, key).ok_or_else(|| err(format!("missing string option {key:?}")))
 }
 
-/// An array of strings (`surfaces`).
 fn string_array(opts: &Map, key: &str) -> Result<Vec<String>, Box<EvalAltResult>> {
     let Some(d) = opts.get(key) else {
         return Ok(Vec::new());
@@ -448,7 +430,6 @@ fn string_array(opts: &Map, key: &str) -> Result<Vec<String>, Box<EvalAltResult>
     Ok(out)
 }
 
-/// A weighted block/model list: `["minecraft:poppy", #{ name: "minecraft:grass", weight: 3 }]`.
 fn feature_blocks(opts: &Map, key: &str) -> Result<Vec<FeatureBlock>, Box<EvalAltResult>> {
     let Some(d) = opts.get(key) else {
         return Ok(Vec::new());
@@ -477,7 +458,6 @@ fn feature_blocks(opts: &Map, key: &str) -> Result<Vec<FeatureBlock>, Box<EvalAl
     Ok(out)
 }
 
-/// An RGB triple (`[r, g, b]`, 0..=255).
 fn color_of(opts: &Map, key: &str) -> Result<Option<[u8; 3]>, Box<EvalAltResult>> {
     let Some(d) = opts.get(key) else {
         return Ok(None);
@@ -500,7 +480,6 @@ fn color_of(opts: &Map, key: &str) -> Result<Option<[u8; 3]>, Box<EvalAltResult>
     Ok(Some(out))
 }
 
-/// Build a [`FeatureDef`] from a Rhai option map (`feature(#{ id, kind, ... })`).
 fn feature_def_of(opts: &Map) -> Result<FeatureDef, Box<EvalAltResult>> {
     let id = need_text(opts, "id")?;
     let kind_text = text(opts, "kind").unwrap_or_else(|| "patch".into());
@@ -551,7 +530,6 @@ fn feature_def_of(opts: &Map) -> Result<FeatureDef, Box<EvalAltResult>> {
     })
 }
 
-/// A rectangle given either as `[x0, z0, x1, z1]` or as a map of the same four keys.
 fn rect_of(opts: &Map) -> Result<crate::pipeline::Rect, Box<EvalAltResult>> {
     let d = opts
         .get("rect")

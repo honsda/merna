@@ -1,11 +1,3 @@
-//! Per-chunk selection grid shared by the map dialogs (Cut / Crop and Resize).
-//!
-//! The grid draws the actual top-down terrain preview of the map with a 16 x 16-block chunk
-//! grid on top. Left click toggles a chunk; holding the left button and dragging paints the
-//! same state (select or deselect) over every chunk the pointer crosses. The mouse wheel zooms
-//! around the pointer, right-drag (or middle-drag) pans, and a row of buttons selects
-//! everything, clears the selection or inverts it.
-
 use crate::ops::{ChunkSel, CHUNK};
 use crate::world::WorldMap;
 use crate::MUTED;
@@ -20,30 +12,21 @@ const HOVER: Color32 = Color32::from_rgb(255, 214, 102);
 const GRID_LINE: Color32 = Color32::from_rgba_premultiplied(255, 255, 255, 38);
 const BORDER: Color32 = Color32::from_rgb(92, 102, 118);
 
-/// Largest size of the map view in the dialog.
 const VIEW_MAX_W: f32 = 660.0;
 const VIEW_MAX_H: f32 = 380.0;
 const VIEW_MIN_H: f32 = 180.0;
-/// Zoom limits relative to "fit the whole map in the view" (1.0 = fit).
 const ZOOM_MIN: f32 = 0.5;
 const ZOOM_MAX: f32 = 64.0;
-/// Below this chunk cell size the checkerboard fallback is skipped and grid lines hidden.
 const CHECKER_CELL: f32 = 6.0;
 const GRID_LINES_MIN_CELL: f32 = 3.0;
 
-/// How a drag updates the selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DragMode {
-    /// Replace the selection with the dragged box (plain drag).
     Replace,
-    /// Keep the existing selection and add the dragged box (Shift).
     Add,
-    /// Keep the existing selection and remove the dragged box (Ctrl).
     Remove,
 }
 
-/// One left-button marquee drag in progress: started on `anchor`, currently over `cur`, with
-/// `base` holding the selection from before the drag.
 #[derive(Clone, Debug)]
 struct BoxDrag {
     anchor: (u32, u32),
@@ -53,18 +36,12 @@ struct BoxDrag {
     moved: bool,
 }
 
-/// Interaction state of one grid widget (zoom, pan and the active box drag).
 #[derive(Clone, Debug)]
 pub struct ChunkGridState {
-    /// Zoom multiplier on the fitted scale (1.0 = the whole map fits in the view).
     pub zoom: f32,
-    /// Pan offset of the map centre from the view centre, in screen pixels.
     pub pan: Vec2,
-    /// Bounding-box drag in progress, if any.
     drag: Option<BoxDrag>,
-    /// "Add to selection" checkbox: drags add the box instead of replacing the selection.
     pub add: bool,
-    /// Right/middle button pan in progress.
     panning: bool,
 }
 
@@ -81,14 +58,12 @@ impl Default for ChunkGridState {
 }
 
 impl ChunkGridState {
-    /// Reset zoom and pan so the whole map fits the view again.
     pub fn fit(&mut self) {
         self.zoom = 1.0;
         self.pan = Vec2::ZERO;
     }
 }
 
-/// Render the current map into a texture for the chunk grid background.
 pub fn terrain_texture(ctx: &egui::Context, world: &WorldMap, name: &str) -> egui::TextureHandle {
     let p = crate::world::render_preview(world, 1536);
     let img =
@@ -96,8 +71,6 @@ pub fn terrain_texture(ctx: &egui::Context, world: &WorldMap, name: &str) -> egu
     ctx.load_texture(name, img, egui::TextureOptions::LINEAR)
 }
 
-/// Selection after dragging a box from `anchor` to `cur` (both inclusive) in `mode`, starting
-/// from `base`.
 fn apply_box(base: &ChunkSel, anchor: (u32, u32), cur: (u32, u32), mode: DragMode) -> ChunkSel {
     let mut out = base.clone();
     if mode == DragMode::Replace {
@@ -120,11 +93,6 @@ fn clamp_zoom(z: f32) -> f32 {
     z.clamp(ZOOM_MIN, ZOOM_MAX)
 }
 
-/// Draw the chunk grid for a `map_w` x `map_h` block map and let the user edit `sel`.
-///
-/// `terrain` is the map preview texture drawn under the grid (when `None`, chunk cells show a
-/// plain checkerboard). Returns `true` when the selection changed this frame (click, drag or a
-/// button).
 pub fn grid_ui(
     ui: &mut egui::Ui,
     id: &str,
@@ -318,8 +286,6 @@ pub fn grid_ui(
             }
         }
     } else if let Some(drag) = state.drag.take() {
-        // Released: a plain click (no movement) toggles the single chunk under the cursor;
-        // in Add mode a click selects it, in Remove mode (Ctrl) it deselects it.
         if !drag.moved {
             let mut next = drag.base.clone();
             match drag.mode {

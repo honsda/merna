@@ -1,22 +1,3 @@
-//! Best-effort Minecraft Java 1.18.2 datapack emitter.
-//!
-//! A merna scene is a painted map; this module turns the same biome definitions into a datapack
-//! that *generates* with them. For every biome it writes:
-//!
-//! * `data/<namespace>/worldgen/biome/<path>.json` - biome colours, climate and feature list;
-//! * `data/merna/worldgen/configured_feature/*.json` and `placed_feature/*.json` for patches and
-//!   trees (models/schematics are skipped, see `README.txt` in the pack);
-//! * `data/merna/worldgen/noise_settings/*.json` - per-dimension 1.18.2 noise settings with the
-//!   painted sea level and surface material rules (approximate, see [`crate::fidelity`]);
-//! * `data/merna/dimension/*.json` - one custom dimension per biome, using the overworld-like
-//!   dimension type with the biome fixed, so the biome can actually be visited and generated;
-//! * `resourcepack/` - a 1.18.x resource pack (pack_format 8) overriding the base block textures
-//!   of custom blocks painted in the editor (see [`crate::resourcepack`]).
-//!
-//! This is intentionally conservative: it only emits data a vanilla 1.18.2 client accepts, and
-//! writes a `README.txt` describing what is not represented (schematic models, approximate
-//! terrain/surface fidelity). It never overwrites arbitrary files outside `dir`.
-
 use crate::feature::{FeatureDef, FeatureKind, FeatureUse};
 use crate::fidelity::{self, Fidelity};
 use crate::meta::{SceneMeta, TextureDef};
@@ -26,43 +7,27 @@ use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// What [`write_datapack`] produced.
 #[derive(Debug, Clone, Default)]
 pub struct DatapackReport {
-    /// Number of biome JSON files written (one per non-empty biome key).
     pub biomes: usize,
-    /// Number of configured/placed feature pairs written.
     pub features: usize,
-    /// Number of custom dimensions written.
     pub dimensions: usize,
-    /// Dimensions that received custom noise settings with painted surface/water fidelity.
     pub fidelity_dimensions: usize,
-    /// Custom block textures written into `resourcepack/`.
     pub resource_pack: usize,
-    /// Things that could not be represented (shown in the pack README and the GUI).
     pub skipped: Vec<String>,
 }
 
-/// Extra inputs for [`write_datapack_with`].
 #[derive(Debug, Clone, Default)]
 pub struct DatapackOptions<'a> {
-    /// Scene folder used to read custom texture PNGs (`meta.textures[].file`) and, when no
-    /// precomputed fidelity is given, the painted rasters for surface/water fidelity.
     pub scene_dir: Option<&'a Path>,
-    /// In-memory custom texture pixels (`name.to_ascii_lowercase()` -> RGBA bytes), preferred over
-    /// files on disk (the editor keeps painted textures in memory until saved).
     pub pixels: Option<&'a HashMap<String, Vec<u8>>>,
-    /// Precomputed painted-scene summary (e.g. from the editor's in-memory rasters). When absent
-    /// and `scene_dir` is set, the rasters are sampled from disk.
     pub fidelity: Option<&'a Fidelity>,
 }
 
-/// Write a complete datapack for `meta` into `dir` (created if missing).
 pub fn write_datapack(dir: &Path, meta: &SceneMeta) -> Result<DatapackReport, String> {
     write_datapack_with(dir, meta, &DatapackOptions::default())
 }
 
-/// [`write_datapack`] with scene-folder textures and painted-map fidelity.
 pub fn write_datapack_with(
     dir: &Path,
     meta: &SceneMeta,
@@ -185,9 +150,6 @@ pub fn write_datapack_with(
             }
         }
 
-        // Vanilla 1.18.2 biomes carry their exact vanilla definition: climate, effects, spawners,
-        // carvers and all 11 generation steps come straight from the vanilla biome JSON, and
-        // merna's own placed features are appended to VEGETAL_DECORATION (step 9).
         let vanilla = if namespace == "minecraft" {
             crate::vanilla::vanilla_biome(&path)
         } else {
@@ -204,9 +166,6 @@ pub fn write_datapack_with(
                     && style.grass == v.grass
                     && style.foliage == v.foliage;
                 if !exact {
-                    // Colour edits keep vanilla's mood/music and climate, but override the
-                    // colours. Explicit grass/foliage colours win over a grass modifier in
-                    // Minecraft, so edited swamp/dark forest biomes still honour the edit.
                     let obj = doc
                         .as_object_mut()
                         .ok_or_else(|| "vanilla biome JSON is not an object".to_string())?;
@@ -221,8 +180,6 @@ pub fn write_datapack_with(
                     fx.insert("water_fog_color".into(), json!(rgb_int(style.water_fog)));
                     fx.insert("grass_color".into(), json!(rgb_int(style.grass)));
                     fx.insert("foliage_color".into(), json!(rgb_int(style.foliage)));
-                    // Explicit colours must be exact: drop vanilla's grass modifier (swamp,
-                    // dark_forest), which would otherwise recolour the edited grass.
                     fx.remove("grass_color_modifier");
                 }
                 if !placed.is_empty() {
@@ -239,11 +196,7 @@ pub fn write_datapack_with(
             }
             None => {
                 let mut features: Vec<Vec<String>> = (0..11).map(|_| Vec::new()).collect();
-                // Index 9 is VEGETAL_DECORATION in 1.18.2, where vanilla scatters grass, flowers
-                // and trees - the right stage for merna's patches and trees.
                 features[9] = placed;
-                // Underground biomes get vanilla's cave carvers so the fixed-biome dimension
-                // still has caves and tunnel networks to explore.
                 let carvers = if style.under.enabled {
                     json!({
                         "air": [
@@ -288,8 +241,6 @@ pub fn write_datapack_with(
         write_json(&biome_path, &biome_json)?;
         report.biomes += 1;
 
-        // A custom dimension makes the biome reachable:
-        // `/execute in merna:<id> run tp @s 0 100 0`.
         let dim = format!("{}_{}", slug(&namespace), path);
         let dim = unique(&mut used_dimensions, dim);
         let mut dim_settings = "minecraft:overworld".to_string();
@@ -329,8 +280,6 @@ pub fn write_datapack_with(
     Ok(report)
 }
 
-/// Write one configured + placed feature pair and return the placed feature id
-/// (`merna:<namespace>_<biome>_<feature>`).
 fn write_feature(
     dir: &Path,
     biome_ns: &str,
@@ -402,9 +351,6 @@ fn write_feature(
         &configured,
     )?;
 
-    // Vanilla 1.18 uses a `placement` modifier list. `count` may exceed 1; `in_square`
-    // randomises within the chunk; `heightmap` snaps to the surface; `biome` restricts the
-    // placement to the biome that lists this feature.
     let mut placement = vec![
         json!({ "type": "minecraft:count", "count": count }),
         json!({ "type": "minecraft:in_square" }),
@@ -432,7 +378,6 @@ fn write_feature(
     Ok(placed_id)
 }
 
-/// Minecraft `tree` configured-feature config for a built-in tree kind.
 fn tree_config(kind: &str, trunk: u8, canopy: u8, textures: &HashMap<String, String>) -> Value {
     let k = kind.to_ascii_lowercase();
     let (log, leaves, base_h, rand_a) = if k.starts_with("birch") {
@@ -493,7 +438,6 @@ fn tree_config(kind: &str, trunk: u8, canopy: u8, textures: &HashMap<String, Str
     })
 }
 
-/// Convert a feature block name (possibly `custom:<name>`) into a vanilla block state object.
 fn block_state(raw: &str, textures: &HashMap<String, String>) -> Result<Value, String> {
     let raw = raw.trim();
     let mapped = raw
@@ -514,7 +458,6 @@ fn block_state(raw: &str, textures: &HashMap<String, String>) -> Result<Value, S
     Ok(Value::Object(state))
 }
 
-/// `custom:<name>` -> base block state string, from the scene's texture definitions.
 fn texture_bases(textures: &[TextureDef]) -> HashMap<String, String> {
     let mut map = HashMap::new();
     for t in textures {
@@ -532,7 +475,6 @@ fn texture_bases(textures: &[TextureDef]) -> HashMap<String, String> {
     map
 }
 
-/// `namespace:path` for a biome key; bare keys are `minecraft:<key>`.
 fn biome_location(key: &str) -> Option<(String, String)> {
     let key = key.trim();
     if key.is_empty() {
@@ -550,7 +492,6 @@ fn biome_location(key: &str) -> Option<(String, String)> {
     Some((ns, path))
 }
 
-/// Make a string safe for a resource location / file name.
 fn slug(s: &str) -> String {
     let mut out: String = s
         .trim()
@@ -608,7 +549,6 @@ fn rgb_int(rgb: [u8; 3]) -> u32 {
     ((rgb[0] as u32) << 16) | ((rgb[1] as u32) << 8) | rgb[2] as u32
 }
 
-/// `(temperature, downfall, precipitation)` for a biome key.
 fn climate(key: &str) -> (f32, f32, &'static str) {
     let k = key.to_ascii_lowercase();
     if k.contains("snow") || k.contains("frozen") || k.contains("ice") {
@@ -732,7 +672,6 @@ fn write_readme(dir: &Path, meta: &SceneMeta, report: &DatapackReport) -> Result
         .map_err(|e| format!("datapack: cannot write README.txt: {e}"))
 }
 
-/// Files a datapack writes, for callers that want to log them.
 pub fn datapack_paths(dir: &Path, meta: &SceneMeta) -> Vec<PathBuf> {
     let mut out = vec![
         dir.join("pack.mcmeta"),
@@ -820,8 +759,6 @@ mod tests {
         assert_eq!(feats.len(), 1, "moss patch only; the model is skipped");
         assert!(feats[0].as_str().unwrap().starts_with("merna:"));
 
-        // A vanilla-namespace biome keeps its exact vanilla definition and appends merna's
-        // placed features to VEGETAL_DECORATION, where vanilla scatters trees and grass.
         let vanilla: Value =
             serde_json::from_str(&std::fs::read_to_string(&plains).unwrap()).unwrap();
         let vanilla_steps = vanilla["features"].as_array().unwrap();

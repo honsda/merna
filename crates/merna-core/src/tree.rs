@@ -1,25 +1,8 @@
-//! Deterministic tree scatter.
-//!
-//! Trees are not stored in the maps: they are derived from the scene seed and each column's
-//! terrain, so the same scene always exports the same forest and no extra raster is needed. Only
-//! grass/podzol columns that are dry and reasonably flat can carry a tree; the chunk encoder gets
-//! a small per-column overlay (see `chunk::ChunkColumns::deco`) that sits above the terrain and
-//! water surface. Canopies are radius 2, so neighbouring chunks see the trees rooted just outside
-//! their border.
-
 use crate::terrain::*;
 
-/// Maximum height of a generated tree above its root column.
 pub const TREE_DY: usize = 9;
-/// Decoration overlay capacity per column (trees and structures): dy = 1..=DECO_DY above the
-/// column's `max(height, water)`. Trees use the first few slots; structures and schematic trees
-/// may use the whole strip.
 pub const DECO_DY: usize = 64;
-/// Sunk decoration capacity per column below the surface (`max(height, water)`): `d = surface - y`
-/// for `d in 0..SUB_DY`. Models with a negative offset (half-buried boulders, ruins) and submerged
-/// patches write here, overriding the terrain/water at and below the surface.
 pub const SUB_DY: usize = 32;
-/// Canopy radius in blocks (chunks look one margin of this size outside their border).
 pub const TREE_RADIUS: i32 = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -27,17 +10,13 @@ pub enum TreeKind {
     Oak,
     Birch,
     Spruce,
-    /// Pick a kind per tree from the hash.
     Mixed,
 }
 
-/// Brush/scene tuning for the built-in trees. Zero means "automatic" (the classic shape).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TreeStyle {
-    /// Trunk height in blocks (0 = automatic per kind, else 2..=16).
     #[serde(default)]
     pub trunk: u8,
-    /// Canopy radius in blocks (0 = automatic, else 1..=3; the top ring is always radius 1).
     #[serde(default)]
     pub canopy: u8,
 }
@@ -66,14 +45,10 @@ impl TreeStyle {
 #[derive(Clone, Copy, Debug)]
 pub struct TreeSpec {
     pub kind: TreeKind,
-    /// Percentage (1..=100) of suitable columns that carry a tree.
     pub percent: u8,
-    /// Shape overrides shared with the scene's painted trees (`meta.tree_style`).
     pub style: TreeStyle,
 }
 
-/// Parse `none`, `oak`, `birch`, `spruce`, `mixed`, each optionally with `:PERCENT`
-/// (e.g. `oak:6`). Empty input means no trees.
 pub fn parse(spec: &str) -> Result<Option<TreeSpec>, String> {
     let s = spec.trim();
     if s.is_empty() || s.eq_ignore_ascii_case("none") {
@@ -109,7 +84,6 @@ pub fn parse(spec: &str) -> Result<Option<TreeSpec>, String> {
     }))
 }
 
-/// One generated tree (blocks are relative to the root column).
 #[derive(Clone, Copy)]
 pub struct Tree {
     log: u16,
@@ -119,7 +93,6 @@ pub struct Tree {
 }
 
 impl TreeSpec {
-    /// Canonical short form, e.g. `oak:4` (used in reports).
     pub fn label(&self) -> String {
         let kind = match self.kind {
             TreeKind::Oak => "oak",
@@ -130,8 +103,6 @@ impl TreeSpec {
         format!("{kind}:{}", self.percent)
     }
 
-    /// Decide whether `(x, z)` carries a tree. `slope` is the height difference to the highest
-    /// and lowest of the four direct neighbours; `wet` means water above the ground.
     pub fn tree_at(
         &self,
         seed: u64,
@@ -164,7 +135,6 @@ impl TreeSpec {
 }
 
 impl TreeKind {
-    /// Brush/scene code: 0 none, 1 oak, 2 birch, 3 spruce, 4 mixed.
     pub fn code(self) -> u8 {
         match self {
             TreeKind::Oak => 1,
@@ -185,7 +155,6 @@ impl TreeKind {
     }
 }
 
-/// A tree painted at `(x, z)` regardless of the terrain suitability rules.
 pub fn painted(kind: TreeKind, seed: u64, x: i32, z: i32, style: TreeStyle) -> Tree {
     let mut hs = hash(seed, x, z);
     let kind = match kind {
@@ -230,17 +199,14 @@ impl Tree {
         }
     }
 
-    /// Trunk height in blocks (the canopy starts just below the top).
     pub fn trunk(&self) -> i32 {
         self.trunk
     }
 
-    /// Canopy radius in blocks.
     pub fn canopy(&self) -> i32 {
         self.canopy
     }
 
-    /// Visit every block of the tree (trunk, then canopy).
     pub fn blocks(&self, x: i32, y: i32, z: i32, mut f: impl FnMut(i32, i32, i32, u16)) {
         for dy in 1..=self.trunk {
             f(x, y + dy, z, self.log);
@@ -266,7 +232,6 @@ impl Tree {
     }
 }
 
-/// Is `name` one of the blocks the tree overlay writes (used by `verify`)?
 pub fn is_tree_block(name: &str) -> bool {
     TREE_BLOCKS.iter().any(|&b| block_name(b) == name)
 }
@@ -275,13 +240,10 @@ fn block_name(id: u16) -> &'static str {
     BLOCKS[id as usize].0
 }
 
-/// Stable 64-bit hash of a column and the scene seed.
 pub fn hash_at(seed: u64, x: i32, z: i32) -> u64 {
     hash(seed, x, z)
 }
 
-/// Deterministic point query matching [`scatter`]'s grid spacing and density, used when
-/// generating trees inside painted tree-preset areas at export time.
 pub fn scatter_hits(seed: u64, x: i32, z: i32, spacing: u8, density: u8) -> bool {
     let density = density.clamp(1, 100) as u64;
     let step = spacing.max(1) as i32;
@@ -312,8 +274,6 @@ fn hash(seed: u64, x: i32, z: i32) -> u64 {
     h ^ (h >> 31)
 }
 
-/// Deterministic per-cell noise for the painted-tree scatter. There is no RNG state, so the same
-/// cell always proposes the same tree: repeated strokes, undo/redo and reloaded scenes agree.
 fn cell_noise(x: i32, z: i32) -> u32 {
     let mut h = (x as u32)
         .wrapping_mul(0x9E37_79B1)
@@ -325,12 +285,6 @@ fn cell_noise(x: i32, z: i32) -> u32 {
     h ^ (h >> 15)
 }
 
-/// Scatter painted-tree candidates over the inclusive rectangle `(x0, z0, x1, z1)`.
-///
-/// One candidate lands in each `spacing` x `spacing` cell, jittered inside the cell so trunks do
-/// not line up. `weight` says how much of the brush covers a point (`0..1`, `None` = outside); a
-/// candidate is accepted with probability `weight * density / 100`. With `spacing = 1` every column
-/// is a candidate, which reproduces an exact raster when `density = 100`.
 pub fn scatter(
     (x0, z0, x1, z1): (i32, i32, i32, i32),
     spacing: u8,

@@ -1,6 +1,3 @@
-//! Minimal NBT: a direct byte writer for chunks and a generic value tree for `level.dat`
-//! patching and verification. No tag object graph on the hot path.
-
 pub const TAG_END: u8 = 0;
 pub const TAG_BYTE: u8 = 1;
 pub const TAG_SHORT: u8 = 2;
@@ -39,22 +36,16 @@ pub fn w_f32(out: &mut Vec<u8>, v: f32) {
 pub fn w_f64(out: &mut Vec<u8>, v: f64) {
     out.extend_from_slice(&v.to_be_bytes());
 }
-/// NBT string: unsigned 16-bit length + modified UTF-8 bytes.
 #[inline]
 pub fn w_str(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(&(s.len() as u16).to_be_bytes());
     out.extend_from_slice(s.as_bytes());
 }
-/// Tag header: type byte + name.
 #[inline]
 pub fn w_tag(out: &mut Vec<u8>, tag: u8, name: &str) {
     out.push(tag);
     w_str(out, name);
 }
-
-// ---------------------------------------------------------------------------
-// Generic value tree (level.dat patching, verification)
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -97,7 +88,6 @@ impl Value {
             .find(|(k, _)| k == key)
             .map(|(_, v)| v)
     }
-    /// Replace `key` if present, otherwise append it.
     pub fn set(&mut self, key: &str, value: Value) {
         if let Some(c) = self.as_compound_mut() {
             if let Some(slot) = c.iter_mut().find(|(k, _)| k == key) {
@@ -287,7 +277,6 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Parse a root compound: returns `(root_name, value)`.
 pub fn read_root(data: &[u8]) -> Result<(String, Value), String> {
     let mut r = Reader { d: data, p: 0 };
     let tag = r.u8()?;
@@ -299,7 +288,6 @@ pub fn read_root(data: &[u8]) -> Result<(String, Value), String> {
     Ok((name, value))
 }
 
-/// Parse a root compound and ignore its name.
 pub fn read_compound(data: &[u8]) -> Result<Value, String> {
     read_root(data).map(|(_, v)| v)
 }
@@ -365,7 +353,6 @@ fn write_payload(out: &mut Vec<u8>, v: &Value) {
     }
 }
 
-/// Serialise a root compound with the given name.
 pub fn write_root(out: &mut Vec<u8>, name: &str, value: &Value) {
     out.push(TAG_COMPOUND);
     w_str(out, name);

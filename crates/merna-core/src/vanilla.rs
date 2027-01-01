@@ -1,59 +1,32 @@
-//! Vanilla Minecraft Java 1.18.2 biome definitions, reproduced 1:1.
-//!
-//! Every entry carries the exact `worldgen/biome/<key>.json` shipped by vanilla 1.18.2
-//! (effects, mood/music, spawners, carvers and all 11 feature steps), plus the fields the
-//! editor needs at a glance: the numeric registry id, display name, climate and effective
-//! grass/foliage/water/sky/fog colours.
-//!
-//! The raw JSON files live in `data/vanilla_1_18_2/biome/` and come from the vanilla 1.18.2
-//! data dump (misode/mcmeta, branch `1.18.2-data`); see `data/vanilla_1_18_2/SOURCE.txt`.
-//! Registry ids, display names and categories follow the vanilla 1.18.2 biome registry.
-//! Colours missing from a biome JSON (grass/foliage) are resolved with the vanilla colormaps
-//! for its temperature and downfall, including the `swamp` and `dark_forest` modifiers.
-
-/// One vanilla 1.18.2 biome.
 #[derive(Debug, Clone, Copy)]
 pub struct VanillaBiome {
-    /// Numeric biome id in the 1.18.2 registry (`0..=60`).
     pub id: u16,
-    /// Resource key without the `minecraft:` namespace (e.g. `plains`).
     pub key: &'static str,
-    /// Display name (e.g. `Plains`).
     pub name: &'static str,
-    /// Vanilla biome category (`plains`, `forest`, `ocean`, ...).
     pub category: &'static str,
     pub temperature: f32,
     pub downfall: f32,
-    /// `rain`, `snow` or `none`.
     pub precipitation: &'static str,
-    /// Effective grass colour (explicit, colormap lookup, or after the grass modifier).
     pub grass: [u8; 3],
-    /// Effective foliage colour.
     pub foliage: [u8; 3],
     pub water: [u8; 3],
     pub water_fog: [u8; 3],
     pub fog: [u8; 3],
     pub sky: [u8; 3],
-    /// `grass_color_modifier` when vanilla uses one (`swamp`, `dark_forest`).
     pub grass_modifier: Option<&'static str>,
-    /// The exact vanilla 1.18.2 worldgen biome JSON.
     pub json: &'static str,
 }
 
 impl VanillaBiome {
-    /// Full resource name, `minecraft:<key>`.
     pub fn resource(&self) -> String {
         format!("minecraft:{}", self.key)
     }
 
-    /// The 1:1 editor style for this biome: vanilla colours, and preview densities/ground
-    /// mix derived from the biome key so the seeded preview reads like the real biome.
     pub fn style(&self) -> crate::meta::BiomeStyle {
         crate::meta::BiomeStyle::for_vanilla(self)
     }
 }
 
-/// Vanilla 1.18.2 biomes ordered by registry id.
 pub const VANILLA_BIOMES: &[VanillaBiome] = &[
     VanillaBiome {
         id: 0,
@@ -1094,12 +1067,10 @@ pub const VANILLA_BIOMES: &[VanillaBiome] = &[
     },
 ];
 
-/// All 61 vanilla 1.18.2 biomes, ordered by registry id.
 pub fn vanilla_biomes() -> &'static [VanillaBiome] {
     VANILLA_BIOMES
 }
 
-/// Look up a vanilla biome by key, with or without the `minecraft:` namespace.
 pub fn vanilla_biome(key: &str) -> Option<&'static VanillaBiome> {
     let bare = key.trim();
     let bare = bare.strip_prefix("minecraft:").unwrap_or(bare);
@@ -1108,7 +1079,6 @@ pub fn vanilla_biome(key: &str) -> Option<&'static VanillaBiome> {
         .find(|b| b.key.eq_ignore_ascii_case(bare))
 }
 
-/// Look up a vanilla biome by its 1.18.2 registry id.
 pub fn vanilla_biome_by_id(id: u16) -> Option<&'static VanillaBiome> {
     VANILLA_BIOMES.iter().find(|b| b.id == id)
 }
@@ -1141,8 +1111,6 @@ mod tests {
             let steps = v["features"]
                 .as_array()
                 .unwrap_or_else(|| panic!("{}", b.key));
-            // Vanilla trims trailing empty steps (Nether: 10, End: up to 10), so a list
-            // never exceeds the 11 steps of 1.18.2.
             assert!(steps.len() <= 11, "{} has too many feature steps", b.key);
             let _ = steps;
             let t = v["temperature"].as_f64().unwrap() as f32;

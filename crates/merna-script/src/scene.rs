@@ -1,39 +1,24 @@
-//! An in-memory scene: the four map rasters, the optional tree layer and `meta.json`.
-//!
-//! A script works on the whole scene at once, so the rasters are held in memory instead of being
-//! streamed. That is fine for the sizes a script is meant for (a few thousand blocks a side) and
-//! the limit is enforced, so a runaway script cannot exhaust memory.
-
 use merna_core::meta::{BiomeDef, SceneMeta};
 use merna_core::palette::{Palette, DEFAULT_MATERIAL_NAMES};
 use merna_core::png::{write_gray_png, write_rgba_png, RowReader};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Refuse scenes wider or taller than this many blocks (each layer is one byte per block).
 pub const MAX_SIDE: u32 = 8192;
 
-/// The five maps of a scene plus everything `meta.json` carries.
 #[derive(Debug, Clone)]
 pub struct Scene {
     pub meta: SceneMeta,
     pub palette: Palette,
-    /// `height.png`: `world_y + meta.hoff`.
     pub height: Vec<u8>,
-    /// `water.png`: `water_level + meta.hoff`, or 0 for a dry column.
     pub water: Vec<u8>,
-    /// `materials.png`: index into the material table.
     pub materials: Vec<u8>,
-    /// `biomes.png`: index into `meta.biomes`.
     pub biomes: Vec<u8>,
-    /// `trees.png`: 0 = none, 1..=4 built-in kinds, `5 + i` = the `i`-th schematic.
     pub trees: Vec<u8>,
-    /// Directory the scene was loaded from or last saved to.
     pub dir: Option<PathBuf>,
 }
 
 impl Scene {
-    /// A flat scene: `base` world height everywhere, grass, no water, plains.
     pub fn new(
         id: &str,
         title: &str,
@@ -97,7 +82,6 @@ impl Scene {
         })
     }
 
-    /// Load a scene folder (the same layout `merna build` and the GUI write).
     pub fn load(dir: &Path) -> Result<Scene, String> {
         let meta_path = ["meta.json", "meta.js"]
             .iter()
@@ -162,7 +146,6 @@ impl Scene {
         })
     }
 
-    /// Write the maps and `meta.json` into `dir` (created if needed).
     pub fn save(&mut self, dir: &Path) -> Result<(), String> {
         fs::create_dir_all(dir)
             .map_err(|e| format!("scene: cannot create {}: {e}", dir.display()))?;
@@ -205,9 +188,6 @@ impl Scene {
         Ok(())
     }
 
-    /// Keep the scene self-contained for custom block textures: a texture with no usable PNG
-    /// gets a solid 16x16 PNG from its colour, and a PNG stored elsewhere is copied into
-    /// `textures/`. Both end up referenced relative to the scene folder.
     fn write_textures(&mut self, dir: &Path) -> Result<(), String> {
         if self.meta.textures.is_empty() {
             return Ok(());
@@ -257,14 +237,11 @@ impl Scene {
         x >= 0 && z >= 0 && x < self.meta.width as i32 && z < self.meta.height as i32
     }
 
-    /// The world height at a column (`height.png` minus `hoff`).
     #[inline]
     pub fn world_height(&self, x: i32, z: i32) -> i32 {
         self.height[self.index(x, z)] as i32 - self.meta.hoff
     }
 
-    /// Resolve a material by name: a material name (`SAND`, `grass`) or a top block
-    /// (`minecraft:sand`). Returns the `materials.png` index.
     pub fn material_index(&self, name: &str) -> Result<u8, String> {
         let want = norm(name);
         if want.is_empty() {
@@ -284,7 +261,6 @@ impl Scene {
         ))
     }
 
-    /// Every material name the palette offers, in `materials.png` index order.
     pub fn material_names(&self) -> String {
         let mut names = Vec::new();
         for i in 0..=u8::MAX {
@@ -296,7 +272,6 @@ impl Scene {
         names.join(", ")
     }
 
-    /// Resolve a biome by key/name, or by index when the argument is a number.
     pub fn biome_index(&self, name: &str) -> Result<u8, String> {
         if let Ok(i) = name.parse::<u8>() {
             return Ok(i.min(self.meta.biomes.len().saturating_sub(1) as u8));
@@ -318,7 +293,6 @@ impl Scene {
     }
 }
 
-/// Lowercase, strip a namespace, and treat spaces, dashes and underscores alike.
 pub fn norm(s: &str) -> String {
     s.trim()
         .trim_start_matches("minecraft:")
@@ -326,7 +300,6 @@ pub fn norm(s: &str) -> String {
         .replace([' ', '-'], "_")
 }
 
-/// Where an existing texture file lives: absolute paths as-is, else relative to the scene dir.
 fn texture_source(dir: &Path, file: &str) -> Option<PathBuf> {
     let file = file.trim();
     if file.is_empty() {
@@ -340,7 +313,6 @@ fn texture_source(dir: &Path, file: &str) -> Option<PathBuf> {
     })
 }
 
-/// File stem for a texture name: lowercase ASCII letters, digits, underscores and dashes only.
 fn texture_slug(name: &str) -> String {
     let mut out = String::new();
     for ch in name.trim().to_ascii_lowercase().chars() {
@@ -358,7 +330,6 @@ fn texture_slug(name: &str) -> String {
     }
 }
 
-/// Block names differ by an optional `_block` suffix (`sand` / `sand_block`, `snow` / `snow_block`).
 fn same_block(block: &str, want: &str) -> bool {
     let strip = |s: &str| norm(s).trim_end_matches("_block").to_string();
     strip(block) == strip(want)

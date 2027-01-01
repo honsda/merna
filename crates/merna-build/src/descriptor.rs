@@ -1,18 +1,8 @@
-//! The versioned scene descriptor (`scene.toml`).
-//!
-//! One file describes the *input* of a build: its CRS and bounds, the block
-//! size and vertical datum, every raster layer and which of the four maps it
-//! feeds, the vector layers and their semantics, and the ordered rule stack.
-//! Adding a dataset is editing this file, not writing another script.
-
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// Descriptor version understood by this crate. Unknown versions are rejected so
-/// that an old binary never silently misreads a newer file.
 pub const DESCRIPTOR_VERSION: u32 = 1;
 
-/// The ten materials the exporter's compiled block profile understands.
 pub const DEFAULT_MATERIALS: [&str; 10] = [
     "GRASS",
     "PODZOL",
@@ -26,8 +16,6 @@ pub const DEFAULT_MATERIALS: [&str; 10] = [
     "RED_SAND",
 ];
 
-/// Default biome table: key, Minecraft id, display label. The PNG stores the
-/// *index* in this list, exactly like WorldPainter's biome layer.
 pub const DEFAULT_BIOMES: [(&str, u16, &str); 11] = [
     ("ocean", 0, "Ocean"),
     ("deep_ocean", 24, "Deep ocean"),
@@ -127,7 +115,6 @@ fn default_width_m() -> f64 {
     60.0
 }
 
-/// Normalise a material name for comparison (`red-sand` == `RED_SAND`).
 fn norm_name(s: &str) -> String {
     s.trim()
         .replace('-', "_")
@@ -140,78 +127,47 @@ pub struct SceneDesc {
     pub id: String,
     #[serde(default)]
     pub title: String,
-    /// CRS of `bounds` and of the output grid, e.g. `EPSG:3857`.
     #[serde(default = "default_crs")]
     pub crs: String,
-    /// `[xmin, ymin, xmax, ymax]` in `crs`. The grid has
-    /// `width = ceil((xmax-xmin)/block_m)` columns.
     pub bounds: [f64; 4],
-    /// Metres per block, horizontal.
     #[serde(default = "default_block_m")]
     pub block_m: f64,
-    /// Metres per block, vertical.
     #[serde(default = "default_vert_m")]
     pub vert_m: f64,
-    /// Real-world elevation (m) that maps to world Y `datum_y`.
     #[serde(default)]
     pub datum_m: f64,
     #[serde(default = "default_datum_y")]
     pub datum_y: i32,
-    /// Sea level in metres. Cells encoded below it become ocean.
     #[serde(default = "default_sea_m")]
     pub sea_m: f64,
-    /// Offset added to encoded heights (`world_y = png - hoff`). `None` scans
-    /// the height layer first and derives `max(16, 2 - hmin)`.
     #[serde(default)]
     pub hoff: Option<i32>,
     #[serde(default)]
     pub blanket_biome: Option<String>,
     #[serde(default)]
     pub blanket_material: Option<String>,
-    /// Rows per build band. Memory is `O(width * tile_rows)` per temporary
-    /// grid, independent of the map height.
     #[serde(default = "default_tile_rows")]
     pub tile_rows: u32,
-    /// Extra rows materialised above and below a band for neighbourhood
-    /// operations (shelf distance, cleanup, banks). The builder raises it when
-    /// `bank_ramp` needs more rows.
     #[serde(default)]
     pub halo: Option<u32>,
-    /// Width in cells of the graded transition from the river bank shelf up to
-    /// the surrounding terrain (default 12). Cuts steep valley sides into a
-    /// ramp instead of a vertical wall; `0` disables the ramp.
     #[serde(default = "default_bank_ramp")]
     pub bank_ramp: u32,
-    /// Base gradient of the bank ramp in blocks per cell (default 1.0). Ground
-    /// close to the water is graded at this slope; steeper valley sides are
-    /// spread smoothly over the full `bank_ramp` width.
     #[serde(default = "default_bank_slope")]
     pub bank_slope: f64,
-    /// Optional explicit map size, overriding `bounds / block_m` (rare).
     #[serde(default)]
     pub size: Option<[u32; 2]>,
-    /// Where relative `source` paths resolve from. Defaults to the directory
-    /// containing the descriptor.
     #[serde(default)]
     pub root: Option<PathBuf>,
-    /// Spawn point `[x, z]` in map cells (column, row; row 0 = north edge). The
-    /// exporter picks the surface height there and records it in `meta.json`.
     #[serde(default)]
     pub spawn: Option<[i32; 2]>,
-    /// Terrain noise field used by `noise` in rules.
     #[serde(default)]
     pub noise: NoiseDesc,
 }
 
-/// Selects the 0..1 terrain noise written into rule cells.
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct NoiseDesc {
-    /// `value` = two-octave lattice value noise; anything else = merna's
-    /// Perlin field (the default).
     #[serde(default)]
     pub style: String,
-    /// Seed. `value` defaults to `sum(id bytes) * 7919 % 100000`; Perlin
-    /// defaults to a hash of the id.
     #[serde(default)]
     pub seed: Option<i64>,
 }
@@ -233,21 +189,16 @@ pub enum MapKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Resample {
-    /// Nearest neighbour (categorical rasters).
     #[default]
     Nearest,
-    /// Bilinear (continuous rasters).
     Bilinear,
-    /// Area average when downsampling, nearest when upsampling.
     Average,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum NodataPolicy {
-    /// `nearest`, `sea`, `skip`, `zero`, `mask:<layer>`.
     Named(String),
-    /// A constant fill value.
     Fixed(f64),
 }
 
@@ -258,7 +209,6 @@ impl Default for NodataPolicy {
 }
 
 impl NodataPolicy {
-    /// Normalise the legacy string form into a small enum at build time.
     pub fn parsed(&self) -> Result<ParsedNodata, String> {
         match self {
             NodataPolicy::Fixed(v) => Ok(ParsedNodata::Fixed(*v)),
@@ -301,7 +251,6 @@ pub enum ParsedNodata {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct LayerDesc {
-    /// Identifier used by rules (e.g. `dem`, `nlcd`).
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default = "default_map")]
@@ -311,29 +260,22 @@ pub struct LayerDesc {
     pub band: u32,
     #[serde(default)]
     pub resample: Resample,
-    /// `value * scale + offset` (metres for height, palette value otherwise).
     #[serde(default = "default_scale")]
     pub scale: f64,
     #[serde(default)]
     pub offset: f64,
     #[serde(default)]
     pub nodata: NodataPolicy,
-    /// Value -> name table for categorical maps (`materials`, `biomes`, `mask`).
     #[serde(default)]
     pub table: Vec<TableEntry>,
-    /// Fallback name when no table entry matches.
     #[serde(default)]
     pub default: Option<String>,
-    /// Clamp the (scaled) value before mapping/encoding.
     #[serde(default)]
     pub min: Option<f64>,
     #[serde(default)]
     pub max: Option<f64>,
-    /// Read from overviews when present (default true).
     #[serde(default = "default_true")]
     pub use_overviews: bool,
-    /// Per-layer "output is water" flag: maps a categorical value to a WSE?
-    /// Unused for now; reserved so descriptors stay forward compatible.
     #[serde(default)]
     pub water_value: Option<f64>,
 }
@@ -347,13 +289,9 @@ pub struct TableEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum VectorKind {
-    /// A line with discharge: hydraulic width/depth, carved channel.
     Channel,
-    /// A polygon with a flat water surface (lake, reservoir, wide river).
     Pool,
-    /// A polygon/line that only sets a mask variable for rules.
     Mask,
-    /// A polygon that clips other layers (kept as a mask and `clip` flag).
     Boundary,
 }
 
@@ -361,26 +299,20 @@ pub enum VectorKind {
 pub struct VectorDesc {
     #[serde(default)]
     pub name: Option<String>,
-    /// `path.gpkg:table`, `path.geojson`, or `path.shp`.
     pub source: String,
     #[serde(default)]
     pub crs: Option<String>,
-    /// SQL-like attribute filter, e.g. `StreamOrde >= 4 AND FCode NOT IN (46003, 46007)`.
     #[serde(default)]
     pub filter: Option<String>,
     pub kind: VectorKind,
-    /// Discharge field (m³/s after `q_scale`; default QBMA, CFS).
     #[serde(default)]
     pub q_field: Option<String>,
     #[serde(default)]
     pub q_scale: Option<f64>,
-    /// Elevation field for pools (metres).
     #[serde(default)]
     pub elev_field: Option<String>,
-    /// Mask variable name (defaults to the layer name).
     #[serde(default)]
     pub mask: Option<String>,
-    /// `hydraulic` (default) or a fixed width in metres.
     #[serde(default)]
     pub width_m: Option<f64>,
     #[serde(default = "default_bank_coeff")]
@@ -395,46 +327,26 @@ pub struct VectorDesc {
     pub max_width_m: Option<f64>,
     #[serde(default)]
     pub max_depth_m: Option<f64>,
-    /// Snap the width to whole blocks: `round(width_m / block_m)`, floored at
-    /// two blocks. At coarse blocks a 27 m creek and a 200 m river would
-    /// otherwise both be only one block; rounding keeps a main stem visibly
-    /// wider than a creek. Every channel is at least two blocks wide.
     #[serde(default)]
     pub round_width: bool,
-    /// Extra minimum width in blocks, applied after `round_width`. The two-block
-    /// river floor applies regardless.
     #[serde(default)]
     pub min_width_blocks: Option<f64>,
-    /// Discharge at or below which a channel (`q_field` present) is a small
-    /// stream (m³/s, default 30). A stream is carved as a dry bed one block
-    /// below the water surface, with a single water source block at the
-    /// upstream head of each branch so the game's flowing water fills it.
-    /// Set to `0` to keep every channel filled with water.
     #[serde(default = "default_stream_q_max")]
     pub stream_q_max: f64,
-    /// Attribute expression marking a channel as a small stream, for datasets
-    /// without discharge (e.g. OpenStreetMap `waterway IN ('stream', 'brook')`).
     #[serde(default)]
     pub stream_filter: Option<String>,
-    /// Numeric field holding the channel width in metres (e.g. OSM `width`);
-    /// overrides the hydraulic/fixed width when present and positive.
     #[serde(default)]
     pub width_field: Option<String>,
-    /// Rasterise every touched cell (`all_touched`), default false.
     #[serde(default)]
     pub all_touched: bool,
-    /// Higher priority wins when features overlap (default 0).
     #[serde(default)]
     pub priority: i32,
-    /// Water level override: `terrain` (default) or `sea`.
     #[serde(default)]
     pub water: Option<String>,
-    /// Optional material/biome override applied to the feature footprint.
     #[serde(default)]
     pub material: Option<String>,
     #[serde(default)]
     pub biome: Option<String>,
-    /// Buffer in metres around the feature for the mask.
     #[serde(default)]
     pub buffer_m: Option<f64>,
 }
@@ -446,10 +358,8 @@ pub struct RuleDesc {
     pub material: Option<String>,
     #[serde(default)]
     pub biome: Option<String>,
-    /// Force `water` / `no water` for matching cells (rarely useful).
     #[serde(default)]
     pub water: Option<bool>,
-    /// Keep evaluating later rules instead of stopping at the first match.
     #[serde(default)]
     pub r#continue: bool,
 }
@@ -457,12 +367,9 @@ pub struct RuleDesc {
 #[derive(Debug, Clone, Deserialize)]
 pub struct PaletteEntry {
     pub name: String,
-    /// Block id for the top layer, e.g. `minecraft:moss_block`.
     pub top: String,
     #[serde(default)]
     pub sub: Option<String>,
-    /// Depth-noise profile: `grass`, `stone`, `sand`, `snow`, `gravel`, `mud`,
-    /// `mesa`, `terracotta`, or `bare` (default).
     #[serde(default)]
     pub profile: Option<String>,
 }
@@ -509,10 +416,6 @@ impl SceneFile {
         }
     }
 
-    /// Material names in `materials.png` index order: the ten built-ins followed
-    /// by every `[[palette]]` entry that does not rename a built-in. This is the
-    /// same order `merna_core::Palette::from_meta` resolves, so the PNG indices
-    /// and the exporter's block table always agree.
     pub fn material_names(&self) -> Vec<String> {
         let mut names: Vec<String> = DEFAULT_MATERIALS.iter().map(|s| s.to_string()).collect();
         for p in &self.palette {
@@ -528,7 +431,6 @@ impl SceneFile {
         names
     }
 
-    /// Material name -> palette index (`materials.png` value).
     pub fn material_index(&self, name: &str) -> Option<u8> {
         let want = norm_name(name);
         self.material_names()
@@ -537,7 +439,6 @@ impl SceneFile {
             .map(|i| i as u8)
     }
 
-    /// Material index -> name.
     pub fn material_name(&self, index: u8) -> Option<String> {
         self.material_names().get(index as usize).cloned()
     }
@@ -565,7 +466,6 @@ impl SceneFile {
             .map(|i| i as u8)
     }
 
-    /// Validate the descriptor before any heavy I/O.
     pub fn validate(&self) -> Result<(), String> {
         let s = &self.scene;
         if s.id.trim().is_empty() {
@@ -670,7 +570,6 @@ impl SceneFile {
         Ok(())
     }
 
-    /// Grid size in blocks: `(width, height)`.
     pub fn grid_size(&self) -> (u32, u32) {
         if let Some([w, h]) = self.scene.size {
             return (w, h);
@@ -682,7 +581,6 @@ impl SceneFile {
         )
     }
 
-    /// Map pixel `(col, row)` to scene coordinates (pixel centres).
     pub fn pixel_centre(&self, col: u32, row: u32) -> (f64, f64) {
         let s = &self.scene;
         (
@@ -691,19 +589,16 @@ impl SceneFile {
         )
     }
 
-    /// Real elevation (m) -> encoded grid Y (before the `hoff` shift).
     pub fn encode_y(&self, elev_m: f64) -> f64 {
         let s = &self.scene;
         (elev_m - s.datum_m) / s.vert_m + s.datum_y as f64
     }
 
-    /// Encoded grid Y -> real elevation (m).
     pub fn decode_y(&self, y: f64) -> f64 {
         let s = &self.scene;
         (y - s.datum_y as f64) * s.vert_m + s.datum_m
     }
 
-    /// Encoded Y of sea level.
     pub fn sea_y(&self) -> f64 {
         self.encode_y(self.scene.sea_m)
     }

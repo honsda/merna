@@ -1,60 +1,33 @@
-//! Schematic models (`.schem`, `.nbt`, `.schematic`) used as custom trees and structures.
-//!
-//! The editor and the exporter share this loader: a schematic becomes a [`Blueprint`] — a dense
-//! list of non-air blocks with palette entries already parsed into [`BlockDef`]s. Nothing here
-//! knows about world placement; [`place`] turns a blueprint into world-space block positions.
-//!
-//! Supported on disk:
-//! * Sponge `.schem` v2 and v3 (the format WorldEdit/WorldPainter write);
-//! * Minecraft structure files (`.nbt` from a structure block);
-//! * MCEdit `.schematic` (legacy numeric block ids, mapped to the modern blocks we know);
-//! * Litematica `.litematic` (regions of palette + bit-packed long arrays).
-
 use crate::nbt::{self, Value};
 use crate::palette::parse_block;
 use crate::palette::BlockDef;
 
-/// Largest allowed side of a schematic (blocks). Bigger models are almost certainly a mistake.
 pub const MAX_SIDE: i32 = 256;
-/// Upper bound on decoded blocks, to keep a stray/oversized file from exhausting memory.
 pub const MAX_BLOCKS: usize = 2_000_000;
-/// Looser caps for the standalone 3D model viewer: a build can be inspected even when it is far
-/// too big to stamp into a scene (a 400-block cathedral, a whole castle).
 pub const VIEW_MAX_SIDE: i32 = 1024;
-/// Upper bound on blocks decoded for viewing (~200 MB of [`SchemBlock`]s).
 pub const VIEW_MAX_BLOCKS: usize = 24_000_000;
 
-// The active size caps. Placement keeps them strict; [`parse_model`] widens them for one call on
-// the current thread, so the same decoders serve both without threading a parameter everywhere.
 thread_local! {
     static SIZE_LIMITS: std::cell::Cell<(i32, usize)> =
         const { std::cell::Cell::new((MAX_SIDE, MAX_BLOCKS)) };
 }
 
-/// One non-air block, in schematic-local coordinates (`0..size`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SchemBlock {
     pub x: i16,
     pub y: i16,
     pub z: i16,
-    /// Index into [`Blueprint::palette`].
     pub block: u16,
 }
 
-/// A parsed schematic, ready to be stamped into a world.
 #[derive(Clone, Debug, Default)]
 pub struct Blueprint {
-    /// Display name (file stem by default).
     pub name: String,
-    /// `[width, height, length]` in blocks.
     pub size: [i32; 3],
-    /// Distinct block states used by the model.
     pub palette: Vec<BlockDef>,
-    /// Every non-air block.
     pub blocks: Vec<SchemBlock>,
 }
 
-/// Load a schematic from disk, decompressing gzip when present.
 pub fn load(path: &std::path::Path) -> Result<Blueprint, String> {
     let raw = std::fs::read(path)
         .map_err(|e| format!("schematic: cannot read {}: {e}", path.display()))?;
@@ -65,8 +38,6 @@ pub fn load(path: &std::path::Path) -> Result<Blueprint, String> {
     parse(&raw, &name)
 }
 
-/// Load a model for the 3D viewer: same formats, but large builds that are too big to stamp are
-/// accepted (see [`VIEW_MAX_SIDE`] / [`VIEW_MAX_BLOCKS`]).
 pub fn load_model(path: &std::path::Path) -> Result<Blueprint, String> {
     let raw = std::fs::read(path)
         .map_err(|e| format!("schematic: cannot read {}: {e}", path.display()))?;
@@ -77,7 +48,6 @@ pub fn load_model(path: &std::path::Path) -> Result<Blueprint, String> {
     parse_model(&raw, &name)
 }
 
-/// Parse a model with the viewer's looser size caps.
 pub fn parse_model(data: &[u8], name: &str) -> Result<Blueprint, String> {
     let prev = SIZE_LIMITS.with(|c| c.replace((VIEW_MAX_SIDE, VIEW_MAX_BLOCKS)));
     let out = parse(data, name);
@@ -85,7 +55,6 @@ pub fn parse_model(data: &[u8], name: &str) -> Result<Blueprint, String> {
     out
 }
 
-/// Parse an in-memory schematic (gzip or plain NBT).
 pub fn parse(data: &[u8], name: &str) -> Result<Blueprint, String> {
     let plain;
     let data = if data.starts_with(&[0x1f, 0x8b]) {
@@ -245,7 +214,6 @@ fn palette_from_list(palette: &[Value]) -> Result<Vec<Option<BlockDef>>, String>
     }
     Ok(out)
 }
-
 /// A 3-vector as Litematica stores it: an int array, a list, or a compound with x/y/z or X/Y/Z.
 fn vec3i(v: &Value) -> Option<[i32; 3]> {
     if let Some(a) = v.as_int_array() {
@@ -265,7 +233,6 @@ fn vec3i(v: &Value) -> Option<[i32; 3]> {
         get("z").or_else(|| get("Z"))?,
     ])
 }
-
 /// Decode a Litematica schematic: each region has a `BlockStatePalette` and a `BlockStates` long
 /// array with palette indices packed continuously (values cross long boundaries). Regions are
 /// merged into one blueprint in the bounding box of all of them.
@@ -382,7 +349,6 @@ fn decode_litematic(regions: &[(String, Value)], name: &str) -> Result<Blueprint
         blocks,
     })
 }
-
 /// Read palette index `index` from a Litematica bit array: little-endian, packed contiguously
 /// with values allowed to straddle a long boundary.
 fn packed_at(longs: &[i64], bits: u32, index: usize) -> u32 {
@@ -591,7 +557,6 @@ fn decode_legacy(
         blocks,
     })
 }
-
 /// A small legacy-id map, enough for the decorative builds people actually use as objects.
 fn legacy_block(id: u16) -> Option<&'static str> {
     Some(match id {
@@ -662,7 +627,6 @@ fn write_varint(out: &mut Vec<u8>, mut value: u32) {
         out.push(byte | 0x80);
     }
 }
-
 /// Write `bp` as a Sponge `.schem` v3 file (gzip-compressed NBT).
 ///
 /// Normalising every imported model to this format keeps scene folders portable: a scene only
@@ -731,7 +695,6 @@ pub fn write_sponge(path: &std::path::Path, bp: &Blueprint) -> Result<(), String
     }
     std::fs::write(path, gz).map_err(|e| format!("schematic: cannot write {}: {e}", path.display()))
 }
-
 /// Stamp `bp` into world space with its bottom-centre at `(x, base_y, z)`.
 ///
 /// `f` receives absolute block coordinates. The Y coordinate uses the chest-style convention:
@@ -788,7 +751,6 @@ mod tests {
         assert_eq!(legacy_block(0), None);
         assert_eq!(legacy_block(999), None);
     }
-
     /// A 2x2x2 Sponge v3 schematic with air in one corner.
     #[test]
     fn parses_sponge_v3_and_places_bottom_centred() {
@@ -929,7 +891,6 @@ mod tests {
         nbt::w_i64(out, word);
         out.push(nbt::TAG_END);
     }
-
     /// Pack `values` as a Litematica bit array (little-endian, straddling long boundaries).
     fn pack(values: &[u32], bits: u32) -> Vec<i64> {
         let mut longs = vec![0u64; (values.len() * bits as usize).div_ceil(64)];
@@ -953,7 +914,6 @@ mod tests {
             assert_eq!(packed_at(&longs, 5, i), v, "index {i}");
         }
     }
-
     /// A 2x2x2 Litematica region, 2 bits per index, x fastest then z then y.
     #[test]
     fn parses_litematic_and_places_bottom_centred() {

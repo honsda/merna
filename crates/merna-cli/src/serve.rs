@@ -1,8 +1,3 @@
-//! Tiny threaded HTTP/1.1 API for merna (`merna serve`).
-//!
-//! Endpoints: `GET /health`, `POST /export` (JSON `ExportOptions` body -> job id),
-//! `GET /status[?id=N]`, `POST /cancel?id=N`.
-
 use merna_core::{export, ExportOptions, ExportReport, Progress, VERSION};
 use serde_json::{json, Value as Json};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -35,7 +30,6 @@ fn job_json(j: &Job) -> Json {
     })
 }
 
-/// Run the HTTP API server on `addr` until the process is stopped.
 pub fn serve(addr: &str) -> Result<(), String> {
     let listener = TcpListener::bind(addr).map_err(|e| format!("cannot bind {addr}: {e}"))?;
     let local = listener
@@ -115,7 +109,13 @@ fn handle_conn(mut stream: TcpStream, jobs: Jobs, next_id: Arc<Mutex<u64>>) -> R
         ("POST", "/export") => {
             let opts: ExportOptions = match serde_json::from_slice(&body) {
                 Ok(o) => o,
-                Err(e) => return respond(&mut stream, 400, &json!({"error": format!("invalid JSON options: {e}")})),
+                Err(e) => {
+                    return respond(
+                        &mut stream,
+                        400,
+                        &json!({"error": format!("invalid JSON options: {e}")}),
+                    )
+                }
             };
             if !opts.maps.is_dir() {
                 return respond(
@@ -165,7 +165,11 @@ fn handle_conn(mut stream: TcpStream, jobs: Jobs, next_id: Arc<Mutex<u64>>) -> R
                             }
                             Err(e) => {
                                 let msg = e.to_string();
-                                j.state = if msg == "cancelled" { "cancelled".into() } else { "error".into() };
+                                j.state = if msg == "cancelled" {
+                                    "cancelled".into()
+                                } else {
+                                    "error".into()
+                                };
                                 j.error = Some(msg);
                             }
                         }
@@ -202,7 +206,11 @@ fn handle_conn(mut stream: TcpStream, jobs: Jobs, next_id: Arc<Mutex<u64>>) -> R
             match list.iter_mut().find(|j| j.id == id) {
                 Some(j) => {
                     j.cancel.cancel();
-                    respond(&mut stream, 200, &json!({"id": id, "state": j.state, "cancel_requested": true}))
+                    respond(
+                        &mut stream,
+                        200,
+                        &json!({"id": id, "state": j.state, "cancel_requested": true}),
+                    )
                 }
                 None => respond(&mut stream, 404, &json!({"error": format!("no job {id}")})),
             }
@@ -236,8 +244,12 @@ fn respond(stream: &mut TcpStream, status: u16, body: &Json) -> Result<(), Strin
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
         text.len()
     );
-    stream.write_all(head.as_bytes()).map_err(|e| e.to_string())?;
-    stream.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+    stream
+        .write_all(head.as_bytes())
+        .map_err(|e| e.to_string())?;
+    stream
+        .write_all(text.as_bytes())
+        .map_err(|e| e.to_string())?;
     stream.flush().map_err(|e| e.to_string())?;
     Ok(())
 }

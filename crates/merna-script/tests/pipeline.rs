@@ -376,11 +376,6 @@ fn texture_file_is_copied_into_the_scene() {
 
 #[test]
 fn relative_script_path_resolves_outputs_once_against_the_script_folder() {
-    // `merna script run examples/coast.rhai` passes a relative script path. Paths inside the
-    // script resolve against the script folder when the pipeline is built, and must not be joined
-    // with that folder a second time when the pipeline is executed (`run_file`, then `run(base)`).
-    // Keep the scratch folder on the same drive as the workspace: the test needs a relative path
-    // from the current directory, and Windows CI checks out on D: while the temp dir is on C:.
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("relative-path");
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
@@ -423,7 +418,6 @@ fn relative_script_path_resolves_outputs_once_against_the_script_folder() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// Path of `to` as seen from `from` (both absolute, same drive or root).
 fn relative(from: &std::path::Path, to: &std::path::Path) -> PathBuf {
     use std::path::Component;
     let f: Vec<Component> = from.components().collect();

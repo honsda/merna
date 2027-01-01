@@ -1,8 +1,3 @@
-//! Verification: read back an exported world and check it
-//!
-//! 1. against the input maps (every block column, every heightmap, every biome cell), and
-//! 2. optionally against a WorldPainter-exported reference world (terrain top, water top, biomes).
-
 use crate::chunk::{block_at, DATA_VERSION};
 use crate::level::gzip_decompress;
 use crate::meta::{CaveSettings, SceneMeta};
@@ -23,10 +18,8 @@ use std::path::{Path, PathBuf};
 pub struct VerifyOptions {
     pub maps: PathBuf,
     pub world: PathBuf,
-    /// Optional WorldPainter reference world directory (containing `region/r.x.z.mca`).
     #[serde(default)]
     pub reference: Option<PathBuf>,
-    /// World seed used for cave carving; defaults to the same rule as the exporter.
     #[serde(default)]
     pub seed: Option<i64>,
 }
@@ -38,14 +31,8 @@ pub struct ReferenceReport {
     pub columns_compared: u64,
     pub top_height_mismatches: u64,
     pub top_block_mismatches: u64,
-    /// Mesa columns skipped because WorldPainter's mesa strata seed is random per world import
-    /// (`new Random().nextLong()` in `ImportHeightMapOp`) and is not stored in the exported
-    /// world, so the reference's strata table and layer-depth noise cannot be reproduced. Both
-    /// blocks are valid mesa strata materials.
     pub mesa_strata_skipped: u64,
     pub water_top_mismatches: u64,
-    /// Columns where WorldPainter's surface objects (chests, plants, ...) sit on the top water
-    /// block, so the reference has no water there; these are not counted as mismatches.
     pub water_top_decorated_skipped: u64,
     pub biome_cells_compared: u64,
     pub biome_cell_mismatches: u64,
@@ -71,10 +58,6 @@ pub struct VerifyReport {
     pub ok: bool,
     pub elapsed_ms: f64,
 }
-
-// ---------------------------------------------------------------------------
-// Reading chunks back
-// ---------------------------------------------------------------------------
 
 fn zlib_decompress(d: &mut Decompressor, data: &[u8]) -> Result<Vec<u8>, String> {
     let mut cap = 64 * 1024usize;
@@ -241,9 +224,6 @@ impl ChunkView {
         }
     }
 
-    /// Biome name at a block position, or `None` if the chunk has no section (or no biome
-    /// palette) there. WorldPainter only writes the sections that contain terrain, so an
-    /// absent section in a reference world is not a biome mismatch.
     #[inline]
     pub fn biome_opt(&self, x: i32, y: i32, z: i32) -> Option<&str> {
         let si = (y.div_euclid(16) - MIN_SECTION) as usize;
@@ -273,7 +253,6 @@ impl ChunkView {
     }
 }
 
-/// List the `region/r.x.z.mca` files of a world, sorted by `(rx, rz)`.
 fn list_regions(world: &Path) -> Result<Vec<(i32, i32, PathBuf)>, String> {
     let region_dir = world.join("region");
     let rd = fs::read_dir(&region_dir)
@@ -302,7 +281,6 @@ fn list_regions(world: &Path) -> Result<Vec<(i32, i32, PathBuf)>, String> {
     Ok(files)
 }
 
-/// Decompress and parse every chunk of one region file into `(chunk_x, chunk_z) -> ChunkView`.
 fn parse_region(
     path: &Path,
     rx: i32,
@@ -328,9 +306,6 @@ fn parse_region(
     Ok(chunks)
 }
 
-/// Load a whole world into memory (used for the optional WorldPainter reference world, which is
-/// small). The world under test is checked with [`check_world`], which never holds more than one
-/// region's chunks per worker.
 fn load_world_chunks(world: &Path) -> Result<BTreeMap<(i32, i32), ChunkView>, String> {
     let files = list_regions(world)?;
     // Regions are independent: decompress and parse them in parallel, then merge in region order.
@@ -344,10 +319,6 @@ fn load_world_chunks(world: &Path) -> Result<BTreeMap<(i32, i32), ChunkView>, St
     }
     Ok(out)
 }
-
-// ---------------------------------------------------------------------------
-// Verification
-// ---------------------------------------------------------------------------
 
 struct MapData {
     width: usize,
@@ -388,8 +359,6 @@ fn load_maps(maps: &Path) -> Result<MapData, String> {
     })
 }
 
-/// WorldPainter terrain blocks (used to find the terrain top in the reference world; plants, snow
-/// layers, lava, chests etc. above/below the terrain are ignored).
 fn is_wp_terrain(name: &str) -> bool {
     let n = name.strip_prefix("minecraft:").unwrap_or(name);
     matches!(
@@ -422,7 +391,6 @@ fn is_wp_terrain(name: &str) -> bool {
         || n.ends_with("_ore")
 }
 
-/// The eight blocks WorldPainter's `Terrain.MESA` strata table is built from.
 fn is_mesa_strata_block(name: &str) -> bool {
     let n = name.strip_prefix("minecraft:").unwrap_or(name);
     matches!(
@@ -492,7 +460,6 @@ struct ChunkCheck {
     samples: Vec<String>,
 }
 
-/// Check one chunk against the maps: metadata, biome cells, heightmaps and every block column.
 #[allow(clippy::too_many_arguments)]
 fn check_chunk(
     cx: i32,
@@ -622,13 +589,8 @@ fn check_chunk(
                 let got = cv.block(x as i32, y, z as i32);
                 blocks_checked += 1;
                 let want_name = pal.name(want);
-                // Decorations (trees, schematic trees, structures, patches) sit above the terrain,
-                // so `air` there may hold any block state. Models with a negative offset and
-                // submerged patches also write into the sunk band at/below the surface.
                 let sunk_band =
                     sunk_deco && y <= h.max(w) && y >= h.max(w) - (crate::tree::SUB_DY as i32 - 1);
-                // Carved caves and their moss/dripstone/sculk surfaces are deterministic but
-                // depend on neighbouring blocks, so any cave block is accepted in the cave range.
                 let cave_band = caves.active()
                     && y <= h - 2
                     && y >= caves.min_y.max(MIN_Y + 1)
@@ -673,7 +635,6 @@ fn check_chunk(
     }
 }
 
-/// Per-region totals of the streaming world-vs-maps check.
 #[derive(Default)]
 struct RegionCheck {
     world_chunks: usize,
@@ -687,10 +648,6 @@ struct RegionCheck {
     samples: Vec<String>,
 }
 
-/// Read the world region by region (one region per worker, in parallel) and check each chunk
-/// against the maps as soon as it is parsed. A parsed chunk is dropped before the next one is
-/// decompressed, so peak memory is the maps plus one region file per worker instead of the whole
-/// decompressed world.
 #[allow(clippy::too_many_arguments)]
 fn check_world(
     world: &Path,
@@ -762,15 +719,12 @@ fn check_world(
         .collect()
 }
 
-/// Verify `opts.world` against `opts.maps` and optionally against `opts.reference`.
 pub fn verify(opts: &VerifyOptions) -> Result<VerifyReport, MernaError> {
     let t0 = std::time::Instant::now();
     let meta = SceneMeta::load(&opts.maps)?;
     let biomes = BiomeTable::from_meta(&meta);
     let pal = BlockPalette::from_meta(&meta).map_err(MernaError::msg)?;
     let biome_n = biomes.len().max(1);
-    // Scenes that sink structures/models below the surface write decoration blocks into the
-    // terrain band, so verification tolerates decoration there (plain scenes stay strict).
     let sunk_deco = meta.structures.iter().any(|s| s.offset < 0)
         || meta.biomes.iter().any(|b| {
             b.style
@@ -932,8 +886,6 @@ pub fn verify(opts: &VerifyOptions) -> Result<VerifyReport, MernaError> {
                         _ => None,
                     };
                     if ref_water_top != our_water {
-                        // WorldPainter places surface objects (chests, plants, ...) that can occupy
-                        // the top water block of a column; that is not a terrain difference.
                         let decorated = match (ref_top, our_water) {
                             (Some((ty, _)), Some(ow)) if ref_water_top.is_none() && ow > ty => {
                                 let b = rv.block(x as i32, ow, z as i32);
@@ -952,8 +904,6 @@ pub fn verify(opts: &VerifyOptions) -> Result<VerifyReport, MernaError> {
                     }
                 }
             }
-            // biomes: 4x4 cells in section 0 and section 10 (only where the reference has
-            // that section; WorldPainter omits sections above the terrain)
             for &sy in &[0i32, 10i32] {
                 for z4 in 0..4i32 {
                     for x4 in 0..4i32 {
@@ -997,8 +947,6 @@ pub fn verify(opts: &VerifyOptions) -> Result<VerifyReport, MernaError> {
     rep.reference = reference_report;
     rep.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-    // Attach samples into a side channel: VerifyReport has no samples field for the map check,
-    // so expose them through meta_errors if there are block mismatches and no meta error yet.
     if !samples.is_empty() {
         for s in samples {
             rep.meta_errors.push(s);
@@ -1007,7 +955,6 @@ pub fn verify(opts: &VerifyOptions) -> Result<VerifyReport, MernaError> {
     Ok(rep)
 }
 
-/// Check `level.dat` consistency with the world (helper for `merna info`/tests).
 pub fn check_level_dat(path: &Path, expect_name: &str) -> Result<String, String> {
     let gz = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let raw = gzip_decompress(&gz, 64 * 1024 * 1024)?;

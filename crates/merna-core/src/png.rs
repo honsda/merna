@@ -1,6 +1,3 @@
-//! 8-bit PNG helpers for the map rasters: a streaming row reader (one band of rows at a time,
-//! so memory stays proportional to the map width, never the map area) and a grayscale writer.
-
 use std::fs::File;
 use std::io::{BufReader, BufWriter};
 use std::path::Path;
@@ -60,14 +57,11 @@ impl RowReader {
     pub fn height(&self) -> u32 {
         self.height
     }
-    /// Channels per pixel in the rows returned by [`RowReader::read_row_into`].
     #[inline]
     pub fn channels(&self) -> usize {
         self.channels
     }
 
-    /// Read the next row, writing `width` bytes (first channel of each pixel) into `dst`.
-    /// Returns `Ok(false)` at end of image.
     pub fn read_row_into(&mut self, dst: &mut [u8]) -> Result<bool, String> {
         let w = self.width as usize;
         if dst.len() < w {
@@ -96,8 +90,6 @@ impl RowReader {
         Ok(true)
     }
 
-    /// Read the next row converted to RGBA8 (`width * 4` bytes). Returns `Ok(false)` at end of
-    /// image. Used for loading custom block textures.
     pub fn read_row_rgba(&mut self, dst: &mut [u8]) -> Result<bool, String> {
         let w = self.width as usize;
         if dst.len() < w * 4 {
@@ -130,10 +122,6 @@ impl RowReader {
     }
 }
 
-/// Write an 8-bit grayscale PNG (`width * height` bytes, row-major, first channel per pixel).
-///
-/// This is the inverse of [`RowReader`] for single-channel map rasters and is what the editor
-/// uses to save edited maps.
 pub fn write_gray_png(path: &Path, width: u32, height: u32, data: &[u8]) -> Result<(), String> {
     let n = (width as usize)
         .checked_mul(height as usize)
@@ -163,8 +151,6 @@ pub fn write_gray_png(path: &Path, width: u32, height: u32, data: &[u8]) -> Resu
     Ok(())
 }
 
-/// Write an 8-bit RGBA PNG (`width * height * 4` bytes, row-major). Used for custom block
-/// textures painted in the editor.
 pub fn write_rgba_png(path: &Path, width: u32, height: u32, data: &[u8]) -> Result<(), String> {
     let px = (width as usize)
         .checked_mul(height as usize)
@@ -195,8 +181,6 @@ pub fn write_rgba_png(path: &Path, width: u32, height: u32, data: &[u8]) -> Resu
     Ok(())
 }
 
-/// Read a whole RGBA image into `width * height * 4` bytes (grey/RGB images are expanded,
-/// alpha defaults to 255; the result is `None` when the image is not `width` x `height`).
 pub fn read_rgba_png(path: &Path, width: u32, height: u32) -> Result<Option<Vec<u8>>, String> {
     let mut rd = RowReader::open(path)?;
     if rd.width() != width || rd.height() != height {
@@ -212,8 +196,6 @@ pub fn read_rgba_png(path: &Path, width: u32, height: u32) -> Result<Option<Vec<
     Ok(Some(out))
 }
 
-/// A streaming grayscale PNG writer: one `width`-byte row at a time, so a
-/// 2 G-cell map never has to be held in memory.
 pub struct RowWriter {
     inner: png::StreamWriter<'static, BufWriter<File>>,
     width: u32,

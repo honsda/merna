@@ -1,26 +1,13 @@
-//! Emit the WorldPainter (`wpscript`) equivalent of a pipeline.
-//!
-//! WorldPainter's scripting is an operation pipeline too: `wp.getHeightMap()`, `wp.createWorld()`,
-//! `wp.createFilter()`, `wp.applyTerrain()`, `wp.exportWorld()`. That makes the parts of a merna
-//! script that are *raster plus filter* translate mechanically, and the parts that need layers,
-//! annotations or custom-object sets do not translate at all. This module bakes the heights into a
-//! PNG (WorldPainter imports heightmaps from images), prints the filters as real builder calls and
-//! lists everything it had to leave behind, so the result is a working script plus a truthful
-//! inventory instead of a silent lossy conversion.
-
 use crate::pipeline::{Pipeline, Step};
 use merna_core::png::write_gray_png;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// What the emitter wrote and what it could not carry over.
 #[derive(Debug, Clone)]
 pub struct EmitReport {
     pub script: PathBuf,
     pub heights: PathBuf,
-    /// Steps folded into the heightmap or printed as calls.
     pub carried: Vec<String>,
-    /// Steps WorldPainter has no scripted equivalent for.
     pub skipped: Vec<String>,
 }
 

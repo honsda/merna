@@ -1,6 +1,3 @@
-//! Embeds the Windows icon, version resource and application manifest into `merna.exe`.
-//! No-op on other targets (macOS/Linux builds carry no Windows resources).
-
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../../assets/merna.ico");
@@ -34,7 +31,6 @@ fn main() {
         .expect("embed Windows resources (rc.exe/link.exe from the MSVC toolchain are required)");
 }
 
-/// `0.1.0` -> `0.1.0.0` as the 64-bit `VS_FIXEDFILEINFO` version word.
 fn version_num(v: &str) -> u64 {
     let mut parts = [0u32; 4];
     for (i, p) in v.split('.').take(4).enumerate() {

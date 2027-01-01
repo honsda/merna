@@ -1,21 +1,9 @@
-//! Minecraft target versions.
-//!
-//! The Anvil chunk format and world height have been stable since 1.18, so one encoder covers the
-//! whole 1.18+ range. What changes per version is the `level.dat` tag (`DataVersion` and `Version`):
-//! a world tagged newer than the running game is refused, while an older one is upgraded by the
-//! game's data fixer. merna therefore tags `level.dat` with the *lowest* supported format by
-//! default (1.18.2) and lets you raise it — an export tagged 1.18.2 opens in 1.18.2 through the
-//! current release, and chunks are upgraded on first load.
-
-/// One supported Minecraft version and its `level.dat` `DataVersion`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct McVersion {
     pub name: &'static str,
     pub data_version: i32,
 }
 
-/// Well-known release versions from 1.18.2 (the first supported world height) onwards.
-/// Newer releases are accepted numerically with `--mcv <dataVersion>`.
 pub const MC_VERSIONS: &[McVersion] = &[
     McVersion {
         name: "1.18.2",
@@ -55,14 +43,10 @@ pub const MC_VERSIONS: &[McVersion] = &[
     },
 ];
 
-/// Default target: the oldest supported format, so the world opens in every 1.18.2+ release.
 pub const DEFAULT_MCV: &str = "1.18.2";
 
-/// The oldest world format merna can write (world height −64..320 and the 1.18 chunk layout).
 pub const MIN_DATA_VERSION: i32 = 2975;
 
-/// Resolve a version name (`1.20.6`), a family alias (`1.20` → newest 1.20.x), `latest`, or a
-/// raw `DataVersion` number. Returns `(dataVersion, display name)`.
 pub fn resolve(spec: &str) -> Result<(i32, String), String> {
     let s = spec.trim();
     if s.is_empty() {

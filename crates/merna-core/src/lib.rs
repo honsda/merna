@@ -1,35 +1,3 @@
-//! merna-core — streaming map-to-Minecraft (Anvil) exporter core.
-//!
-//! # Pipeline
-//!
-//! ```text
-//! height.png ─┐
-//! water.png  ─┤  streaming 512-row bands        rayon chunks            libdeflate       Anvil
-//! materials  ─┼─► (RowReader, O(width) RAM) ─► packed sections ─► NBT bytes ─► zlib ─► r.x.z.mca
-//! biomes.png ─┘                                                                    level.dat (patched)
-//! ```
-//!
-//! * [`maps`] (via [`meta`], [`png`]) — scene metadata and streaming PNG row readers
-//! * [`terrain`] — block table, deterministic terrain profile, biome table
-//! * [`chunk`] — column data -> 1.18.2 chunk NBT (paletted sections, biomes, heightmaps)
-//! * [`nbt`] — direct NBT byte writer + generic value tree (for `level.dat` and verification)
-//! * [`region`] — Anvil `.mca` writer/reader
-//! * [`level`] — `level.dat` patching from the verified template
-//! * [`version`] — supported Minecraft target versions (`DataVersion` of `level.dat`)
-//! * [`job`] — the streaming export job (rayon, progress, cancellation)
-//! * [`verify`] — verification against the maps and against WorldPainter reference worlds
-//!
-//! # Example
-//!
-//! ```no_run
-//! use merna_core::{export, ExportOptions};
-//!
-//! let mut opts = ExportOptions::new("maps/my_scene", "out/my_scene");
-//! opts.threads = Some(8);
-//! let report = export(&opts, None, None).expect("export failed");
-//! println!("{} chunks in {:.1} ms", report.chunks, report.elapsed_ms);
-//! ```
-
 pub mod cave;
 pub mod chunk;
 pub mod datapack;
@@ -62,17 +30,10 @@ pub use terrain::block_name;
 pub use verify::{verify, VerifyOptions, VerifyReport};
 pub use version::{McVersion, DEFAULT_MCV, MC_VERSIONS};
 
-/// Source cell size in metres used by the bundled example (informational; the exporter works in blocks
-/// and does not use this constant).
 pub const BLOCK_M: f64 = 30.0;
 
-/// Release label shown by the CLI, the GUI and the HTTP API.
-///
-/// This is the release tag (`A0.1`), not the numeric crate version (`0.1.0`): the latter stays in
-/// `Cargo.toml` and the Windows version resource, which only accepts numeric versions.
 pub const VERSION: &str = "A0.1";
 
-/// Error type used by the public API.
 #[derive(Debug, Clone)]
 pub struct MernaError(pub String);
 
@@ -108,5 +69,4 @@ impl From<std::io::Error> for MernaError {
     }
 }
 
-/// Convenience result alias.
 pub type Result<T> = std::result::Result<T, MernaError>;

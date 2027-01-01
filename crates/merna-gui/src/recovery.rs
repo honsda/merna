@@ -1,10 +1,3 @@
-//! Crash-recovery backup and dirty-session lock management.
-//!
-//! While an edited world has unsaved changes, [`write_backup`] periodically snapshots a baked
-//! scene into `%LOCALAPPDATA%/merna/recovery/scene` alongside a `session.lock` marker. A clean
-//! exit removes both via [`clear_recovery`]; if the process crashes or is killed, the next launch
-//! finds them with [`check_recovery`] and offers to load, save, open, or discard the backup.
-
 use crate::world::WorldMap;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -19,7 +12,6 @@ struct LockMeta {
     timestamp_secs: u64,
 }
 
-/// Metadata for a crash-recovery backup found on startup.
 #[derive(Clone, Debug)]
 pub struct RecoveryInfo {
     pub title: String,
@@ -29,7 +21,6 @@ pub struct RecoveryInfo {
     pub scene_dir: PathBuf,
 }
 
-/// Default per-user recovery folder (`%LOCALAPPDATA%/merna/recovery` on Windows).
 pub fn default_root() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("XDG_DATA_HOME"))
@@ -39,7 +30,6 @@ pub fn default_root() -> PathBuf {
         .join("recovery")
 }
 
-/// Return recovery metadata if an unclean-exit lock and scene backup are both present.
 pub fn check_recovery(root: &Path) -> Option<RecoveryInfo> {
     let lock_path = root.join("session.lock");
     let scene_dir = root.join("scene");
@@ -57,7 +47,6 @@ pub fn check_recovery(root: &Path) -> Option<RecoveryInfo> {
     })
 }
 
-/// Write a recovery scene and lock file into `root` using an atomic scene-folder swap.
 pub fn write_backup(root: &Path, world: &WorldMap, saved_dir: Option<&Path>) -> Result<(), String> {
     std::fs::create_dir_all(root).map_err(|e| format!("create recovery dir: {e}"))?;
     let tmp_scene = root.join("scene.tmp");
@@ -91,14 +80,12 @@ pub fn write_backup(root: &Path, world: &WorldMap, saved_dir: Option<&Path>) -> 
     Ok(())
 }
 
-/// Remove the lock file and any staged recovery scene (called on clean exit or discard).
 pub fn clear_recovery(root: &Path) {
     let _ = std::fs::remove_file(root.join("session.lock"));
     let _ = std::fs::remove_dir_all(root.join("scene"));
     let _ = std::fs::remove_dir_all(root.join("scene.tmp"));
 }
 
-/// Recursively copy a recovery scene folder to `dst` so the user can save it anywhere.
 pub fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dst).map_err(|e| format!("create {}: {e}", dst.display()))?;
     let entries = std::fs::read_dir(src).map_err(|e| format!("read {}: {e}", src.display()))?;

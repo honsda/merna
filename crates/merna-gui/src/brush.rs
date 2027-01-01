@@ -1,30 +1,18 @@
-//! Brush patterns: built-in shapes plus custom PNG/SVG masks from a `brushes/` folder.
-//!
-//! A mask is a grayscale image sampled in normalized brush coordinates (`u, v` in `0..1`,
-//! origin top-left). PNG alpha (or luminance for greyscale images) is the brush strength; SVG
-//! files are rasterized once at load time with `resvg`, so painted strength is reproducible.
-//! SVG is the better format for crisp parametric shapes (a star, a leaf outline, a text stencil);
-//! PNG is better for smooth/photographic masks (noise, splatter, hand-painted strokes).
-
 use eframe::egui;
 use merna_core::png::RowReader;
 use std::path::{Path, PathBuf};
 
-/// Cap on the stored mask resolution (both axes). Larger files are downsampled on sampling.
 pub const MAX_MASK: usize = 256;
 
-/// A named brush mask.
 pub struct Mask {
     pub name: String,
     pub width: usize,
     pub height: usize,
-    /// Row-major strength in `0..=255`.
     pub alpha: Vec<u8>,
     tex: Option<egui::TextureHandle>,
 }
 
 impl Mask {
-    /// Strength at normalized position `(u, v)` in `0..1`.
     pub fn sample(&self, u: f32, v: f32) -> f32 {
         if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) || self.alpha.is_empty() {
             return 0.0;
@@ -34,7 +22,6 @@ impl Mask {
         self.alpha[y * self.width + x] as f32 / 255.0
     }
 
-    /// Lazily built 48x48 thumbnail texture for the pattern picker.
     pub fn thumb(&mut self, ctx: &egui::Context) -> egui::TextureId {
         if self.tex.is_none() {
             let n = 48usize;
@@ -61,7 +48,6 @@ impl Mask {
     }
 }
 
-/// Load every `.png`/`.svg`/`.svgz` file directly inside `dirs` (missing folders are ignored).
 pub fn load_dirs(dirs: &[PathBuf]) -> Vec<Mask> {
     let mut out: Vec<Mask> = Vec::new();
     let mut seen: Vec<PathBuf> = Vec::new();
@@ -94,7 +80,6 @@ pub fn load_dirs(dirs: &[PathBuf]) -> Vec<Mask> {
     out
 }
 
-/// Load one mask from a PNG or SVG file.
 pub fn load_mask(path: &Path) -> Result<Mask, String> {
     let ext = path
         .extension()
@@ -176,7 +161,6 @@ fn load_svg(path: &Path) -> Result<(usize, usize, Vec<u8>), String> {
     Ok((w, h, alpha))
 }
 
-/// Box-downsample a mask whose long side exceeds [`MAX_MASK`].
 fn downscale(w: usize, h: usize, alpha: Vec<u8>) -> (usize, usize, Vec<u8>) {
     if w.max(h) <= MAX_MASK {
         return (w, h, alpha);
@@ -200,7 +184,6 @@ fn downscale(w: usize, h: usize, alpha: Vec<u8>) -> (usize, usize, Vec<u8>) {
     (nw, nh, out)
 }
 
-/// Draw a built-in pattern thumbnail into a `rect`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Builtin {
     Round,

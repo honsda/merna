@@ -1,12 +1,6 @@
-//! `level.dat` patching: start from the verified 1.18 template (shipped in `assets/level.dat`),
-//! update the world name, seed, spawn and timestamp, and gzip it again.
-
 use crate::nbt::{self, Value};
 use libdeflater::{CompressionLvl, Compressor, Decompressor};
 
-/// The verified `level.dat` template: a WorldPainter export of a 1.20.5 world (gzip-compressed NBT,
-/// DataVersion 3837, `MapHeight` 320). Only `DataVersion`/`Version`/name/seed/spawn are rewritten;
-/// the rest of the structure is kept.
 pub const DEFAULT_LEVEL_TEMPLATE: &[u8] = include_bytes!("../assets/level.dat");
 
 pub fn gzip_decompress(data: &[u8], limit: usize) -> Result<Vec<u8>, String> {
@@ -43,16 +37,12 @@ pub fn gzip_compress(data: &[u8], level: i32) -> Result<Vec<u8>, String> {
 pub struct LevelPatch {
     pub level_name: String,
     pub seed: i64,
-    /// Spawn block coordinates: feet position (x, y, z) with y = terrain top + 1.
     pub spawn: (i32, i32, i32),
     pub now_ms: i64,
-    /// Target `DataVersion`; `None` keeps the template's own version.
     pub data_version: Option<i32>,
-    /// `Version.Name` for the target (informational; shown by some tools).
     pub version_name: Option<String>,
 }
 
-/// Patch the template and return a gzip-compressed `level.dat`.
 pub fn patch_level_dat(template_gz: &[u8], patch: &LevelPatch) -> Result<Vec<u8>, String> {
     let raw = gzip_decompress(template_gz, 64 * 1024 * 1024)?;
     let mut root = nbt::read_compound(&raw)?;
@@ -121,7 +111,6 @@ pub fn patch_level_dat(template_gz: &[u8], patch: &LevelPatch) -> Result<Vec<u8>
     gzip_compress(&out, 6)
 }
 
-/// Convenience: read a `level.dat` file and return its `Data` compound.
 pub fn read_level_dat(gz: &[u8]) -> Result<Value, String> {
     let raw = gzip_decompress(gz, 64 * 1024 * 1024)?;
     let root = nbt::read_compound(&raw)?;

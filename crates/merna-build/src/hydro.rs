@@ -1,37 +1,14 @@
-//! Hydrology: metric hydraulic geometry, channel stations and pool surfaces.
-//!
-//! Width and depth are physical (metres) and only quantised to blocks at the
-//! end, with a two-block floor: a river is never narrower than two blocks, and
-//! wide rivers stay wider on finer grids (for example 4 blocks at 30 m).
-//!
-//! Small streams (`stream_q_max`) are carved as a dry bed one block below the
-//! water surface, with a single water source block at the upstream head of
-//! each branch; in game the flowing water turns the carved bed into the stream.
-//!
-//! ```text
-//! w = a * Q^0.5      (bankfull width, a = 8 by default)
-//! d = c * Q^f        (mean depth, c = 0.4, f = 0.4 by default)
-//! ```
-//!
-//! Stations are prepared once for the whole scene (not per build band), so the
-//! downstream water-surface profile and every band see identical levels.
-
 use crate::descriptor::SceneFile;
 use crate::vector::{Feature, Part};
 
 #[derive(Debug, Clone)]
 pub struct Station {
-    /// Scene coordinates of the station (CRS metres).
     pub x: f64,
     pub z: f64,
-    /// Water surface, encoded grid Y (before `hoff`).
     pub wse_y: f32,
-    /// Channel bed, encoded grid Y.
     pub bed_y: f32,
     pub width_blocks: f32,
     pub depth_blocks: f32,
-    /// Upstream head of a stream branch: this station's own cell carries the
-    /// branch's single water source block.
     pub source: bool,
 }
 
@@ -46,8 +23,6 @@ pub struct Channel {
     pub priority: i32,
     pub material: Option<u8>,
     pub biome: Option<u8>,
-    /// Small stream: the channel is carved as a dry bed one block below the
-    /// water surface and only the upstream head gets a water source block.
     pub stream: bool,
 }
 
@@ -98,7 +73,6 @@ fn overlap(a: &[f64; 4], b: &[f64; 4]) -> bool {
     a[2] >= b[0] && a[0] <= b[2] && a[3] >= b[1] && a[1] <= b[3]
 }
 
-/// Hydraulic geometry in metres. `q` is m³/s.
 pub fn hydraulic(
     q: f64,
     width_coeff: f64,
@@ -118,17 +92,8 @@ pub fn hydraulic(
     (w, d)
 }
 
-/// Every channel is at least this many blocks wide, whatever the block size.
 pub const MIN_CHANNEL_WIDTH_BLOCKS: f32 = 2.0;
 
-/// Width in blocks: metres / block, optionally snapped to whole blocks, and
-/// never narrower than [`MIN_CHANNEL_WIDTH_BLOCKS`] (two blocks).
-///
-/// `round_width` snaps to whole blocks (`round(w_m / block)` clamped from below
-/// to two blocks); without it a fractional width is kept, so a 200 m river at
-/// 120 m blocks is 1.67 blocks and the stencil paints one or two cells depending
-/// on where the centre lands. A one-block slot is neither visible nor swimmable,
-/// so creeks get the same two-block floor as big rivers at coarse block sizes.
 pub fn channel_width_blocks(
     width_m: f64,
     block_m: f64,
@@ -145,7 +110,6 @@ pub fn channel_width_blocks(
     blocks.max(MIN_CHANNEL_WIDTH_BLOCKS as f64) as f32
 }
 
-/// Area of a polygon part in square CRS units (holes subtract).
 pub fn polygon_area(rings: &[Vec<[f64; 2]>]) -> f64 {
     fn ring_area(r: &[[f64; 2]]) -> f64 {
         let mut a = 0.0;
@@ -167,7 +131,6 @@ pub fn polygon_area(rings: &[Vec<[f64; 2]>]) -> f64 {
     }
 }
 
-/// Even-odd point-in-polygon across every ring (holes included).
 pub fn point_in_rings(rings: &[Vec<[f64; 2]>], x: f64, y: f64) -> bool {
     let mut inside = false;
     for ring in rings {
@@ -187,8 +150,6 @@ pub fn point_in_rings(rings: &[Vec<[f64; 2]>], x: f64, y: f64) -> bool {
     inside
 }
 
-/// Sample a polyline at (at most) `spacing` metres, returning stations with a
-/// unit tangent and the cumulative distance from the start.
 fn walk_line(pts: &[[f64; 2]], spacing: f64) -> Vec<(f64, f64, f64, f64, f64)> {
     // (x, z, tx, tz, distance along)
     let mut out = Vec::new();
@@ -238,17 +199,11 @@ fn smooth(v: &mut [f64], radius: usize) {
     v.copy_from_slice(&out);
 }
 
-/// Vector features read once for a whole area, ready to be prepared again
-/// whenever the channel settings change (the expensive I/O is not repeated).
 pub struct LoadedFeatures {
     pub descs: Vec<crate::descriptor::VectorDesc>,
-    /// `(layer index, feature)` sorted north to south.
     pub jobs: Vec<(usize, Feature)>,
 }
 
-/// Open the vector layers and read every feature that intersects `bounds`
-/// (scene CRS). Features are sorted north-to-south so DEM sampling hits the
-/// elevation cache sequentially.
 pub fn load_features(
     scene_crs: &crate::vector::Crs,
     descs: &[crate::descriptor::VectorDesc],
@@ -275,10 +230,6 @@ pub fn load_features(
     })
 }
 
-/// Prepare every vector feature into stations/pools/masks for the whole scene.
-///
-/// Features are sorted north-to-south before sampling so the DEM row cache is
-/// hit sequentially; `elev` returns metres at a scene coordinate.
 pub fn prepare(
     scene: &SceneFile,
     layers: &mut [crate::vector::VectorLayer],
@@ -302,8 +253,6 @@ pub fn prepare(
     prepare_features(scene, &loaded, elev)
 }
 
-/// Build channel stations, pools and masks from previously loaded features.
-/// Cheap to call again when only channel geometry settings changed.
 pub fn prepare_features(
     scene: &SceneFile,
     loaded: &LoadedFeatures,
@@ -312,8 +261,6 @@ pub fn prepare_features(
     let mut out = PreparedVectors::default();
     let block_m = scene.scene.block_m;
     let vert_m = scene.scene.vert_m;
-    // Station spacing along a line. Channels are stamped station by station, so the
-    // step must stay well below one block or a diagonal reach leaves gaps.
     let ds = (block_m * 0.4).max(10.0);
     for (li, feat) in &loaded.jobs {
         let desc = loaded.descs[*li].clone();
@@ -355,8 +302,6 @@ pub fn prepare_features(
                         desc.max_depth_m,
                     ),
                 };
-                // A numeric width field on the feature (e.g. OSM `width`, metres)
-                // overrides the hydraulic/fixed width when present and positive.
                 let width_m = desc
                     .width_field
                     .as_deref()
@@ -365,11 +310,6 @@ pub fn prepare_features(
                     .unwrap_or(hydraulic_w);
                 let width_blocks =
                     channel_width_blocks(width_m, block_m, desc.round_width, desc.min_width_blocks);
-                // Smaller streams: dry carved bed with one source block at the head.
-                // A channel with a discharge field is a stream at or below
-                // `stream_q_max`; a `stream_filter` expression marks streams by
-                // attribute (e.g. OSM `waterway IN ('stream', 'brook')`). Channels
-                // with neither keep their water.
                 let stream_by_attr = desc
                     .stream_filter
                     .as_deref()
@@ -452,8 +392,6 @@ pub fn prepare_features(
                         // wse was filled in downstream order; it is indexed by station already.
                     }
                     for (i, (x, z, _, _, _)) in walked.iter().enumerate() {
-                        // The upstream head is the first station walked when the
-                        // line already runs downhill, the last when it was reversed.
                         let head = if reverse { i + 1 == n } else { i == 0 };
                         stations.push(Station {
                             x: *x,
@@ -502,9 +440,6 @@ pub fn prepare_features(
                     (_, Some("sea")) => Some(scene.scene.sea_m),
                     (Some(v), _) => Some(v),
                     (None, _) => {
-                        // Median DEM elevation over the polygon: sample a grid
-                        // inside the rings, falling back to the boundary when the
-                        // polygon is too thin to hold cells.
                         let mut samples: Vec<f64> = Vec::new();
                         for part in &feat.geom.parts {
                             if let Part::Polygon(rings) = part {
@@ -567,8 +502,6 @@ pub fn prepare_features(
                     Some(v) => v,
                     None => continue,
                 };
-                // Flat pool surface sits one block below the surrounding terrain
-                // (`round(enc) - 1`).
                 let wse_y = (scene.encode_y(wse_m).round() - 1.0) as f32;
                 let depth_m = desc
                     .max_depth_m
@@ -610,13 +543,6 @@ pub fn prepare_features(
     Ok(out)
 }
 
-/// Rasterise a channel's stations into per-cell (bed, wse) arrays.
-///
-/// `grid` covers rows `band[1]..band[3]` (scene y decreasing) and the full map
-/// width; `x0`/`y0` are the scene bounds. Later stations overwrite earlier ones
-/// at the same priority. A regular channel fills its whole footprint with water
-/// (`wse` set); a stream (`Channel::stream`) only sets `bed` (a dry carved
-/// channel) except for the single source cell at its upstream head.
 pub fn stamp_channel(ch: &Channel, grid: &mut WaterGrid, scene: &SceneFile) {
     let block = scene.scene.block_m;
     let sx0 = scene.scene.bounds[0];
@@ -661,8 +587,6 @@ pub fn stamp_channel(ch: &Channel, grid: &mut WaterGrid, scene: &SceneFile) {
                 let d2 = dx * dx + dz * dz;
                 let own = r as i32 == own_r && c as i32 == own_c;
                 if !own && d2 > reach2 {
-                    // Outside the water but inside the bank shelf: mark it dry and
-                    // remember the level so the builder can cut it flush.
                     if d2 <= bank_reach2 {
                         if ch.priority > grid.bank_pri[i]
                             || (ch.priority == grid.bank_pri[i] && st.wse_y > grid.bank_wse[i])
@@ -672,8 +596,6 @@ pub fn stamp_channel(ch: &Channel, grid: &mut WaterGrid, scene: &SceneFile) {
                             grid.bank_wse[i] = st.wse_y;
                         }
                     } else if ramp_f > 0.0 {
-                        // Outside the shelf: record the distance beyond the shelf
-                        // so the builder can grade the valley side up to the DEM.
                         let d_ramp = (d2.sqrt() / block) as f32 - shelf_f;
                         if d_ramp <= ramp_f {
                             let better = ch.priority > grid.ramp_pri[i]
@@ -690,17 +612,11 @@ pub fn stamp_channel(ch: &Channel, grid: &mut WaterGrid, scene: &SceneFile) {
                     }
                     continue;
                 }
-                // A stream is carved dry: only the source station's own cell
-                // carries water (one source block at the upstream head). The
-                // carved bed descends with the water profile, so the game's
-                // flowing water turns it into the stream.
                 let water_cell = !ch.stream || (own && st.source);
                 if ch.stream && !water_cell {
                     if ch.priority < grid.priority[i] {
                         continue;
                     }
-                    // Never dry out water already placed at the same or higher
-                    // priority (this stream's own source, or a bigger channel).
                     if grid.wse[i].is_some() && grid.priority[i] >= ch.priority {
                         continue;
                     }
@@ -727,12 +643,10 @@ pub fn stamp_channel(ch: &Channel, grid: &mut WaterGrid, scene: &SceneFile) {
     }
 }
 
-/// Water overlays for one build band.
 #[derive(Debug, Clone)]
 pub struct WaterGrid {
     pub width: usize,
     pub height: usize,
-    /// First scene row covered by the grid.
     pub row0: u32,
     pub priority: Vec<i32>,
     pub bed: Vec<Option<f32>>,
@@ -740,13 +654,9 @@ pub struct WaterGrid {
     pub kind: Vec<u8>,
     pub material: Vec<Option<u8>>,
     pub biome: Vec<Option<u8>>,
-    /// Dry bank shelf around a channel (one to four cells outside the water).
     pub bank: Vec<u8>,
-    /// Channel water surface for a bank cell, encoded grid Y.
     pub bank_wse: Vec<f32>,
     bank_pri: Vec<i32>,
-    /// Graded transition outside the bank shelf: distance beyond the shelf in
-    /// cells, channel WSE there, and the winning channel priority.
     pub ramp_d: Vec<f32>,
     pub ramp_wse: Vec<f32>,
     pub ramp_pri: Vec<i32>,
@@ -817,8 +727,6 @@ datum_y = 10
     }
 
     fn test_channel(stream: bool) -> Channel {
-        // Stations sit between two columns so a two-block-wide channel paints the
-        // two cells (col 3 and col 4) the same way the min-width floor intends.
         let stations = (0..5)
             .map(|k| {
                 let r = 2 + k;
@@ -912,10 +820,6 @@ datum_y = 10
     }
 }
 
-/// Grade a ramp cell from the channel water surface `w` toward the natural
-/// terrain `t`: a base rise of `slope` (blocks per cell) over `ramp` cells,
-/// with any excess cliff spread over the ramp width by a smoothstep so the
-/// ramp meets the untouched DEM exactly at `d = ramp`.
 pub fn ramp_grade(t: f32, w: f32, d: f32, ramp: f32, slope: f32) -> f32 {
     let base = w + slope * ramp;
     let excess = (t - base).max(0.0);
