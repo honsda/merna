@@ -404,6 +404,8 @@ struct ActiveFeature {
 /// per-biome baked feature lists.
 struct Deco {
     trees: Vec<Option<DecoModel>>,
+    schematic_keys: Vec<String>,
+    tree_presets: Vec<crate::meta::TreePreset>,
     structures: Vec<(SchematicDef, DecoModel)>,
     placements: Vec<StructureDef>,
     /// How far outside a chunk a stamped model can reach (blocks).
@@ -421,6 +423,18 @@ impl Deco {
             .iter()
             .find(|(def, _)| def.key == key || def.label() == key)
             .map(|(_, model)| model)
+    }
+
+    fn preset(&self, code: u8) -> Option<&crate::meta::TreePreset> {
+        self.tree_presets.iter().find(|p| p.code == code)
+    }
+
+    fn tree_model(&self, key: &str) -> Option<&DecoModel> {
+        let i = self
+            .schematic_keys
+            .iter()
+            .position(|k| k.eq_ignore_ascii_case(key))?;
+        self.trees.get(i).and_then(|m| m.as_ref())
     }
 }
 
@@ -530,6 +544,7 @@ fn resolve_feature(
 /// feature lists.
 fn load_deco(meta: &SceneMeta, dir: &Path, pal: &mut Palette) -> Result<Deco, String> {
     let mut trees = Vec::with_capacity(meta.schematics.len());
+    let mut schematic_keys = Vec::with_capacity(meta.schematics.len());
     let mut structures = Vec::new();
     let mut radius = 0i32;
     for def in &meta.schematics {
@@ -537,6 +552,7 @@ fn load_deco(meta: &SceneMeta, dir: &Path, pal: &mut Palette) -> Result<Deco, St
         radius = radius
             .max(model.bp.size[0] / 2 + 1)
             .max(model.bp.size[2] / 2 + 1);
+        schematic_keys.push(def.key.clone());
         if def.kind.eq_ignore_ascii_case("structure") {
             trees.push(None);
             structures.push((def.clone(), model));
@@ -582,6 +598,8 @@ fn load_deco(meta: &SceneMeta, dir: &Path, pal: &mut Palette) -> Result<Deco, St
 
     Ok(Deco {
         trees,
+        schematic_keys,
+        tree_presets: meta.tree_presets.clone(),
         structures,
         placements: meta.structures.clone(),
         radius,
@@ -652,7 +670,56 @@ fn fill_trees(
             if !open {
                 continue;
             }
-            let tree = if let Some(kind) = TreeKind::from_code(painted) {
+            let tree = if let Some(preset) = deco.preset(painted) {
+                if w <= h
+                    && !preset.entries.is_empty()
+                    && tree::scatter_hits(
+                        seed ^ (painted as u64),
+                        rx,
+                        rz,
+                        preset.spacing,
+                        preset.density,
+                    )
+                {
+                    let total_w: u64 = preset.entries.iter().map(|e| e.weight.max(1) as u64).sum();
+                    let pick = tree::hash_at(seed ^ 0x9E37_79B9_7F4A_7C15, rx, rz) % total_w;
+                    let mut acc = 0u64;
+                    let mut chosen = &preset.entries[0];
+                    for e in &preset.entries {
+                        acc += e.weight.max(1) as u64;
+                        if pick < acc {
+                            chosen = e;
+                            break;
+                        }
+                    }
+                    let pstyle = TreeStyle {
+                        trunk: if preset.trunk > 0 {
+                            preset.trunk
+                        } else {
+                            style.trunk
+                        },
+                        canopy: if preset.canopy > 0 {
+                            preset.canopy
+                        } else {
+                            style.canopy
+                        },
+                    };
+                    match chosen.kind.to_ascii_lowercase().as_str() {
+                        "oak" => Some(tree::painted(TreeKind::Oak, seed, rx, rz, pstyle)),
+                        "birch" => Some(tree::painted(TreeKind::Birch, seed, rx, rz, pstyle)),
+                        "spruce" => Some(tree::painted(TreeKind::Spruce, seed, rx, rz, pstyle)),
+                        "mixed" => Some(tree::painted(TreeKind::Mixed, seed, rx, rz, pstyle)),
+                        other => {
+                            if let Some(model) = deco.tree_model(other) {
+                                model.stamp(cols, x0, z0, rx, h + 1, rz);
+                            }
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else if let Some(kind) = TreeKind::from_code(painted) {
                 Some(tree::painted(kind, seed, rx, rz, style))
             } else if painted >= 5 {
                 // Painted schematic tree: code 5 + index into `meta.schematics`.
@@ -1026,6 +1093,8 @@ mod tests {
     fn empty_deco() -> Deco {
         Deco {
             trees: Vec::new(),
+            schematic_keys: Vec::new(),
+            tree_presets: Vec::new(),
             structures: Vec::new(),
             placements: Vec::new(),
             radius: 0,
@@ -1146,6 +1215,8 @@ mod tests {
         };
         let deco = Deco {
             trees: vec![None],
+            schematic_keys: Vec::new(),
+            tree_presets: Vec::new(),
             structures: vec![(def, DecoModel { bp, ids: vec![42] })],
             placements: vec![StructureDef {
                 key: "hut".into(),

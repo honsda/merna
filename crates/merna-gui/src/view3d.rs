@@ -26,7 +26,6 @@ use crate::world::{self, WorldMap};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Vec2};
 use egui::epaint::{Mesh, Vertex, WHITE_UV};
 use merna_core::schem::{self, Blueprint};
-use merna_core::tree::{self, TreeKind};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -545,91 +544,6 @@ fn push_face(
     push_quad(quads, basis, rect, corners, color);
 }
 
-/// Emit the four culled side faces of an axis-aligned box, plus its top when `top` is set.
-#[allow(clippy::too_many_arguments)]
-fn push_box(
-    quads: &mut Vec<Quad>,
-    basis: &Basis,
-    rect: Rect,
-    opts: RenderOpts,
-    nrm: &dyn Fn(f32, f32, f32) -> V3,
-    cx: f32,
-    cz: f32,
-    half: f32,
-    y0: f32,
-    y1: f32,
-    sides: [f32; 3],
-    top: Option<[f32; 3]>,
-) {
-    let (x0, x1, z0, z1) = (cx - half, cx + half, cz - half, cz + half);
-    for (n, corners) in [
-        (
-            V3::new(1.0, 0.0, 0.0),
-            [
-                nrm(x1, y0, z0),
-                nrm(x1, y0, z1),
-                nrm(x1, y1, z1),
-                nrm(x1, y1, z0),
-            ],
-        ),
-        (
-            V3::new(-1.0, 0.0, 0.0),
-            [
-                nrm(x0, y0, z1),
-                nrm(x0, y0, z0),
-                nrm(x0, y1, z0),
-                nrm(x0, y1, z1),
-            ],
-        ),
-        (
-            V3::new(0.0, 0.0, 1.0),
-            [
-                nrm(x1, y0, z1),
-                nrm(x0, y0, z1),
-                nrm(x0, y1, z1),
-                nrm(x1, y1, z1),
-            ],
-        ),
-        (
-            V3::new(0.0, 0.0, -1.0),
-            [
-                nrm(x0, y0, z0),
-                nrm(x1, y0, z0),
-                nrm(x1, y1, z0),
-                nrm(x0, y1, z0),
-            ],
-        ),
-    ] {
-        push_face(quads, basis, rect, corners, n, opts.color(sides, n));
-    }
-    if let Some(t) = top {
-        let up = V3::new(0.0, 1.0, 0.0);
-        push_face(
-            quads,
-            basis,
-            rect,
-            [
-                nrm(x0, y1, z0),
-                nrm(x1, y1, z0),
-                nrm(x1, y1, z1),
-                nrm(x0, y1, z1),
-            ],
-            up,
-            opts.color(t, up),
-        );
-    }
-}
-
-/// Trunk and leaf colours for a painted tree code (`trees.png`).
-fn tree_colors(kind: u8) -> ([f32; 3], [f32; 3]) {
-    match kind {
-        2 => ([0.45, 0.35, 0.24], [0.66, 0.76, 0.44]), // birch
-        3 => ([0.30, 0.22, 0.16], [0.17, 0.38, 0.26]), // spruce
-        4 => ([0.42, 0.31, 0.21], [0.24, 0.48, 0.26]), // mixed
-        _ => ([0.45, 0.34, 0.22], [0.30, 0.55, 0.24]), // oak
-    }
-}
-
 /// Blocks of a stamped model, coloured by their block state.
 type Voxels = HashMap<(i32, i32, i32), [f32; 3]>;
 
@@ -882,7 +796,8 @@ fn build_quads_pack_ext(
             (z0, (z0 + step).min(bz1))
         };
         // One sample per cell: the top solid block (`h`), water level, material, extra ground
-        // tint and painted tree.
+        // tint, and painted tree code. Tree-preset areas (`1..=4`) are only expanded during
+        // export; schematic tree codes (`5 + i`) are stamped below.
         let mut top = vec![0f32; n];
         let mut wet = vec![f32::NEG_INFINITY; n];
         let mut mat = vec![0u8; n];
@@ -1115,77 +1030,26 @@ fn build_quads_pack_ext(
             }
         }
 
-        // Built-in painted trees: one-block trunk plus a layered canopy, sized in block units.
+        // Painted schematic trees (`5 + i`): stamp the matching `kind = "tree"` model on its
+        // cell. Tree-preset areas (`1..=4`) are expanded at export time, not drawn here.
         'trees: for jj in 0..th {
-            let (z0, z1) = cell_z(jj);
+            let (z0, _) = cell_z(jj);
             for ii in 0..tw {
-                let (x0, x1) = cell_x(ii);
+                let (x0, _) = cell_x(ii);
                 let k = jj * tw + ii;
                 let code = tree_code[k];
-                if code == 0 {
+                if code <= 4 {
                     continue;
                 }
-                if quads.len() >= MAX_QUADS {
+                if quads.len() >= MAX_QUADS || vox.len() >= MAX_DECO_BLOCKS {
                     break 'trees;
                 }
-                let surface = top[k].max(if wet[k].is_finite() { wet[k] } else { top[k] });
-                let tcx = x0 as f32 + (x1 - x0) as f32 * 0.5;
-                let tcz = z0 as f32 + (z1 - z0) as f32 * 0.5;
-                if code <= 4 {
-                    let kind = TreeKind::from_code(code).unwrap_or(TreeKind::Oak);
-                    let shape = tree::painted(kind, 0, x0 as i32, z0 as i32, w.tree_style);
-                    let (log, leaf) = tree_colors(code);
-                    let trunk = shape.trunk() as f32;
-                    let r = shape.canopy() as f32 + 0.5;
-                    let y = surface + 1.0;
-                    push_box(
-                        &mut quads,
-                        &basis,
-                        rect,
-                        opts,
-                        &nrm,
-                        tcx,
-                        tcz,
-                        0.5,
-                        y,
-                        y + trunk,
-                        log,
-                        None,
-                    );
-                    let (lower0, lower1) = (y + trunk - 2.0, y + trunk);
-                    push_box(
-                        &mut quads,
-                        &basis,
-                        rect,
-                        opts,
-                        &nrm,
-                        tcx,
-                        tcz,
-                        r,
-                        lower0,
-                        lower1,
-                        leaf,
-                        Some(leaf),
-                    );
-                    push_box(
-                        &mut quads,
-                        &basis,
-                        rect,
-                        opts,
-                        &nrm,
-                        tcx,
-                        tcz,
-                        1.5,
-                        lower1,
-                        lower1 + 1.0,
-                        leaf,
-                        Some(leaf),
-                    );
-                } else if let Some(model) = w
+                if let Some(model) = w
                     .schematics
                     .get((code - 5) as usize)
                     .filter(|e| e.is_tree())
                 {
+                    let surface = top[k].max(if wet[k].is_finite() { wet[k] } else { top[k] });
                     stamp(
                         &mut vox,
                         &model.bp,
@@ -1933,7 +1797,7 @@ mod tests {
         let mean_fit: f32 = fit_quads.iter().map(area).sum::<f32>() / fit_quads.len() as f32;
         let mean_close: f32 = close_quads.iter().map(area).sum::<f32>() / close_quads.len() as f32;
         assert!(
-            mean_close > 10.0,
+            mean_close > 1.0 && mean_close > mean_fit * 4.0,
             "block-scale quads should be large on screen (fit mean {mean_fit}, close mean {mean_close})"
         );
     }
@@ -2017,14 +1881,12 @@ mod tests {
     }
 
     #[test]
-    fn painted_trees_draw_a_trunk_and_a_canopy() {
+    fn painted_tree_areas_do_not_spawn_runtime_trees() {
         let mut w = WorldMap::new_flat("t", "Test", 64, 48, 64, 0, 0);
         let i = w.index(20, 20);
-        w.tree[i] = 1; // oak
+        w.tree[i] = 1; // painted tree-preset area (expanded at export time, not in 3D editor)
         let quads = build_quads(&w, &test_cam(), view_rect());
-        // Trunk: two visible sides. Lower canopy: two sides and a top. Upper canopy: two sides
-        // and a top. (Faces turned away from the camera are culled.)
-        assert_eq!(quads.len(), 64 * 48 + 8);
+        assert_eq!(quads.len(), 64 * 48);
     }
 
     /// A one-block model in the given kind (`tree` or `structure`).
@@ -2163,7 +2025,15 @@ mod tests {
                 w.heights[z * 64 + x] = 140.0;
             }
         }
-        w.tree[52 * 64 + 32] = 1; // an oak on the ground behind the pillar
+        let mut extra_vox = HashMap::new();
+        for y in 65..=70 {
+            extra_vox.insert((32, y, 52), [0.30, 0.55, 0.24]);
+        }
+        let extras = QuadExtras {
+            vox: &extra_vox,
+            tint: None,
+            center_y: None,
+        };
 
         let dir = std::env::temp_dir().join(format!("merna_occl_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2188,7 +2058,8 @@ mod tests {
             textured: true,
             lighting: true,
         };
-        let mut quads = build_quads_pack_ext(&w, &cam, view_rect(), Some(&pack), None, opts);
+        let mut quads =
+            build_quads_pack_ext(&w, &cam, view_rect(), Some(&pack), Some(&extras), opts);
         let mesh = build_draw_mesh(
             &mut quads,
             opts,

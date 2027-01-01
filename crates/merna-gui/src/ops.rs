@@ -154,6 +154,7 @@ pub fn resize(w: &WorldMap, spec: &ResizeSpec) -> Result<WorldMap, String> {
         biome: vec![fill_b; n],
         tree: vec![0; n],
         tree_style: w.tree_style,
+        tree_presets: w.tree_presets.clone(),
         schematics: w.schematics.clone(),
         structures: w.structures.clone(),
         features: w.features.clone(),

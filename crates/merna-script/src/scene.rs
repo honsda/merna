@@ -75,6 +75,7 @@ impl Scene {
             }],
             palette: Vec::new(),
             tree_style: Default::default(),
+            tree_presets: Vec::new(),
             schematics: Vec::new(),
             structures: Vec::new(),
             features: Vec::new(),
